@@ -1,9 +1,11 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
-use crate::{Context, Host, MemError, Memory, Prot, Services, Start};
+use crate::io::Locked;
+use crate::{Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services, Start};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub struct Fake {
     pages: BTreeMap<u64, (Prot, Vec<u8>)>,
@@ -18,6 +20,12 @@ pub struct Fake {
     pub spawned: Vec<Start>,
     pub woken: Vec<u32>,
     pub context: Context,
+    pub life: Arc<Life>,
+    /// Processos criados por `launch` e `fork`, a partir do 200.
+    pub children: Vec<Arc<Life>>,
+    pub launched: Vec<(String, Vec<Vec<u8>>)>,
+    pub forked: Vec<Box<dyn Process>>,
+    pub notified: u32,
 }
 
 impl Default for Fake {
@@ -37,6 +45,11 @@ impl Default for Fake {
             spawned: vec![],
             woken: vec![],
             context: Context { general: [0; 16], rip: 0, flags: 0, float: [0; 512] },
+            life: Life::new(7, None),
+            children: vec![],
+            launched: vec![],
+            forked: vec![],
+            notified: 0,
         }
     }
 }
@@ -120,12 +133,60 @@ impl Host for Fake {
     }
 }
 
+impl Fake {
+    fn child(&mut self) -> Arc<Life> {
+        let life = Life::new(200 + self.children.len() as u32, Some(&self.life));
+        self.children.push(life.clone());
+        life
+    }
+}
+
+impl Common for Fake {
+    fn files(&mut self) -> &mut dyn Files {
+        &mut self.volume
+    }
+    fn wake(&mut self, thread: u32) {
+        self.woken.push(thread);
+    }
+    fn notify(&mut self) {
+        self.notified += 1;
+    }
+    fn kill(&mut self, life: &Life, code: i32) {
+        life.end(code);
+    }
+}
+
 impl Services for Fake {
     fn memory(&mut self) -> &mut dyn Memory {
         self
     }
-    fn files(&mut self) -> &mut dyn Files {
-        &mut self.volume
+    fn life(&self) -> Arc<Life> {
+        self.life.clone()
+    }
+    fn lives(&self) -> Vec<Arc<Life>> {
+        self.children.iter().filter(|c| c.code().is_none()).chain([&self.life]).cloned().collect()
+    }
+    fn signal(&mut self, life: &Life, signal: u32) {
+        life.raise(signal);
+    }
+    fn launch(&mut self, launch: &mut Launch) -> Result<Arc<Life>, LaunchError> {
+        self.replace(launch)?;
+        Ok(self.child())
+    }
+    fn replace(&mut self, launch: &mut Launch) -> Result<(), LaunchError> {
+        self.volume.stat(&launch.program).map_err(|_| LaunchError::NotFound)?;
+        self.launched.push((launch.program.clone(), launch.args.clone()));
+        Ok(())
+    }
+    fn fork(&mut self, process: Box<dyn Process>, _: &Fork) -> Option<Arc<Life>> {
+        self.forked.push(process);
+        Some(self.child())
+    }
+    fn console_ready(&mut self) -> bool {
+        false
+    }
+    fn console_mode(&mut self) -> &'static Locked<ConsoleMode> {
+        Box::leak(Box::new(Locked::new(ConsoleMode::NORMAL)))
     }
     fn pid(&self) -> u32 {
         7
@@ -153,9 +214,6 @@ impl Services for Fake {
     fn spawn(&mut self, start: Start) -> Option<u32> {
         self.spawned.push(start);
         Some(99 + self.spawned.len() as u32)
-    }
-    fn wake(&mut self, thread: u32) {
-        self.woken.push(thread);
     }
     fn set_tls(&mut self, _: u64) -> bool {
         true

@@ -6,6 +6,8 @@
 use crate::ahci::{self, Disk};
 use crate::process;
 use crate::sync::Mutex;
+use abi::LaunchError;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use fs::gpt::{self, Slice};
@@ -32,8 +34,40 @@ pub fn init() -> Option<String> {
     None
 }
 
-/// Acesso ao volume, com uma operação de cada vez.
+/// Acesso ao volume, com uma operação de cada vez. Os programas do disco de boot aparecem
+/// como arquivos só de leitura onde o volume não tem nada com o mesmo nome.
 pub struct Shared;
+
+/// Marca os `FileId` e números dos programas do disco de boot.
+const BOOT: u32 = 1 << 31;
+
+/// Onde os programas veem um arquivo do disco de boot.
+pub fn boot_path(name: &str, image: &[u8]) -> String {
+    let folder = if image.starts_with(b"\x7fELF") { "/bin/" } else { "/windows/system32/" };
+    String::from(folder) + name
+}
+
+/// Programa do disco de boot com este caminho, e a posição dele na lista.
+fn boot(path: &str) -> Option<(u32, &'static [u8])> {
+    let (folder, name) = path.rsplit_once('/')?;
+    let i = process::programs().position(|p| p.0.eq_ignore_ascii_case(name))?;
+    let (_, image) = process::programs().nth(i)?;
+    let home = boot_path("", image);
+    (folder.is_empty() || home.trim_end_matches('/').eq_ignore_ascii_case(folder)).then_some((i as u32, image))
+}
+
+fn boot_image(id: FileId) -> Option<&'static [u8]> {
+    if id.0 & BOOT == 0 { None } else { process::programs().nth((id.0 & !BOOT) as usize).map(|p| p.1) }
+}
+
+fn boot_info(i: u32, image: &[u8]) -> Info {
+    Info { size: image.len() as u64, directory: false, modified: process::boot_time(), id: u64::from(BOOT | i) << 32 }
+}
+
+/// O volume não tem este arquivo?
+fn missing(e: FsError) -> bool {
+    matches!(e, FsError::NotFound | FsError::NotDirectory | FsError::NoVolume)
+}
 
 fn with<R>(f: impl FnOnce(&mut Volume<Slice<Disk>>) -> Res<R>) -> Res<R> {
     let mut v = VOLUME.lock();
@@ -44,33 +78,73 @@ fn with<R>(f: impl FnOnce(&mut Volume<Slice<Disk>>) -> Res<R>) -> Res<R> {
 
 impl Files for Shared {
     fn open(&mut self, path: &str, options: OpenOptions) -> Res<FileId> {
+        if let Some((i, _)) = boot(path)
+            && with(|v| v.stat(path)).is_err_and(missing)
+        {
+            return match options {
+                OpenOptions { create: true, exclusive: true, .. } => Err(FsError::Exists),
+                OpenOptions { truncate: true, .. } => Err(FsError::Busy),
+                _ => Ok(FileId(BOOT | i)),
+            };
+        }
         with(|v| v.open(path, options))
     }
     fn close(&mut self, id: FileId) {
+        if boot_image(id).is_some() {
+            return;
+        }
         let _ = with(|v| {
             v.close(id);
             Ok(())
         });
     }
     fn read_at(&mut self, id: FileId, offset: u64, buf: &mut [u8]) -> Res<usize> {
+        if let Some(image) = boot_image(id) {
+            let rest = usize::try_from(offset).ok().and_then(|o| image.get(o..)).unwrap_or_default();
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
         with(|v| v.read_at(id, offset, buf))
     }
     fn write_at(&mut self, id: FileId, offset: u64, data: &[u8]) -> Res<()> {
+        if boot_image(id).is_some() {
+            return Err(FsError::Busy);
+        }
         with(|v| v.write_at(id, offset, data))
     }
     fn info(&mut self, id: FileId) -> Res<Info> {
+        if let Some(image) = boot_image(id) {
+            return Ok(boot_info(id.0 & !BOOT, image));
+        }
         with(|v| v.info(id))
     }
     fn stat(&mut self, path: &str) -> Res<Info> {
-        with(|v| v.stat(path))
+        with(|v| v.stat(path)).or_else(|e| {
+            if !missing(e) {
+                return Err(e);
+            }
+            if let Some((i, image)) = boot(path) {
+                return Ok(boot_info(i, image));
+            }
+            let folder = ["/bin", "/windows", "/windows/system32"].iter().position(|p| p.eq_ignore_ascii_case(path));
+            let i = folder.ok_or(e)? as u64;
+            Ok(Info { size: 0, directory: true, modified: process::boot_time(), id: u64::from(BOOT) << 32 | 1 << 31 | i })
+        })
     }
     fn set_modified(&mut self, path: &str, unix: u64) -> Res<()> {
         with(|v| v.set_modified(path, unix))
     }
     fn set_len(&mut self, id: FileId, len: u64) -> Res<()> {
+        if boot_image(id).is_some() {
+            return Err(FsError::Busy);
+        }
         with(|v| v.set_len(id, len))
     }
     fn next_entry(&mut self, id: FileId, position: &mut u64) -> Res<Option<DirEntry>> {
+        if boot_image(id).is_some() {
+            return Err(FsError::NotDirectory);
+        }
         with(|v| v.next_entry(id, position))
     }
     fn create_dir(&mut self, path: &str) -> Res<()> {
@@ -91,6 +165,21 @@ impl Files for Shared {
     fn space(&mut self) -> Res<(u64, u64)> {
         with(|v| v.space())
     }
+}
+
+/// Conteúdo de um programa, sem copiá-lo se for do disco de boot.
+pub fn image(path: &str, max: u64) -> Result<Cow<'static, [u8]>, LaunchError> {
+    if let Some((_, image)) = boot(path)
+        && with(|v| v.stat(path)).is_err_and(missing)
+    {
+        return Ok(Cow::Borrowed(image));
+    }
+    read_file(path, max).map(Cow::Owned).map_err(|e| match e {
+        FsError::TooLarge => LaunchError::NoMemory,
+        FsError::Io | FsError::Corrupt => LaunchError::Disk,
+        FsError::IsDirectory => LaunchError::Format,
+        _ => LaunchError::NotFound,
+    })
 }
 
 /// Lê um arquivo inteiro, de até `max` bytes.

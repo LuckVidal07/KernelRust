@@ -338,7 +338,7 @@ extern "sysv64" fn handle(f: &mut Frame) {
                 if irq == 0 {
                     process::yield_now();
                 }
-                process::exit_if_killed();
+                process::settle(f);
             }
         }
         // Vetor espúrio do APIC local (0xff): não pede confirmação.

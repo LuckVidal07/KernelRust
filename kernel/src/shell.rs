@@ -1,10 +1,12 @@
 //! Console interativo mínimo.
 
-use crate::arch::{cpu, timer};
+use crate::arch::timer;
 use crate::disk::{self, Shared};
-use crate::process::{self, SpawnError};
+use crate::process;
 use crate::{console, mm, print, println, selftest, tty};
+use abi::{LaunchError, Life};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fs::{Files, FsError, OpenOptions};
 
@@ -18,7 +20,7 @@ pub fn run() -> ! {
             dir => print!("fusao {dir}> "),
         }
         console::set_color(console::TEXT);
-        let line = tty::read_line(cpu::wait);
+        let line = tty::read_line(process::idle);
         execute(line.trim(), &mut cwd);
         // Tudo já foi escrito; isto só garante que o disco não guardou nada na memória.
         let _ = Shared.sync();
@@ -221,15 +223,20 @@ fn explain(e: FsError) -> &'static str {
 }
 
 fn launch(line: &str, cwd: &str) {
-    let mut started: Vec<(u32, &str)> = Vec::new();
-    for cmd in line.split('&').map(str::trim).filter(|c| !c.is_empty()) {
+    let mut started: Vec<(Arc<Life>, &str)> = Vec::new();
+    let mut quoted = false;
+    let parts = line.split(|c| {
+        quoted ^= c == '"';
+        c == '&' && !quoted
+    });
+    for cmd in parts.map(str::trim).filter(|c| !c.is_empty()) {
         match process::spawn(cmd, cwd) {
-            Ok(pid) => started.push((pid, cmd)),
+            Ok(life) => started.push((life, cmd)),
             Err(e) => println!("{cmd}: {}", describe(&e)),
         }
     }
-    for (pid, cmd) in started {
-        let code = process::wait(pid);
+    for (life, cmd) in started {
+        let code = process::wait(&life);
         if code != 0 {
             // Códigos de erro do Windows são tradicionalmente escritos em hexadecimal.
             if code < 0 {
@@ -241,18 +248,19 @@ fn launch(line: &str, cwd: &str) {
     }
 }
 
-fn describe(e: &SpawnError) -> String {
+fn describe(e: &LaunchError) -> String {
     use abi::LoadError::*;
     String::from(match e {
-        SpawnError::NotFound => "comando ou programa desconhecido",
-        SpawnError::UnknownFormat => "não é um programa de Windows nem de Linux",
-        SpawnError::Disk => "erro ao ler o disco",
-        SpawnError::NoMemory | SpawnError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
-        SpawnError::Load(Unsupported) => "só há suporte a programas de 64 bits",
-        SpawnError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",
-        SpawnError::Load(Graphical) => "programa com janelas, ainda sem suporte",
-        SpawnError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
-        SpawnError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
+        LaunchError::NotFound => "comando ou programa desconhecido",
+        LaunchError::Format => "não é um programa de Windows nem de Linux",
+        LaunchError::Limit => "programas demais em execução",
+        LaunchError::Disk => "erro ao ler o disco",
+        LaunchError::NoMemory | LaunchError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
+        LaunchError::Load(Unsupported) => "só há suporte a programas de 64 bits",
+        LaunchError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",
+        LaunchError::Load(Graphical) => "programa com janelas, ainda sem suporte",
+        LaunchError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
+        LaunchError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
     })
 }
 
@@ -266,7 +274,7 @@ fn meaning(code: i32) -> &'static str {
         0xe06d_7363 | 0x2047_4343 | 0x2147_4343 => " (exceção de C++ não tratada)",
         0xc000_0139 => " (função ausente)",
         0xc000_0409 => " (abortou)",
-        130 => " (interrompido)",
+        0xc000_013a | 130 => " (interrompido)",
         132 => " (instrução inválida)",
         134 => " (abortou)",
         136 => " (erro aritmético)",

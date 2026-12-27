@@ -2,10 +2,16 @@
 
 use crate::files::{At, Table, read_path};
 use crate::load::STACK_SIZE;
+use crate::signals::{self, Actions};
 use crate::threads::Threads;
-use abi::fs::Files;
-use abi::{Fault as Trap, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
+use abi::{
+    Common, ConsoleMode, Fault as Trap, Life, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs,
+};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use base::layout::{PAGE, USER_TOP, align_up};
+use core::sync::atomic::Ordering::Relaxed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
@@ -13,8 +19,12 @@ pub enum Errno {
     Perm = 1,
     Noent = 2,
     Srch = 3,
+    Intr = 4,
     Io = 5,
+    TooBig = 7,
+    Noexec = 8,
     Badf = 9,
+    Child = 10,
     Again = 11,
     Nomem = 12,
     Acces = 13,
@@ -30,14 +40,18 @@ pub enum Errno {
     Fbig = 27,
     Nospc = 28,
     Spipe = 29,
+    Pipe = 32,
     Range = 34,
     Nametoolong = 36,
     Nosys = 38,
     Notempty = 39,
+    Libbad = 80,
     Opnotsupp = 95,
     Timedout = 110,
     /// Uso interno: a entrada ainda não tem dados, e a chamada deve ser repetida.
     Pending = 0xffff,
+    /// Idem, à espera de outro processo.
+    Blocked = 0xfffe,
 }
 use Errno::*;
 
@@ -59,18 +73,41 @@ pub const NS: u64 = 1_000_000_000;
 pub const CHUNK: usize = 1024;
 
 pub struct LinuxProcess {
-    heap_start: u64,
-    heap_end: u64,
-    files: Table,
+    pub heap_start: u64,
+    pub heap_end: u64,
+    pub files: Table,
     pub threads: Threads,
+    pub actions: Actions,
+    /// Processos criados por este e ainda não recolhidos por `wait`.
+    pub children: Vec<Arc<Life>>,
+    /// Caminho do próprio programa.
+    pub program: String,
 }
 
 /// AT_FDCWD: caminhos relativos partem da pasta atual.
 const CWD: u64 = -100i64 as u64;
 
 impl LinuxProcess {
-    pub fn new(heap_start: u64, cwd: &str) -> Self {
-        Self { heap_start, heap_end: heap_start, files: Table::new(cwd), threads: Threads::default() }
+    pub fn new(heap_start: u64, files: Table, program: &str) -> Self {
+        Self {
+            heap_start,
+            heap_end: heap_start,
+            files,
+            threads: Threads::default(),
+            actions: Actions::default(),
+            children: Vec::new(),
+            program: String::from(program),
+        }
+    }
+
+    /// Escreve a partir do que já foi entregue antes de uma espera.
+    fn write(&mut self, fd: u64, addr: u64, len: u64, at: At, sys: &mut dyn Services) -> Res {
+        let t = self.threads.of(sys);
+        let result = self.files.write(fd, addr, len, at, &mut t.progress, sys);
+        if result == Err(Pipe) {
+            self.raise(signals::PIPE, sys);
+        }
+        result
     }
 
     /// `readv` e `writev`.
@@ -79,14 +116,28 @@ impl LinuxProcess {
         if count > 1024 {
             return Err(Inval);
         }
+        // O que partes anteriores entregaram antes de uma espera não se repete.
+        let mut skip = if write { self.threads.of(sys).progress } else { 0 };
         let mut done = 0;
         for i in 0..count {
             let [base, len] = read_words(sys.memory(), iov.checked_add(i * 16).ok_or(Fault)?)?;
-            if len == 0 {
+            if len == 0 || skip >= len {
+                skip -= len.min(skip);
+                done += len;
                 continue;
             }
             let part = if write {
-                self.files.write(fd, base, len, At::Current, sys)
+                let mut before = core::mem::take(&mut skip);
+                let part = self.files.write(fd, base, len, At::Current, &mut before, sys);
+                match part {
+                    Err(Blocked) => {
+                        self.threads.of(sys).progress = done + before;
+                        return part;
+                    }
+                    Err(Pipe) if done == 0 => self.raise(signals::PIPE, sys),
+                    _ => {}
+                }
+                part
             } else {
                 self.files.read(fd, base, len, At::Current, sys)
             };
@@ -118,27 +169,6 @@ impl LinuxProcess {
             self.heap_end = want;
         }
         self.heap_end
-    }
-
-    fn poll(&mut self, fds: u64, count: u64, timeout: u64, sys: &mut dyn Services) -> Res {
-        if count > 64 {
-            return Err(Inval);
-        }
-        if timeout as i32 != 0 {
-            return Err(Nosys);
-        }
-        let mut ready = 0;
-        for i in 0..count {
-            let at = fds.checked_add(i * 8).ok_or(Fault)?;
-            let mut fd = [0; 4];
-            sys.memory().read(at, &mut fd)?;
-            let fd = i32::from_le_bytes(fd);
-            let invalid = fd >= 0 && self.files.check(fd as u64).is_err();
-            let revents: u16 = if invalid { 0x20 } else { 0 }; // POLLNVAL
-            ready += u64::from(invalid);
-            sys.memory().write(at + 6, &revents.to_le_bytes())?;
-        }
-        Ok(ready)
     }
 
     /// `mmap` de um arquivo: páginas comuns preenchidas com uma cópia do conteúdo.
@@ -176,16 +206,34 @@ impl LinuxProcess {
 
     fn ioctl(&mut self, fd: u64, request: u64, arg: u64, sys: &mut dyn Services) -> Res {
         if !self.files.is_console(fd)? {
-            return Err(Notty);
+            if request as u32 != 0x541b {
+                return Err(Notty);
+            }
+            let n = self.files.available(fd)?;
+            sys.memory().write(arg, &n.to_le_bytes())?;
+            return Ok(0);
         }
+        const LINES: u32 = 2;
+        const ECHO: u32 = 8;
         match request as u32 {
-            // TCGETS: modo linha, com eco.
+            // TCGETS. Os demais campos descrevem um terminal comum e não mudam.
             0x5401 => {
+                let mode = sys.console_mode().with(|m| *m);
+                let local = 0x8a31 | if mode.lines { LINES } else { 0 } | if mode.echo { ECHO } else { 0 };
                 let mut t = [0u8; 36];
-                for (field, v) in [0x500u32, 0x5, 0xbf, 0x8a3b].into_iter().enumerate() {
+                for (field, v) in [0x500u32, 0x5, 0xbf, local].into_iter().enumerate() {
                     t[field * 4..][..4].copy_from_slice(&v.to_le_bytes());
                 }
+                t[17..][..7].copy_from_slice(&[3, 28, 127, 21, 4, 0, 1]); // teclas especiais
                 sys.memory().write(arg, &t)?;
+            }
+            // TCSETS, TCSETSW e TCSETSF.
+            0x5402..=0x5404 => {
+                let mut t = [0u8; 36];
+                sys.memory().read(arg, &mut t)?;
+                let local = u32::from_le_bytes([t[12], t[13], t[14], t[15]]);
+                let mode = ConsoleMode { lines: local & LINES != 0, echo: local & ECHO != 0 };
+                sys.console_mode().with(|m| *m = mode);
             }
             // TIOCGWINSZ
             0x5413 => {
@@ -204,12 +252,13 @@ impl LinuxProcess {
         let (a, b, c, d) = (r.rdi, r.rsi, r.rdx, r.r10);
         match r.rax {
             0 => self.files.read(a, b, c, At::Current, sys),
-            1 => self.files.write(a, b, c, At::Current, sys),
+            1 => self.write(a, b, c, At::Current, sys),
             2 => self.files.open_at(CWD, a, b, sys),
-            3 => self.files.close(a, sys.files()),
+            3 => self.files.close(a, sys),
             4 | 6 => self.files.stat_at(CWD, a, b, sys),
             5 => self.files.fstat(a, b, sys),
-            7 => self.poll(a, b, c, sys),
+            7 | 271 => self.poll(r, sys),
+            23 | 270 => self.select(r, sys),
             8 => self.files.seek(a, b, c, sys),
             9 if d & 0x20 == 0 => self.map_file(r, sys),
             9 => mmap(r, sys.memory()),
@@ -233,19 +282,16 @@ impl LinuxProcess {
                 Ok(0)
             }
             12 => Ok(self.brk(a, sys.memory())),
-            // rt_sigaction: aceita, mas nenhum sinal é entregue ainda.
-            13 => {
-                if a == 0 || a > 64 || d != 8 {
-                    return Err(Inval);
-                }
-                optional(sys.memory(), c, &[0; 32])
-            }
-            // rt_sigprocmask
-            14 => optional(sys.memory(), c, &[0; 8]),
+            13 => self.action(a, b, c, d, sys),
+            14 => self.mask(a, b, c, d, sys),
+            22 => self.files.pipe(a, 0, sys),
+            293 => self.files.pipe(a, b, sys),
+            62 | 200 | 234 => self.send(r, sys),
+            127 => self.pending(a, sys),
             16 => self.ioctl(a, b, c, sys),
             17 | 18 if d > i64::MAX as u64 => Err(Inval),
             17 => self.files.read(a, b, c, At::Offset(d), sys),
-            18 => self.files.write(a, b, c, At::Offset(d), sys),
+            18 => self.write(a, b, c, At::Offset(d), sys),
             19 => self.vector(a, b, c, false, sys),
             20 => self.vector(a, b, c, true, sys),
             21 => self.files.exists(CWD, a, sys),
@@ -256,10 +302,9 @@ impl LinuxProcess {
             28 => advise(a, b, c, sys.memory()),
             32 => self.files.dup(a, 0, false),
             33 if a as u32 == b as u32 => self.files.check(a).map(|_| b),
-            33 => self.files.dup_to(a, b, false, sys.files()),
+            33 => self.files.dup_to(a, b, false, sys),
             39 => Ok(sys.pid().into()),
             186 => Ok(sys.thread().into()),
-            56 => self.threads.clone(r, sys),
             63 => uname(a, sys.memory()),
             72 => self.files.fcntl(a, b, c),
             73 | 221 => self.files.check(a).map(|_| 0), // flock e fadvise
@@ -279,7 +324,7 @@ impl LinuxProcess {
             85 => self.files.open_at(CWD, a, 0o1101, sys), // creat
             87 => self.files.unlink(CWD, a, false, sys),
             86 | 88 | 265 | 266 => Err(Perm), // atalhos: FAT não tem
-            89 => self.files.readlink(CWD, a, sys),
+            89 => self.files.readlink(CWD, a, b, c, &self.program, sys),
             // chmod e chown: aceitas sem efeito, porque FAT não guarda donos nem
             // permissões.
             90 | 92 | 94 => self.files.exists(CWD, a, sys),
@@ -299,9 +344,23 @@ impl LinuxProcess {
                 optional(sys.memory(), a, &pair(t / NS, t % NS / 1000))
             }
             97 => rlimit(a, b, sys.memory()),
-            // Sem usuários ainda: tudo é 0. getppid idem.
-            102 | 104 | 107 | 108 | 110 => Ok(0),
-            131 => optional(sys.memory(), b, &[0; 24]), // sigaltstack
+            // Sem usuários ainda: tudo é 0.
+            102 | 104 | 107 | 108 => Ok(0),
+            110 => Ok(sys.life().parent.load(Relaxed).into()),
+            109 | 111 | 112 | 121 | 124 => self.group(r, sys),
+            36..=38 => self.alarm(r, sys),
+            61 | 247 => self.wait_child(r, sys),
+            // getrusage: o tempo de processador ainda não é medido.
+            98 => {
+                sys.memory().write(b, &[0; 144])?;
+                Ok(0)
+            }
+            100 => {
+                optional(sys.memory(), a, &[0; 32])?;
+                Ok(sys.uptime_ns() / 10_000_000)
+            }
+            131 => self.alternate(a, b, sys),
+            436 => self.files.close_range(a, b, c, sys),
             // prctl: só PR_SET_NAME, cujo nome não é mostrado em lugar nenhum.
             157 => {
                 if a == 15 {
@@ -378,12 +437,11 @@ impl LinuxProcess {
             263 => self.files.unlink(a, b, c & 0x200 != 0, sys),
             264 => self.files.rename([a, b, c, d], 0, sys),
             316 => self.files.rename([a, b, c, d], r.r8, sys),
-            267 => self.files.readlink(a, b, sys),
+            267 => self.files.readlink(a, b, c, d, &self.program, sys),
             269 | 439 => self.files.exists(a, b, sys),
             285 => Err(Opnotsupp), // fallocate
             292 if a as u32 == b as u32 => Err(Inval),
-            292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys.files()),
-            59 => Err(Noent), // execve: ainda não há como trocar de programa
+            292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys),
             // Conhecidas e propositalmente ausentes: mremap, sendfile, membarrier,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
             25 | 40 | 324 | 326 | 332 | 334 | 435 => Err(Nosys),
@@ -396,18 +454,20 @@ impl LinuxProcess {
 }
 
 impl Process for LinuxProcess {
-    fn finish(&mut self, files: &mut dyn Files) {
-        self.files.close_all(files);
+    fn finish(&mut self, sys: &mut dyn Common) {
+        self.files.close_all(sys);
+    }
+
+    fn fault(&mut self, fault: Trap, sys: &mut dyn Services) -> bool {
+        self.deliver_fault(fault, sys)
+    }
+
+    fn attend(&mut self, sys: &mut dyn Services) -> Option<Outcome> {
+        self.deliver(sys)
     }
 
     fn fault_code(&self, fault: Trap) -> i32 {
-        128 + match fault {
-            Trap::IllegalInstruction => 4,
-            Trap::Breakpoint | Trap::Step => 5,
-            Trap::Alignment => 7,
-            Trap::Divide | Trap::Float => 8,
-            Trap::Access { .. } | Trap::FailFast => 11,
-        }
+        128 + signals::signal_of(fault) as i32
     }
 
     fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
@@ -417,36 +477,49 @@ impl Process for LinuxProcess {
                 self.threads.exit(sys);
                 return Outcome::ExitThread((r.rdi & 0xff) as i32);
             }
-            62 | 200 | 234 => {
-                // kill, tkill e tgkill: só para o próprio processo. Um sinal encerra
-                // todas as threads, seja qual for o alvo.
-                let (target, signal) = if r.rax == 234 { (r.rsi, r.rdx) } else { (r.rdi, r.rsi) };
-                let own = if r.rax == 62 {
-                    target as u32 == sys.pid()
-                } else {
-                    self.threads.exists(target as u32, sys) && (r.rax == 200 || r.rdi as u32 == sys.pid())
-                };
-                return match signal as u32 {
-                    _ if !own => Outcome::Return(-(Srch as i64) as u64),
-                    0 => Outcome::Return(0),
-                    s @ 1..=64 => Outcome::Exit(128 + s as i32),
-                    _ => Outcome::Return(-(Inval as i64) as u64),
+            15 => return self.sigreturn(r.rsp, sys),
+            59 => {
+                return match self.execute(r, sys) {
+                    Ok(()) => Outcome::Replace,
+                    Err(e) => Outcome::Return(-(e as i64) as u64),
                 };
             }
             _ => {}
         }
-        let result = self.waiting_call(r, sys).unwrap_or_else(|| self.call(r, sys).map(Outcome::Return));
-        result.unwrap_or_else(|e| match e {
-            Pending => Outcome::Wait { until: None, input: true },
-            e => Outcome::Return(-(e as i64) as u64),
-        })
+        let t = self.threads.of(sys);
+        (t.progress, t.deadline) = (0, None);
+        self.attempt(r, sys)
     }
 
     fn resume(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
+        if self.interrupting(sys) && self.threads.interrupt(sys) {
+            let t = self.threads.of(sys);
+            let done = core::mem::take(&mut t.progress);
+            if done > 0 {
+                return Outcome::Return(done);
+            }
+            // Com prazo, a chamada não se repete: ele recomeçaria.
+            t.signals.interrupted = t.deadline.is_none().then_some(r.rax);
+            return Outcome::Return(-(Intr as i64) as u64);
+        }
         match self.threads.resume(sys) {
             Some(outcome) => outcome,
-            None => self.syscall(r, sys), // esperava o teclado
+            None => self.attempt(r, sys), // esperava o teclado ou outro processo
         }
+    }
+}
+
+impl LinuxProcess {
+    fn attempt(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
+        let result = self.waiting_call(r, sys).unwrap_or_else(|| self.call(r, sys).map(Outcome::Return));
+        result.unwrap_or_else(|e| {
+            let until = self.threads.of(sys).deadline.flatten();
+            match e {
+                Pending => Outcome::Wait { until, input: true, shared: true },
+                Blocked => Outcome::Wait { until, input: false, shared: true },
+                e => Outcome::Return(-(e as i64) as u64),
+            }
+        })
     }
 }
 
@@ -470,7 +543,7 @@ pub fn console_stat() -> [u8; 144] {
     st
 }
 
-fn pair(a: u64, b: u64) -> [u8; 16] {
+pub fn pair(a: u64, b: u64) -> [u8; 16] {
     let mut out = [0; 16];
     out[..8].copy_from_slice(&a.to_le_bytes());
     out[8..].copy_from_slice(&b.to_le_bytes());
@@ -478,7 +551,7 @@ fn pair(a: u64, b: u64) -> [u8; 16] {
 }
 
 /// Grava uma resposta que o programa pode dispensar passando ponteiro nulo.
-fn optional(mem: &mut dyn Memory, addr: u64, data: &[u8]) -> Res {
+pub fn optional(mem: &mut dyn Memory, addr: u64, data: &[u8]) -> Res {
     if addr != 0 {
         mem.write(addr, data)?;
     }
@@ -589,6 +662,8 @@ fn getrandom(addr: u64, len: u64, sys: &mut dyn Services) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abi::fs::Files;
+    use abi::io::{Kind, Open};
     use abi::testing::Fake;
 
     fn call(p: &mut LinuxProcess, sys: &mut Fake, n: u64, a: [u64; 4]) -> i64 {
@@ -602,10 +677,14 @@ mod tests {
         -(e as i64)
     }
     const BUF: u64 = 0x10_0000;
+    fn table() -> Table {
+        let console = Open::device(Kind::Console, true, true);
+        Table::new("/", core::array::from_fn(|_| Some(console.clone())))
+    }
     fn setup() -> (LinuxProcess, Fake) {
         let mut f = Fake::default();
         f.map(BUF, 4 * PAGE, Prot::RW).unwrap();
-        (LinuxProcess::new(0x20_0000, "/"), f)
+        (LinuxProcess::new(0x20_0000, table(), "/teste"), f)
     }
 
     #[test]
@@ -687,8 +766,9 @@ mod tests {
         let (mut p, mut s) = setup();
         let mut go = |rax, rdi, rsi| p.syscall(&SyscallRegs { rax, rdi, rsi, ..Default::default() }, &mut s);
         assert_eq!(go(231, 0x1ff, 0), Outcome::Exit(255));
-        assert_eq!(go(200, 7, 6), Outcome::Exit(134));
         assert_eq!(go(62, 1, 9), Outcome::Return(-3i64 as u64));
+        assert_eq!(go(200, 7, 6), Outcome::Return(0));
+        assert_eq!(p.attend(&mut s), Some(Outcome::Exit(134)));
     }
 
     fn as_thread(p: &mut LinuxProcess, s: &mut Fake, thread: u32, n: u64, a: [u64; 6]) -> Outcome {
@@ -696,7 +776,7 @@ mod tests {
         let r = SyscallRegs { rax: n, rdi: a[0], rsi: a[1], rdx: a[2], r10: a[3], r8: a[4], r9: a[5], rsp: 0 };
         p.syscall(&r, s)
     }
-    const WAIT: Outcome = Outcome::Wait { until: None, input: false };
+    const WAIT: Outcome = Outcome::wait(None);
     fn ret(v: i64) -> Outcome {
         Outcome::Return(v as u64)
     }
@@ -708,7 +788,7 @@ mod tests {
         let flags = 0x3d_0f00; // os da glibc
         let mut clone =
             |s: &mut Fake, flags, stack, parent| as_thread(&mut p, s, 7, 56, [flags, stack, parent, child, 0x5000, 0]);
-        assert_eq!(clone(&mut s, 17, BUF, parent), ret(err(Nosys)));
+        assert_eq!(clone(&mut s, 0x111, BUF, parent), ret(err(Inval)));
         assert_eq!(clone(&mut s, flags, 0, parent), ret(err(Inval)));
         assert_eq!(clone(&mut s, flags, BUF, 0), ret(err(Fault)));
         assert!(s.spawned.is_empty());
@@ -751,8 +831,8 @@ mod tests {
         s.write(time, &pair(1, 5)).unwrap();
         s.now = NS / 2;
         let until = Some(NS / 2 + NS + 5 + abi::TICK_NS);
-        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [b, 0, 0, time, 0, 0]), Outcome::Wait { until, input: false });
-        let absolute = Outcome::Wait { until: Some(NS + 5), input: false };
+        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [b, 0, 0, time, 0, 0]), Outcome::wait(until));
+        let absolute = Outcome::wait(Some(NS + 5));
         assert_eq!(as_thread(&mut p, &mut s, 2, 202, [b, 9, 0, time, 0, 1]), absolute);
         s.now = NS + 5;
         assert_eq!(p.resume(&SyscallRegs::default(), &mut s), ret(err(Timedout)));
@@ -764,14 +844,14 @@ mod tests {
         let (mut p, mut s) = setup();
         s.write(BUF, &pair(2, 0)).unwrap();
         s.now = NS;
-        let absolute = Outcome::Wait { until: Some(2 * NS), input: false };
+        let absolute = Outcome::wait(Some(2 * NS));
         assert_eq!(as_thread(&mut p, &mut s, 7, 230, [1, 1, BUF, 0, 0, 0]), absolute);
         s.now = 2 * NS;
         assert_eq!(p.resume(&SyscallRegs::default(), &mut s), ret(0));
         s.write(BUF, &pair(0, NS)).unwrap();
         assert_eq!(as_thread(&mut p, &mut s, 7, 35, [BUF, 0, 0, 0, 0, 0]), ret(err(Inval)));
         // Leitura do teclado sem nada digitado.
-        let input = Outcome::Wait { until: None, input: true };
+        let input = Outcome::Wait { until: None, input: true, shared: true };
         assert_eq!(as_thread(&mut p, &mut s, 7, 0, [0, BUF, 10, 0, 0, 0]), input);
         assert_eq!(p.resume(&SyscallRegs { rsi: BUF, rdx: 10, ..Default::default() }, &mut s), input);
     }
@@ -836,7 +916,7 @@ mod tests {
         assert_eq!(call(&mut p, &mut s, 17, [5, BUF, 100, 0]), 12);
         assert_eq!(call(&mut p, &mut s, 77, [3, 0, 0, 0]), 0);
         let (total, free) = s.volume.space().unwrap();
-        p.finish(&mut s.volume);
+        p.finish(&mut s);
         assert_eq!(s.volume.space().unwrap(), (total, free));
         assert_eq!(call(&mut p, &mut s, 1, [1, BUF, 1, 0]), err(Badf));
     }
@@ -895,5 +975,205 @@ mod tests {
         assert_eq!(at(&mut p, &mut s, 4, "/novo", [BUF, 0]), err(Noent));
         assert_eq!(call(&mut p, &mut s, 33, [1, 300, 0, 0]), err(Badf));
         assert_eq!(call(&mut p, &mut s, 33, [1, 10, 0, 0]), 10);
+    }
+
+    fn raw(p: &mut LinuxProcess, s: &mut Fake, n: u64, a: [u64; 5]) -> Outcome {
+        let r = SyscallRegs { rax: n, rdi: a[0], rsi: a[1], rdx: a[2], r10: a[3], r8: a[4], ..Default::default() };
+        p.syscall(&r, s)
+    }
+    const BLOCKED: Outcome = Outcome::Wait { until: None, input: false, shared: true };
+
+    #[test]
+    fn pipes_wait_and_end() {
+        let (mut p, mut s) = setup();
+        assert_eq!(call(&mut p, &mut s, 293, [BUF, 0o2_000_000, 0, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF).unwrap(), [4 << 32 | 3]);
+        assert_eq!(raw(&mut p, &mut s, 0, [3, BUF, 10, 0, 0]), BLOCKED);
+        assert_eq!(call(&mut p, &mut s, 1, [3, BUF, 1, 0]), err(Badf));
+        assert_eq!(call(&mut p, &mut s, 8, [3, 0, 0, 0]), err(Spipe));
+        s.write(BUF, b"oi").unwrap();
+        assert_eq!(call(&mut p, &mut s, 1, [4, BUF, 2, 0]), 2);
+        assert!(s.notified > 0);
+        assert_eq!(call(&mut p, &mut s, 0, [3, BUF + 8, 10, 0]), 2);
+        // Uma escrita maior que o cano espera, e continua de onde parou.
+        s.map(0x80_0000, 40 * PAGE, Prot::RW).unwrap();
+        let big = SyscallRegs { rax: 1, rdi: 4, rsi: 0x80_0000, rdx: 100_000, ..Default::default() };
+        assert_eq!(p.syscall(&big, &mut s), BLOCKED);
+        assert_eq!(p.resume(&big, &mut s), BLOCKED);
+        let mut got = 0;
+        while got < 65536 {
+            // Outra thread: cada uma tem o próprio progresso.
+            let Outcome::Return(n) = as_thread(&mut p, &mut s, 8, 0, [3, 0x81_0000, 65536, 0, 0, 0]) else { panic!() };
+            assert!(n > 0);
+            got += n;
+        }
+        s.thread = 7;
+        assert_eq!(p.resume(&big, &mut s), Outcome::Return(100_000));
+        assert_eq!(call(&mut p, &mut s, 0, [3, 0x81_0000, 65536, 0]), 100_000 - 65536);
+        // Sem quem escreva: fim. Sem quem leia: erro e SIGPIPE.
+        assert_eq!(call(&mut p, &mut s, 32, [4, 0, 0, 0]), 5);
+        assert_eq!(call(&mut p, &mut s, 3, [4, 0, 0, 0]), 0);
+        assert_eq!(raw(&mut p, &mut s, 0, [3, BUF, 10, 0, 0]), BLOCKED);
+        assert_eq!(call(&mut p, &mut s, 3, [3, 0, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 1, [5, BUF, 1, 0]), err(Pipe));
+        assert_eq!(p.attend(&mut s), Some(Outcome::Exit(128 + 13)));
+        assert_eq!(s.life.killed_by.load(Relaxed), 13);
+    }
+
+    #[test]
+    fn poll_and_select_see_pipes() {
+        let (mut p, mut s) = setup();
+        call(&mut p, &mut s, 22, [BUF, 0, 0, 0]);
+        let entry = |fd: u32, events: u64| u64::from(fd) | events << 32;
+        s.write(BUF, &entry(3, 1).to_le_bytes()).unwrap();
+        s.write(BUF + 8, &entry(4, 4).to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut s, 7, [BUF, 2, 0, 0]), 1);
+        assert_eq!(read_words::<2>(&mut s, BUF).unwrap().map(|w| w >> 48), [0, 4]);
+        let wait = SyscallRegs { rax: 7, rdi: BUF, rsi: 1, rdx: 1000, ..Default::default() };
+        let until = Some(NS + abi::TICK_NS);
+        assert_eq!(p.syscall(&wait, &mut s), Outcome::Wait { until, input: true, shared: true });
+        // O prazo não recomeça a cada tentativa.
+        s.now = NS;
+        assert_eq!(p.resume(&wait, &mut s), Outcome::Wait { until, input: true, shared: true });
+        s.now = 2 * NS;
+        assert_eq!(p.resume(&wait, &mut s), Outcome::Return(0));
+        s.write(BUF + 64, &(1u64 << 3).to_le_bytes()).unwrap();
+        s.write(BUF + 72, &[0; 16]).unwrap();
+        let select = SyscallRegs { rax: 23, rdi: 4, rsi: BUF + 64, r8: BUF + 72, ..Default::default() };
+        assert_eq!(p.syscall(&select, &mut s), Outcome::Return(0));
+        assert_eq!(read_words::<1>(&mut s, BUF + 64).unwrap(), [0]);
+        call(&mut p, &mut s, 3, [4, 0, 0, 0]);
+        assert_eq!(call(&mut p, &mut s, 7, [BUF, 1, 0, 0]), 1);
+        assert_eq!(read_words::<1>(&mut s, BUF).unwrap()[0] >> 48, 0x10);
+        assert_eq!(call(&mut p, &mut s, 7, [BUF, u64::MAX, 0, 0]), err(Inval));
+    }
+
+    fn handler(s: &mut Fake, flags: u64, mask: u64) {
+        for (i, v) in [0x7000, 0x0400_0000 | flags, 0x6000, mask].into_iter().enumerate() {
+            s.write(BUF + 256 + i as u64 * 8, &v.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn signals_enter_and_return() {
+        let (mut p, mut s) = setup();
+        handler(&mut s, 0x1000_0000, 0);
+        assert_eq!(call(&mut p, &mut s, 13, [15, BUF + 256, 0, 8]), 0);
+        assert_eq!(call(&mut p, &mut s, 13, [9, BUF + 256, 0, 8]), err(Inval));
+        s.context.general = core::array::from_fn(|i| i as u64 * 11);
+        s.context.general[4] = BUF + 2 * PAGE + 24;
+        s.context.rip = 0x1234;
+        s.context.float[7] = 9;
+        let before = s.context.clone();
+        // Adiado enquanto bloqueado.
+        s.write(BUF, &(1u64 << 14).to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut s, 14, [0, BUF, 0, 8]), 0);
+        assert_eq!(call(&mut p, &mut s, 62, [7, 15, 0, 0]), 0);
+        assert_eq!((p.attend(&mut s), s.context.rip), (None, 0x1234));
+        assert_eq!(call(&mut p, &mut s, 127, [BUF + 8, 8, 0, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + 8).unwrap(), [1 << 14]);
+        assert_eq!(call(&mut p, &mut s, 14, [1, BUF, 0, 8]), 0);
+        assert_eq!(p.attend(&mut s), None);
+        let inside = s.context.clone();
+        assert_eq!((inside.rip, inside.general[7], inside.general[4] % 16), (0x7000, 15, 8));
+        assert_eq!(read_words::<1>(&mut s, inside.general[4]).unwrap(), [0x6000]);
+        s.context.float[7] = 0;
+        // Durante o tratador, o próprio sinal espera; na volta, tudo é como antes.
+        assert_eq!(call(&mut p, &mut s, 62, [7, 15, 0, 0]), 0);
+        assert_eq!((p.attend(&mut s), s.context.rip), (None, 0x7000));
+        let back = SyscallRegs { rax: 15, rsp: inside.general[4] + 8, ..Default::default() };
+        assert_eq!(p.syscall(&back, &mut s), Outcome::Jump);
+        assert!(s.context == before);
+        assert_eq!((p.attend(&mut s), s.context.rip), (None, 0x7000));
+        // Um estado inválido encerra o programa em vez de voltar a um endereço proibido.
+        s.write(inside.general[4] + 8 + 168, &u64::MAX.to_le_bytes()).unwrap();
+        assert_eq!(p.syscall(&back, &mut s), Outcome::Exit(139));
+    }
+
+    #[test]
+    fn signals_interrupt_waits() {
+        let (mut p, mut s) = setup();
+        call(&mut p, &mut s, 22, [BUF, 0, 0, 0]);
+        let read = SyscallRegs { rax: 0, rdi: 3, rsi: BUF, rdx: 10, ..Default::default() };
+        s.context.general[4] = BUF + 2 * PAGE;
+        s.context.rip = 0x1002;
+        assert_eq!(p.syscall(&read, &mut s), BLOCKED);
+        s.life.raise(17); // ignorado por padrão
+        assert_eq!(p.resume(&read, &mut s), BLOCKED);
+        handler(&mut s, 0x1000_0000, 0);
+        call(&mut p, &mut s, 13, [10, BUF + 256, 0, 8]);
+        assert_eq!(p.syscall(&read, &mut s), BLOCKED);
+        s.life.raise(10);
+        assert_eq!(p.resume(&read, &mut s), Outcome::Return(-4i64 as u64));
+        assert_eq!(p.attend(&mut s), None);
+        // SA_RESTART: a volta do tratador repete a chamada.
+        let frame = s.context.general[4];
+        assert_eq!(read_words::<1>(&mut s, frame + 8 + 168).unwrap(), [0x1000]);
+        assert_eq!(raw(&mut p, &mut s, 34, [0; 5]), Outcome::wait(None));
+        s.life.raise(9);
+        assert_eq!(p.resume(&SyscallRegs { rax: 34, ..Default::default() }, &mut s), Outcome::Return(-4i64 as u64));
+        assert_eq!(p.attend(&mut s), Some(Outcome::Exit(137)));
+    }
+
+    #[test]
+    fn processes() {
+        let (mut p, mut s) = setup();
+        assert_eq!(call(&mut p, &mut s, 61, [u64::MAX, 0, 0, 0]), err(Child));
+        assert_eq!(call(&mut p, &mut s, 57, [0; 4]), 200);
+        assert_eq!(call(&mut p, &mut s, 61, [u64::MAX, BUF, 1, 0]), 0);
+        assert_eq!(raw(&mut p, &mut s, 61, [u64::MAX, BUF, 0, 0, 0]), BLOCKED);
+        s.children[0].end(3);
+        assert_eq!(call(&mut p, &mut s, 61, [u64::MAX, BUF, 0, 0]), 200);
+        assert_eq!(read_words::<1>(&mut s, BUF).unwrap()[0] as u32, 3 << 8);
+        assert_eq!(call(&mut p, &mut s, 61, [200, BUF, 0, 0]), err(Child));
+        // `vfork` só volta quando o outro larga a memória.
+        assert_eq!(raw(&mut p, &mut s, 58, [0; 5]), BLOCKED);
+        s.life.raise(15);
+        assert_eq!(p.resume(&SyscallRegs { rax: 58, ..Default::default() }, &mut s), BLOCKED);
+        s.children[1].independent.store(true, Relaxed);
+        assert_eq!(p.resume(&SyscallRegs { rax: 58, ..Default::default() }, &mut s), Outcome::Return(201));
+        assert_eq!(call(&mut p, &mut s, 62, [201, 9, 0, 0]), 0);
+        assert_eq!(s.children[1].signals.load(Relaxed), 1 << 8);
+        assert_eq!(call(&mut p, &mut s, 62, [999, 0, 0, 0]), err(Srch));
+        // Outros `clone` que dividem memória ou descritores são recusados.
+        for flags in [0x100, 0x411, 0x211] {
+            assert_eq!(call(&mut p, &mut s, 56, [flags, 0, 0, 0]), err(Inval));
+        }
+        // O filho herda os descritores, e o arquivo só fecha com o último.
+        let (total, free) = s.volume.space().unwrap();
+        assert_eq!(at(&mut p, &mut s, 2, "/a", [0o102, 0]), 3);
+        call(&mut p, &mut s, 57, [0; 4]);
+        assert_eq!(at(&mut p, &mut s, 87, "/a", [0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 1, [3, BUF, 100, 0]), 100);
+        p.finish(&mut s);
+        assert_ne!(s.volume.space().unwrap(), (total, free));
+        for mut f in core::mem::take(&mut s.forked) {
+            f.finish(&mut s);
+        }
+        assert_eq!(s.volume.space().unwrap(), (total, free));
+    }
+
+    #[test]
+    fn exec_reads_texts_and_cleans_up() {
+        let (mut p, mut s) = setup();
+        s.volume.create_dir("/bin").unwrap();
+        let id = s.volume.open("/bin/x", abi::fs::OpenOptions { create: true, ..Default::default() }).unwrap();
+        s.volume.close(id);
+        s.write(BUF, b"/bin/x\0um\0A=1\0").unwrap();
+        for (i, v) in [BUF, BUF + 7, 0, BUF + 10, 0].into_iter().enumerate() {
+            s.write(BUF + 64 + i as u64 * 8, &v.to_le_bytes()).unwrap();
+        }
+        let exec = [BUF, BUF + 64, BUF + 88, 0, 0];
+        assert_eq!(raw(&mut p, &mut s, 59, exec), Outcome::Replace);
+        assert_eq!(s.launched, [("/bin/x".into(), vec![b"/bin/x".to_vec(), b"um".to_vec()])]);
+        s.volume.remove_file("/bin/x", true).unwrap();
+        assert_eq!(raw(&mut p, &mut s, 59, exec), Outcome::Return(err(Noent) as u64));
+        assert_eq!(raw(&mut p, &mut s, 59, [BUF, 1, 0, 0, 0]), Outcome::Return(err(Fault) as u64));
+        // As cópias dos descritores foram desfeitas: fechar o cano ainda funciona.
+        call(&mut p, &mut s, 22, [BUF, 0, 0, 0]);
+        s.write(BUF, b"/bin/x\0").unwrap();
+        raw(&mut p, &mut s, 59, exec);
+        call(&mut p, &mut s, 3, [4, 0, 0, 0]);
+        assert_eq!(call(&mut p, &mut s, 0, [3, BUF, 1, 0]), 0);
     }
 }

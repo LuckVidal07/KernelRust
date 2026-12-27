@@ -4,24 +4,35 @@
 //! mutex robustos são aceitas e ignoradas, porque nenhuma thread pode ser encerrada
 //! sozinha por outra.
 
+use crate::signals::Masks;
 use crate::syscall::{Errno, LinuxProcess, NS, Res, clock, read_words, realtime};
 use Errno::*;
-use abi::{Memory, Outcome, Services, Start, SyscallRegs};
+use abi::{Life, Memory, Outcome, Services, Start, SyscallRegs};
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering::Relaxed;
 
-#[derive(Clone, Copy)]
 enum Wait {
     /// Até o instante dado, em `uptime_ns`.
     Sleep(u64),
     Futex(Option<u64>),
+    /// Até um sinal.
+    Pause,
+    /// Até o processo criado por `vfork` deixar a memória deste.
+    Borrowed(Arc<Life>),
 }
 
 #[derive(Default)]
-struct Thread {
+pub struct Thread {
     /// Zerado e acordado quando a thread termina (CLONE_CHILD_CLEARTID).
-    clear: u64,
+    pub clear: u64,
     wait: Option<Wait>,
+    pub signals: Masks,
+    /// Quanto a escrita em andamento já entregou, se ela precisou esperar.
+    pub progress: u64,
+    /// Prazo da espera em andamento, decidido quando ela começou.
+    pub deadline: Option<Option<u64>>,
 }
 
 struct Waiter {
@@ -32,6 +43,8 @@ struct Waiter {
 
 #[derive(Default)]
 pub struct Threads {
+    /// Estado da primeira thread, que ainda não tinha número ao ser preparada.
+    first: Option<Thread>,
     list: BTreeMap<u32, Thread>,
     /// Quem espera em um futex, na ordem de chegada.
     waiters: Vec<Waiter>,
@@ -57,9 +70,43 @@ fn absolute(at: u64, now: u64, sys: &dyn Services) -> u64 {
     sys.uptime_ns().saturating_add(at.saturating_sub(now))
 }
 
+impl Thread {
+    pub fn new(clear: u64, signals: Masks) -> Self {
+        Self { clear, signals, ..Self::default() }
+    }
+}
+
 impl Threads {
-    fn of(&mut self, sys: &dyn Services) -> &mut Thread {
-        self.list.entry(sys.thread()).or_default()
+    pub fn starting(first: Thread) -> Self {
+        Self { first: Some(first), ..Self::default() }
+    }
+    pub fn of(&mut self, sys: &dyn Services) -> &mut Thread {
+        self.at(sys.thread())
+    }
+    pub fn at(&mut self, thread: u32) -> &mut Thread {
+        self.list.entry(thread).or_insert_with(|| self.first.take().unwrap_or_default())
+    }
+    pub fn each(&self) -> impl Iterator<Item = &Masks> {
+        self.list.values().map(|t| &t.signals)
+    }
+
+    /// Desiste da espera da thread atual, por causa de um sinal. `false` se ela não pode
+    /// ser interrompida.
+    pub fn interrupt(&mut self, sys: &dyn Services) -> bool {
+        let me = sys.thread();
+        if let Some(Wait::Borrowed(_)) = self.of(sys).wait {
+            return false;
+        }
+        self.of(sys).wait = None;
+        self.waiters.retain(|w| w.thread != me);
+        true
+    }
+
+    pub fn pause(&mut self, sys: &mut dyn Services) -> Outcome {
+        self.wait(Wait::Pause, sys)
+    }
+    pub fn borrowed(&mut self, by: Arc<Life>, sys: &mut dyn Services) -> Outcome {
+        self.wait(Wait::Borrowed(by), sys)
     }
 
     pub fn exists(&self, thread: u32, sys: &dyn Services) -> bool {
@@ -156,26 +203,32 @@ impl Threads {
     /// Reavalia a espera da thread atual. `None` se ela não estava em nenhuma daqui.
     pub fn resume(&mut self, sys: &mut dyn Services) -> Option<Outcome> {
         let me = sys.thread();
-        let wait = self.of(sys).wait?;
         let now = sys.uptime_ns();
-        let result = match wait {
-            Wait::Sleep(until) if now < until => return Some(Outcome::Wait { until: Some(until), input: false }),
+        let result = match self.of(sys).wait.as_ref()? {
+            Wait::Sleep(until) if now < *until => return Some(Outcome::wait(Some(*until))),
             Wait::Sleep(_) => 0,
+            Wait::Pause => return Some(Outcome::wait(None)),
+            Wait::Borrowed(life) => {
+                if !life.independent.load(Relaxed) {
+                    return Some(Outcome::Wait { until: None, input: false, shared: true });
+                }
+                life.pid.into()
+            }
             // Quem acorda tira da lista.
-            Wait::Futex(until) => match self.waiters.iter().position(|w| w.thread == me) {
+            &Wait::Futex(until) => match self.waiters.iter().position(|w| w.thread == me) {
                 None => 0,
                 Some(i) if until.is_some_and(|t| now >= t) => {
                     self.waiters.remove(i);
                     -(Timedout as i64) as u64
                 }
-                Some(_) => return Some(Outcome::Wait { until, input: false }),
+                Some(_) => return Some(Outcome::wait(until)),
             },
         };
         self.of(sys).wait = None;
         Some(Outcome::Return(result))
     }
 
-    /// `clone`, só para criar threads.
+    /// `clone` para criar uma thread.
     pub fn clone(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000; // VM FS FILES SIGHAND THREAD
         const SETTLS: u64 = 0x8_0000;
@@ -185,12 +238,7 @@ impl Threads {
         // SYSVSEM e DETACHED não mudam nada aqui.
         const KNOWN: u64 = THREAD | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID | 0x4_0000 | 0x40_0000;
         let (flags, stack, parent, child, tls) = (r.rdi, r.rsi, r.rdx, r.r10, r.r8);
-        if flags & THREAD != THREAD {
-            // Criar processos ainda não existe.
-            sys.log_unknown(r.rax);
-            return Err(Nosys);
-        }
-        if flags & !KNOWN != 0 || stack == 0 {
+        if flags & THREAD != THREAD || flags & !KNOWN != 0 || stack == 0 {
             return Err(Inval);
         }
         for (flag, at) in [(PARENT_SETTID, parent), (CHILD_SETTID, child)] {
@@ -202,7 +250,9 @@ impl Threads {
         let tls = (flags & SETTLS != 0).then_some(tls);
         let id = sys.spawn(Start::Copy { stack, tls }).ok_or(Again)?;
         let clear = if flags & CHILD_CLEARTID != 0 { child } else { 0 };
-        self.list.insert(id, Thread { clear, wait: None });
+        // A máscara de sinais é herdada; os pendentes e a pilha alternativa, não.
+        let signals = Masks::blocking(self.of(sys).signals.blocked);
+        self.list.insert(id, Thread::new(clear, signals));
         for (flag, at) in [(PARENT_SETTID, parent), (CHILD_SETTID, child)] {
             if flags & flag != 0 {
                 let _ = sys.memory().write(at, &id.to_le_bytes());
@@ -227,6 +277,9 @@ impl LinuxProcess {
             35 => self.threads.sleep(1, false, r.rdi, sys),
             230 => self.threads.sleep(r.rdi, r.rsi & 1 != 0, r.rdx, sys),
             202 => self.threads.futex(r, sys),
+            34 => self.suspend(None, sys),
+            130 => self.suspend(Some(r.rdi), sys),
+            56..=58 => self.clone(r, sys),
             _ => return None,
         })
     }

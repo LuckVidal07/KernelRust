@@ -57,6 +57,28 @@ impl AddressSpace {
         self.tables.root
     }
 
+    /// Cópia independente. As páginas prometidas e ainda não usadas continuam assim.
+    pub fn duplicate(&mut self) -> Option<Self> {
+        let mut new = Self::new()?;
+        new.next_map = self.next_map;
+        let mut at = 0;
+        while let Some(v) = self.tables.next_mapped(at, USER_TOP) {
+            let (from, bits) = match self.tables.lazy(v) {
+                Some(bits) => (None, bits),
+                None => self.tables.lookup(v).map(|(phys, bits)| (Some(phys), bits))?,
+            };
+            new.tables.map_lazy(v, bits & (USER | WRITE | NO_EXEC)).ok()?;
+            if let Some(from) = from {
+                new.fill(v)?;
+                let (to, _) = new.tables.lookup(v)?;
+                // SAFETY: dois quadros inteiros e distintos; o segundo é só deste espaço.
+                unsafe { phys_to_virt(to).copy_from_nonoverlapping(phys_to_virt(from), PAGE as usize) };
+            }
+            at = v + PAGE;
+        }
+        Some(new)
+    }
+
     fn release(&mut self, addr: u64, end: u64) {
         let mut at = addr;
         while let Some(v) = self.tables.next_mapped(at, end) {

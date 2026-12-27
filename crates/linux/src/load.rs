@@ -1,5 +1,8 @@
+use crate::processes::{Kept, MAX_TEXT, translate};
+use crate::signals::Masks;
 use crate::syscall::LinuxProcess;
-use abi::{Host, LoadError, MemError, Memory, Program, Prot};
+use crate::threads::{Thread, Threads};
+use abi::{Host, Launch, LoadError, MemError, Memory, Personality, Program, Prot};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use base::elf::{Elf, PH_SIZE};
@@ -7,7 +10,8 @@ use base::layout::{PAGE, USER_TOP, align_down, align_up};
 
 /// Também é o tamanho padrão que a glibc usa para as pilhas das threads.
 pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_ARGUMENTS: u64 = 64 * 1024;
+/// Textos e ponteiros para eles.
+const MAX_ARGUMENTS: u64 = 2 * MAX_TEXT as u64;
 const STACK_TOP: u64 = 0x7ffe_0000_0000;
 /// Base dos executáveis de posição independente.
 const PIE_BASE: u64 = 0x5555_0000_0000;
@@ -18,8 +22,7 @@ const ENV: &[&str] = &["PATH=/", "HOME=/", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.U
 
 pub fn load(
     image: &[u8],
-    args: &[&str],
-    cwd: &str,
+    launch: &mut Launch,
     mem: &mut dyn Memory,
     host: &mut dyn Host,
 ) -> Result<Program, LoadError> {
@@ -68,17 +71,34 @@ pub fn load(
         (17, 100),                                        // AT_CLKTCK
         (23, 0),                                          // AT_SECURE
     ];
-    let (stack, block) = initial_stack(top, args, ENV, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
+    let env = match (&launch.env, launch.from) {
+        (Some(env), Personality::Linux) => env.clone(),
+        (Some(env), Personality::Nt) => translate(env, ENV),
+        (None, _) => translate(&[], ENV),
+    };
+    let (stack, block) = initial_stack(top, &launch.args, &env, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
     mem.write(stack, &block)?;
-    Ok(Program { entry, stack, gs_base: 0, process: Box::new(LinuxProcess::new(end + PAGE + heap_gap, cwd)) })
+    // Daqui em diante nada falha: só agora o pedido entrega o que é dele.
+    let kept = match launch.own.take().map(|k| k.downcast::<Kept>()) {
+        Some(Ok(kept)) => *kept,
+        other => {
+            launch.own = other.and_then(Result::err);
+            Kept::fresh(launch)
+        }
+    };
+    let mut process = LinuxProcess::new(end + PAGE + heap_gap, kept.files, &launch.program);
+    process.children = kept.children;
+    process.actions = kept.actions;
+    process.threads = Threads::starting(Thread::new(0, Masks::blocking(kept.blocked)));
+    Ok(Program { entry, stack, gs_base: 0, process: Box::new(process) })
 }
 
 /// Monta o conteúdo inicial da pilha definido pela ABI System V: argc, argv,
 /// ambiente, vetor auxiliar e, acima deles, os textos apontados.
 fn initial_stack(
     top: u64,
-    args: &[&str],
-    env: &[&str],
+    args: &[Vec<u8>],
+    env: &[Vec<u8>],
     auxv: &[(u64, u64)],
     seed: &[u8; 16],
 ) -> Option<(u64, Vec<u8>)> {
@@ -110,7 +130,7 @@ fn initial_stack(
     }
     out.extend_from_slice(seed);
     for s in args.iter().chain(env) {
-        out.extend_from_slice(s.as_bytes());
+        out.extend_from_slice(s);
         out.push(0);
     }
     Some((sp, out))
@@ -123,7 +143,8 @@ mod tests {
     #[test]
     fn stack_follows_abi() {
         let top = 0x7000_0000;
-        let (sp, b) = initial_stack(top, &["ola", "ação"], &["A=1"], &[(6, 4096)], &[9; 16]).unwrap();
+        let (sp, b) = 
+            initial_stack(top, &[b"ola".to_vec(), "ação".into()], &[b"A=1".to_vec()], &[(6, 4096)], &[9; 16]).unwrap();
         assert_eq!(sp % 16, 0);
         assert!(sp + b.len() as u64 <= top);
         let w = |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap());
@@ -141,7 +162,7 @@ mod tests {
 
     #[test]
     fn refuses_huge_arguments() {
-        let big = "x".repeat(STACK_SIZE as usize);
-        assert!(initial_stack(0x7000_0000, &[&big], &[], &[], &[0; 16]).is_none());
+        let big = vec![b'x'; STACK_SIZE as usize];
+        assert!(initial_stack(0x7000_0000, &[big], &[], &[], &[0; 16]).is_none());
     }
 }

@@ -7,14 +7,24 @@ extern crate alloc;
 
 mod exceptions;
 mod files;
+mod handles;
+mod io;
 mod load;
 pub mod pe;
+mod pipes;
+mod processes;
 mod syscall;
+#[cfg(test)]
+mod tests;
 mod threads;
+mod world;
 
-use abi::{Host, LoadError, Memory, Personality, Program, Subsystem};
+use abi::io::Locked;
+use abi::{Host, Launch, LoadError, Memory, Personality, Program, Subsystem};
 
 pub struct Nt;
+
+static WORLD: world::World = Locked::new(world::State::new());
 
 impl Subsystem for Nt {
     fn personality(&self) -> Personality {
@@ -29,11 +39,10 @@ impl Subsystem for Nt {
     fn load(
         &self,
         image: &[u8],
-        args: &[&str],
-        cwd: &str,
+        launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError> {
-        load::load(image, args, cwd, memory, host)
+        load::load(image, launch, memory, host, &WORLD)
     }
 }

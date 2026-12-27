@@ -1,30 +1,32 @@
-//! Handles e arquivos. `C:\` é o disco de dados. Estruturas e códigos seguem a
+//! Arquivos e pastas. `C:\` é o disco de dados. Estruturas e códigos seguem a
 //! documentação da Microsoft (`ntifs.h`, `winternl.h`) e a do projeto Wine.
 //!
 //! Diferenças conhecidas do Windows: os modos de compartilhamento não são impostos, e
 //! só existem os atributos "pasta" e "arquivo".
 
-use crate::syscall::{Args, EPOCH_1601, Res, code, finish_io, read_u64};
-use abi::Services;
-use abi::fs::{DirEntry, FileId, Files, FsError, Info, OpenOptions, path};
+use crate::handles::{Item, drop_item};
+use crate::io::FILE_CHUNK;
+use crate::syscall::{Args, EPOCH_1601, NtProcess, Res, code, finish_io, read_u64};
+use crate::world::Object;
+use abi::fs::{DirEntry, FsError, Info, OpenOptions, path};
+use abi::io::{Kind, Open, Position};
+use abi::{Outcome, Services};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use ntabi::{STDERR, STDIN, STDOUT, info, status};
-
-const MAX_HANDLES: usize = 4096;
-const FIRST: u64 = 16;
-const FILE_CHUNK: usize = 64 * 1024;
-const CHUNK: usize = 1024;
+use ntabi::{info, status};
 
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const APPEND: u32 = 4;
 
 const DIRECTORY_FILE: u32 = 1;
+/// As operações terminam antes de voltar.
+const SYNCHRONOUS: u32 = 0x30;
 const NON_DIRECTORY_FILE: u32 = 0x40;
 const DELETE_ON_CLOSE: u32 = 0x1000;
 
-fn status_of(e: FsError) -> u32 {
+pub fn status_of(e: FsError) -> u32 {
     match e {
         FsError::NotFound => status::OBJECT_NAME_NOT_FOUND,
         FsError::Exists => status::OBJECT_NAME_COLLISION,
@@ -39,36 +41,6 @@ fn status_of(e: FsError) -> u32 {
         FsError::Corrupt => status::DISK_CORRUPT_ERROR,
         FsError::NoVolume => status::NO_SUCH_DEVICE,
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Input,
-    Output,
-    Null,
-    File(FileId),
-    Directory(FileId),
-    /// Evento, mutex, semáforo ou thread, pelo número em `threads`.
-    Object(u32),
-}
-
-struct Open {
-    kind: Kind,
-    access: u32,
-    offset: u64,
-    path: String,
-    delete: bool,
-    /// Filtro escolhido na primeira leitura da pasta.
-    pattern: Option<String>,
-    refs: u32,
-}
-
-pub struct Handles {
-    /// Índice em `opens` de cada handle.
-    slots: Vec<Option<usize>>,
-    opens: Vec<Option<Open>>,
-    /// Falta entregar o `\n` de um fim de linha já iniciado.
-    pending_lf: bool,
 }
 
 fn put(out: &mut [u8], at: usize, v: u64) {
@@ -100,13 +72,13 @@ fn network_info(i: &Info) -> [u8; 56] {
     b
 }
 
-fn unicode(at: u64, sys: &mut dyn Services) -> Result<String, u32> {
+pub fn unicode(at: u64, sys: &mut dyn Services) -> Result<String, u32> {
     let head = read_u64(sys.memory(), at)?;
     let (len, buffer) = (head as u16, read_u64(sys.memory(), at.wrapping_add(8))?);
     wide(buffer, len.into(), sys)
 }
 
-fn wide(at: u64, len: usize, sys: &mut dyn Services) -> Result<String, u32> {
+pub fn wide(at: u64, len: usize, sys: &mut dyn Services) -> Result<String, u32> {
     if !len.is_multiple_of(2) || len > 0xffff {
         return Err(status::INVALID_PARAMETER);
     }
@@ -146,167 +118,61 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     p[i..].iter().all(|c| matches!(c, '*' | '<'))
 }
 
-/// Caminho interno e se ele exige uma pasta.
-enum Target {
-    Path(String, bool),
-    Device(Kind),
+/// Posição pedida, se houver: ponteiro nulo ou -2 significam "a atual".
+pub fn position(a: &Args, sys: &mut dyn Services) -> Result<Option<i64>, u32> {
+    let at = a.stack(3, sys)?;
+    let v = if at == 0 { -2 } else { read_u64(sys.memory(), at)? as i64 };
+    match v {
+        -2 => Ok(None),
+        -1 | 0.. => Ok(Some(v)),
+        _ => Err(status::INVALID_PARAMETER),
+    }
 }
 
-impl Handles {
-    pub fn new() -> Self {
-        Self { slots: Vec::new(), opens: Vec::new(), pending_lf: false }
-    }
+pub enum Target {
+    /// Caminho interno e se ele exige uma pasta.
+    Path(String, bool),
+    /// Dispositivo, com leitura e escrita permitidas.
+    Device(Kind, bool, bool),
+    /// Nome de um cano.
+    Pipe(String),
+}
 
-    fn index(&self, h: u64) -> Result<usize, u32> {
-        let i = h.checked_sub(FIRST).filter(|i| i.is_multiple_of(4)).ok_or(status::INVALID_HANDLE)? / 4;
-        self.slots.get(i as usize).copied().flatten().ok_or(status::INVALID_HANDLE)
-    }
-
-    fn open(&mut self, h: u64) -> Result<&mut Open, u32> {
-        let i = self.index(h)?;
-        self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)
-    }
-
-    fn kind(&self, h: u64) -> Result<Kind, u32> {
-        match h {
-            STDIN => Ok(Kind::Input),
-            STDOUT | STDERR => Ok(Kind::Output),
-            _ => Ok(self.opens[self.index(h)?].as_ref().ok_or(status::INVALID_HANDLE)?.kind),
-        }
-    }
-
-    fn free_slot(&mut self) -> Result<usize, u32> {
-        if let Some(i) = self.slots.iter().position(Option::is_none) {
-            return Ok(i);
-        }
-        if self.slots.len() >= MAX_HANDLES {
-            return Err(status::TOO_MANY_OPENED_FILES);
-        }
-        self.slots.push(None);
-        Ok(self.slots.len() - 1)
-    }
-
-    fn install(&mut self, open: Open) -> Result<u64, u32> {
-        let slot = self.free_slot()?;
-        let i = self.opens.iter().position(Option::is_none).unwrap_or_else(|| {
-            self.opens.push(None);
-            self.opens.len() - 1
-        });
-        self.opens[i] = Some(open);
-        self.slots[slot] = Some(i);
-        Ok(FIRST + slot as u64 * 4)
-    }
-
-    /// Objeto de sincronização de um handle.
-    pub fn object(&self, h: u64) -> Result<u32, u32> {
-        match self.kind(h)? {
-            Kind::Object(id) => Ok(id),
-            _ => Err(status::OBJECT_TYPE_MISMATCH),
-        }
-    }
-
-    /// Handle para um objeto que ainda vai ser criado.
-    pub fn reserve_object(&mut self) -> Result<u64, u32> {
-        self.install(Open {
-            kind: Kind::Null,
-            access: 0,
-            offset: 0,
-            path: String::new(),
-            delete: false,
-            pattern: None,
-            refs: 1,
+impl NtProcess {
+    /// Arquivo de um handle. O original continua na tabela durante a chamada.
+    pub fn file(&self, h: u64) -> Result<Arc<Open>, u32> {
+        self.table.with(|t| match &t.get(h)?.item {
+            Item::File(o) => Ok(o.clone()),
+            Item::Object(_) => Err(status::OBJECT_TYPE_MISMATCH),
         })
     }
 
-    pub fn set_object(&mut self, h: u64, id: u32) {
-        if let Ok(o) = self.open(h) {
-            o.kind = Kind::Object(id);
+    pub fn close(&mut self, h: u64, sys: &mut dyn Services) -> Res {
+        let item = self.table.with(|t| t.take(h))?;
+        if let Item::File(o) = &item
+            && !self.table.with(|t| t.holds(o))
+        {
+            // Sem handles, ninguém mais pode querer o resultado.
+            self.cancel(|p| Arc::ptr_eq(&p.open, o), sys);
         }
+        drop_item(item, self.world, sys);
+        Ok(())
     }
 
-    pub fn cancel_object(&mut self, h: u64) {
-        if let Ok(i) = self.index(h) {
-            self.opens[i] = None;
-            self.slots[((h - FIRST) / 4) as usize] = None;
+    /// Nome, na forma dos objetos, e herança pedidos em OBJECT_ATTRIBUTES, que pode faltar.
+    pub fn object_name(&self, at: u64, sys: &mut dyn Services) -> Result<(Option<String>, bool), u32> {
+        if at == 0 {
+            return Ok((None, false));
         }
-    }
-
-    /// Outro handle para o que `i` descreve.
-    fn share(&mut self, i: usize) -> Result<u64, u32> {
-        let slot = self.free_slot()?;
-        self.slots[slot] = Some(i);
-        self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)?.refs += 1;
-        Ok(FIRST + slot as u64 * 4)
-    }
-
-    /// Handle para um objeto que já existe, de uma thread, por exemplo. O `bool` diz se
-    /// é o primeiro.
-    pub fn open_object(&mut self, id: u32) -> Result<(u64, bool), u32> {
-        let same = |o: &Option<Open>| o.as_ref().is_some_and(|o| o.kind == Kind::Object(id));
-        if let Some(i) = self.opens.iter().position(same) {
-            return Ok((self.share(i)?, false));
-        }
-        let h = self.reserve_object()?;
-        self.set_object(h, id);
-        Ok((h, true))
-    }
-
-    /// Fecha um handle. Devolve o objeto de sincronização que ficou sem nenhum.
-    pub fn close(&mut self, h: u64, files: &mut dyn Files) -> Result<Option<u32>, u32> {
-        if matches!(h, STDIN | STDOUT | STDERR) {
-            return Ok(None); // o console fica aberto até o fim do processo
-        }
-        let i = self.index(h)?;
-        self.slots[((h - FIRST) / 4) as usize] = None;
-        let open = self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)?;
-        open.refs -= 1;
-        if open.refs > 0 {
-            return Ok(None);
-        }
-        let Some(open) = self.opens[i].take() else { return Ok(None) };
-        if let Kind::Object(id) = open.kind {
-            return Ok(Some(id));
-        }
-        if let Kind::File(id) | Kind::Directory(id) = open.kind {
-            // Outro programa pode ter renomeado o arquivo e posto outro no lugar.
-            let same = |f: &mut dyn Files| Some(f.info(id).ok()?.id == f.stat(&open.path).ok()?.id);
-            if open.delete && same(files) == Some(true) {
-                let _ = match open.kind {
-                    Kind::File(_) => files.remove_file(&open.path, false),
-                    _ => files.remove_dir(&open.path),
-                };
-            }
-            files.close(id);
-        }
-        Ok(None)
-    }
-
-    pub fn close_all(&mut self, files: &mut dyn Files) {
-        for i in 0..self.slots.len() as u64 {
-            let _ = self.close(FIRST + i * 4, files);
-        }
-    }
-
-    pub fn duplicate(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Option<u32>, u32> {
-        const CLOSE_SOURCE: u32 = 1;
-        let mut closed = None;
-        let options = a.stack(2, sys)? as u32;
-        let (source, out) = (a.0.rdx, a.0.r9);
-        let new = if matches!(source, STDIN | STDOUT | STDERR) {
-            source
-        } else {
-            let i = self.index(source)?;
-            self.share(i)?
-        };
-        if options & CLOSE_SOURCE != 0 {
-            closed = self.close(source, sys.files())?;
-        }
-        sys.memory().write(out, &new.to_le_bytes()).map_err(code)?;
-        Ok(closed)
+        let name = read_u64(sys.memory(), at.wrapping_add(16))?;
+        let inherit = read_u64(sys.memory(), at.wrapping_add(24))? as u32 & ntabi::OBJ_INHERIT != 0;
+        let name = if name == 0 { String::new() } else { unicode(name, sys)? };
+        let name = name.strip_prefix("Local\\").or(name.strip_prefix("Global\\")).unwrap_or(&name);
+        Ok(((!name.is_empty()).then(|| String::from(name)), inherit))
     }
 
     /// Interpreta OBJECT_ATTRIBUTES.
-    fn target(&mut self, at: u64, sys: &mut dyn Services) -> Result<Target, u32> {
+    pub fn target(&mut self, at: u64, sys: &mut dyn Services) -> Result<Target, u32> {
         let root = read_u64(sys.memory(), at.wrapping_add(8))?;
         let name = read_u64(sys.memory(), at.wrapping_add(16))?;
         let name = if name == 0 { String::new() } else { unicode(name, sys)? };
@@ -314,21 +180,33 @@ impl Handles {
     }
 
     fn target_name(&mut self, root: u64, name: &str) -> Result<Target, u32> {
+        let base;
         let (base, rest) = if root != 0 {
-            let o = self.open(root)?;
+            let o = self.file(root)?;
             if !matches!(o.kind, Kind::Directory(_)) {
                 return Err(status::NOT_A_DIRECTORY);
             }
+            base = o.at.with(|p| p.path.clone());
             if name.starts_with('\\') {
                 return Err(status::OBJECT_NAME_INVALID);
             }
-            (o.path.as_str(), name)
+            (base.as_str(), name)
         } else {
             let device = name.strip_prefix("\\??\\").ok_or(status::OBJECT_PATH_NOT_FOUND)?;
-            for (n, k) in [("NUL", Kind::Null), ("CONOUT$", Kind::Output), ("CONIN$", Kind::Input)] {
+            for (n, kind, read, write) in [
+                ("NUL", Kind::Null, true, true),
+                ("CONOUT$", Kind::Console, false, true),
+                ("CONIN$", Kind::Console, true, false),
+            ] {
                 if device.eq_ignore_ascii_case(n) {
-                    return Ok(Target::Device(k));
+                    return Ok(Target::Device(kind, read, write));
                 }
+            }
+            if let Some((folder, name)) = device.split_once('\\')
+                && folder.eq_ignore_ascii_case("pipe")
+                && !name.is_empty()
+            {
+                return Ok(Target::Pipe(name.to_lowercase()));
             }
             let (drive, rest) = device.split_at_checked(2).ok_or(status::OBJECT_PATH_NOT_FOUND)?;
             if !drive.eq_ignore_ascii_case("c:") {
@@ -361,14 +239,26 @@ impl Handles {
             access |= WRITE | APPEND;
         }
         // Não cria nada se depois faltaria onde guardar ou devolver o handle.
-        self.free_slot()?;
+        self.table.with(|t| t.room())?;
         sys.memory().write(out, &[0; 8]).map_err(code)?;
+        let inherit = read_u64(sys.memory(), object.wrapping_add(24))? as u32 & ntabi::OBJ_INHERIT != 0;
+        let (reads, writes) = (access & READ != 0, access & (WRITE | APPEND) != 0);
+        let at = Position {
+            append: writes && access & WRITE == 0,
+            delete: options & DELETE_ON_CLOSE != 0,
+            overlapped: options & SYNCHRONOUS == 0,
+            ..Position::default()
+        };
 
-        let (path, slash) = match self.target(object, sys)? {
-            Target::Path(p, slash) => (p, slash),
-            Target::Device(kind) => {
-                let open = Open { kind, access, offset: 0, path: String::new(), delete: false, pattern: None, refs: 1 };
-                let h = self.install(open)?;
+        let special = match self.target(object, sys)? {
+            Target::Path(p, slash) => Err((p, slash)),
+            Target::Device(kind, r, w) => Ok(Open::new(kind, r && reads, w && writes, at_device(&at))),
+            Target::Pipe(name) => Ok(self.connect(&name, reads, writes, at_device(&at), sys)?),
+        };
+        let (path, slash) = match special {
+            Err(p) => p,
+            Ok(open) => {
+                let h = self.table.with(|t| t.insert(Item::File(open), inherit));
                 finish_io(iosb, 1, sys)?;
                 return sys.memory().write(out, &h.to_le_bytes()).map_err(code);
             }
@@ -417,14 +307,8 @@ impl Handles {
             .map_err(status_of)?;
         let directory = folder || found.is_some_and(|i| i.directory);
         let kind = if directory { Kind::Directory(id) } else { Kind::File(id) };
-        let delete = options & DELETE_ON_CLOSE != 0;
-        let h = match self.install(Open { kind, access, offset: 0, path, delete, pattern: None, refs: 1 }) {
-            Ok(h) => h,
-            Err(e) => {
-                sys.files().close(id);
-                return Err(e);
-            }
-        };
+        let open = Open::new(kind, reads, writes, Position { path, ..at });
+        let h = self.table.with(|t| t.insert(Item::File(open), inherit));
         let action = match (found.is_some(), truncate) {
             (false, _) => 2,
             (true, true) => 3,
@@ -434,131 +318,21 @@ impl Handles {
         sys.memory().write(out, &h.to_le_bytes()).map_err(code)
     }
 
-    /// Posição pedida, se houver: ponteiro nulo ou -2 significam "a atual".
-    fn position(a: &Args, sys: &mut dyn Services) -> Result<Option<i64>, u32> {
-        let at = a.stack(3, sys)?;
-        let v = if at == 0 { -2 } else { read_u64(sys.memory(), at)? as i64 };
-        match v {
-            -2 => Ok(None),
-            -1 | 0.. => Ok(Some(v)),
-            _ => Err(status::INVALID_PARAMETER),
-        }
-    }
-
-    pub fn write(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let (iosb, addr, len) = (a.stack(0, sys)?, a.stack(1, sys)?, a.stack(2, sys)? as u32 as usize);
-        let kind = self.kind(a.0.r10)?;
-        let mut pos = 0;
-        match kind {
-            Kind::Input | Kind::Directory(_) => return Err(status::ACCESS_DENIED),
-            Kind::File(id) => {
-                let wanted = Self::position(a, sys)?;
-                let o = self.open(a.0.r10)?;
-                if o.access & (WRITE | APPEND) == 0 {
-                    return Err(status::ACCESS_DENIED);
+    /// `FlushFileBuffers`. Em um cano, espera que o outro lado leia tudo.
+    pub fn flush(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Outcome, u32> {
+        let open = self.file(a.0.r10)?;
+        match &open.kind {
+            Kind::File(_) | Kind::Directory(_) => sys.files().sync().map_err(status_of)?,
+            Kind::Pipe(e) => {
+                let full = |e: &abi::io::Ends| e.output.as_ref().is_some_and(|c| c.available().0 > 0 && c.has_reader());
+                if e.with(|e| full(e)) {
+                    return Ok(Outcome::Wait { until: None, input: false, shared: true });
                 }
-                // Sem WRITE, só APPEND: tudo vai para o fim. -1 pede o mesmo.
-                pos = match wanted {
-                    Some(p @ 0..) if o.access & WRITE != 0 => p as u64,
-                    None if o.access & WRITE != 0 => o.offset,
-                    _ => sys.files().info(id).map_err(status_of)?.size,
-                };
             }
             _ => {}
         }
-        let chunk = if let Kind::File(_) = kind { FILE_CHUNK } else { CHUNK };
-        let mut buf = alloc::vec![0; len.min(chunk)];
-        let mut done = 0;
-        while done < len {
-            let part = &mut buf[..(len - done).min(chunk)];
-            sys.memory().read(addr.wrapping_add(done as u64), part).map_err(code)?;
-            match kind {
-                Kind::File(id) => {
-                    sys.files().write_at(id, pos, part).map_err(status_of)?;
-                    pos += part.len() as u64;
-                }
-                Kind::Output => sys.console_write(part),
-                _ => {}
-            }
-            done += part.len();
-        }
-        if let Kind::File(_) = kind {
-            self.open(a.0.r10)?.offset = pos;
-        }
-        finish_io(iosb, len as u32, sys)
-    }
-
-    pub fn read(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let (iosb, addr, len) = (a.stack(0, sys)?, a.stack(1, sys)?, a.stack(2, sys)? as u32 as usize);
-        let id = match self.kind(a.0.r10)? {
-            Kind::Input => {
-                let mut buf = [0; CHUNK];
-                let n = self.read_console(&mut buf[..len.min(CHUNK)], sys).ok_or(status::PENDING)?;
-                sys.memory().write(addr, &buf[..n]).map_err(code)?;
-                return finish_io(iosb, n as u32, sys);
-            }
-            Kind::Null => return Err(status::END_OF_FILE),
-            Kind::Output => return Err(status::ACCESS_DENIED),
-            Kind::Directory(_) => return Err(status::INVALID_DEVICE_REQUEST),
-            Kind::Object(_) => return Err(status::OBJECT_TYPE_MISMATCH),
-            Kind::File(id) => id,
-        };
-        let wanted = Self::position(a, sys)?;
-        let o = self.open(a.0.r10)?;
-        if o.access & READ == 0 {
-            return Err(status::ACCESS_DENIED);
-        }
-        let start = match wanted {
-            None => o.offset,
-            Some(p @ 0..) => p as u64,
-            Some(_) => return Err(status::INVALID_PARAMETER),
-        };
-        let mut buf = alloc::vec![0; len.min(FILE_CHUNK)];
-        let mut done = 0;
-        while done < len {
-            let want = (len - done).min(FILE_CHUNK);
-            let n = sys.files().read_at(id, start + done as u64, &mut buf[..want]).map_err(status_of)?;
-            sys.memory().write(addr.wrapping_add(done as u64), &buf[..n]).map_err(code)?;
-            done += n;
-            if n < want {
-                break;
-            }
-        }
-        o.offset = start + done as u64;
-        if done == 0 && len > 0 {
-            return Err(status::END_OF_FILE);
-        }
-        finish_io(iosb, done as u32, sys)
-    }
-
-    /// Lê do console trocando o fim de linha por `\r\n`, como no Windows. `None` se
-    /// ainda não há uma linha.
-    fn read_console(&mut self, buf: &mut [u8], sys: &mut dyn Services) -> Option<usize> {
-        if buf.is_empty() {
-            return Some(0);
-        }
-        if core::mem::take(&mut self.pending_lf) {
-            buf[0] = b'\n';
-            return Some(1);
-        }
-        let room = (buf.len() - 1).max(1);
-        let n = sys.console_read(&mut buf[..room])?;
-        if n > 0 && buf[n - 1] == b'\n' {
-            buf[n - 1] = b'\r';
-            if n < buf.len() {
-                buf[n] = b'\n';
-                return Some(n + 1);
-            }
-            self.pending_lf = true;
-        }
-        Some(n)
-    }
-
-    pub fn flush(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        if let Kind::File(_) | Kind::Directory(_) = self.kind(a.0.r10)? {
-            sys.files().sync().map_err(status_of)?;
-        }
-        finish_io(a.0.rdx, 0, sys)
+        finish_io(a.0.rdx, 0, sys)?;
+        Ok(Outcome::Return(status::SUCCESS.into()))
     }
 
     /// `NtQueryFullAttributesFile`.
@@ -576,13 +350,18 @@ impl Handles {
         sys.memory().write(a.0.rdx, &network_info(&info)).map_err(code)
     }
 
-    pub fn query(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+    pub fn query_file(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let class = a.stack(0, sys)? as u32;
-        let (Kind::File(id) | Kind::Directory(id)) = self.kind(a.0.r10)? else {
-            return Err(status::INVALID_DEVICE_REQUEST);
-        };
+        let open = self.file(a.0.r10)?;
+        if let (Kind::Pipe(_), info::PIPE | info::PIPE_LOCAL) = (&open.kind, class) {
+            let b = self.pipe_info(&open, class);
+            let n = b.len().min(a.0.r9 as u32 as usize);
+            sys.memory().write(a.0.r8, &b[..n]).map_err(code)?;
+            return finish_io(a.0.rdx, n as u32, sys);
+        }
+        let (Kind::File(id) | Kind::Directory(id)) = open.kind else { return Err(status::INVALID_DEVICE_REQUEST) };
         let i = sys.files().info(id).map_err(status_of)?;
-        let o = self.open(a.0.r10)?;
+        let (offset, delete, path) = open.at.with(|p| (p.offset, p.delete, p.path.clone()));
         let mut b = alloc::vec![0u8; 56];
         match class {
             info::BASIC => {
@@ -593,7 +372,7 @@ impl Handles {
             info::STANDARD => {
                 put(&mut b, 0, i.size.next_multiple_of(512));
                 put(&mut b, 8, i.size);
-                put(&mut b, 16, 1 | u64::from(o.delete) << 32 | u64::from(i.directory) << 40);
+                put(&mut b, 16, 1 | u64::from(delete) << 32 | u64::from(i.directory) << 40);
                 b.truncate(24);
             }
             info::INTERNAL => {
@@ -601,7 +380,7 @@ impl Handles {
                 b.truncate(8);
             }
             info::POSITION => {
-                put(&mut b, 0, o.offset);
+                put(&mut b, 0, offset);
                 b.truncate(8);
             }
             info::NETWORK_OPEN => b = network_info(&i).to_vec(),
@@ -611,7 +390,7 @@ impl Handles {
             }
             info::NAME => {
                 b.truncate(4);
-                b.extend(o.path.replace('/', "\\").encode_utf16().flat_map(u16::to_le_bytes));
+                b.extend(path.replace('/', "\\").encode_utf16().flat_map(u16::to_le_bytes));
                 let n = b.len() as u32 - 4;
                 b[..4].copy_from_slice(&n.to_le_bytes());
             }
@@ -627,13 +406,13 @@ impl Handles {
     pub fn set(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let class = a.stack(0, sys)? as u32;
         let (at, len) = (a.0.r8, a.0.r9 as u32 as usize);
-        let kind = self.kind(a.0.r10)?;
-        let (Kind::File(id) | Kind::Directory(id)) = kind else { return Err(status::INVALID_DEVICE_REQUEST) };
+        let open = self.file(a.0.r10)?;
         let need = match class {
+            info::COMPLETION => 16,
             info::BASIC => 40,
             info::RENAME | info::RENAME_EX => 20,
             info::DISPOSITION => 1,
-            info::DISPOSITION_EX => 4,
+            info::DISPOSITION_EX | info::COMPLETION_MODE => 4,
             _ => 8,
         };
         let mut b = [0u8; 40];
@@ -643,8 +422,32 @@ impl Handles {
         sys.memory().read(at, &mut b[..need]).map_err(code)?;
         let word = |o: usize| u64::from_le_bytes(*b[o..].first_chunk().unwrap());
         match class {
+            info::COMPLETION => {
+                let port = self.object(word(0), sys)?;
+                self.world.with(|w| match w.get(port)? {
+                    Object::Port(_) => Ok(()),
+                    _ => Err(status::OBJECT_TYPE_MISMATCH),
+                })?;
+                // Uma porta por arquivo, para sempre.
+                if !open.at.with(|p| p.port.is_none() && p.port.replace((port, word(8))).is_none()) {
+                    return Err(status::INVALID_PARAMETER);
+                }
+                return finish_io(a.0.rdx, 0, sys);
+            }
+            info::COMPLETION_MODE => {
+                open.at.with(|p| p.quiet = b[0] & 1 != 0);
+                return finish_io(a.0.rdx, 0, sys);
+            }
+            info::PIPE => {
+                self.set_pipe(&open, word(0) as u32 != 0, word(0) >> 32 != 0)?;
+                return finish_io(a.0.rdx, 0, sys);
+            }
+            _ => {}
+        }
+        let (Kind::File(id) | Kind::Directory(id)) = open.kind else { return Err(status::INVALID_DEVICE_REQUEST) };
+        match class {
             info::BASIC => {
-                let path = self.open(a.0.r10)?.path.clone();
+                let path = open.at.with(|p| p.path.clone());
                 let written = word(16) as i64;
                 if written > 0 {
                     let unix = (written as u64).saturating_sub(EPOCH_1601) / 10_000_000;
@@ -658,7 +461,7 @@ impl Handles {
                     return Err(status::INVALID_PARAMETER);
                 }
                 let name = wide(at + 20, bytes, sys)?;
-                let from = self.open(a.0.r10)?.path.clone();
+                let from = open.at.with(|p| p.path.clone());
                 let to = if word(8) == 0 && !name.starts_with('\\') {
                     // Nome simples: continua na mesma pasta.
                     let dir = path::split(&from).map_or("/", |p| p.0);
@@ -666,7 +469,7 @@ impl Handles {
                 } else {
                     match self.target_name(word(8), &name)? {
                         Target::Path(p, _) => p,
-                        Target::Device(_) => return Err(status::OBJECT_NAME_INVALID),
+                        _ => return Err(status::OBJECT_NAME_INVALID),
                     }
                 };
                 sys.files().rename(&from, &to, replace).map_err(|e| match e {
@@ -674,29 +477,29 @@ impl Handles {
                     FsError::IsDirectory => status::ACCESS_DENIED,
                     e => status_of(e),
                 })?;
-                self.open(a.0.r10)?.path = to;
+                open.at.with(|p| p.path = to);
             }
             info::DISPOSITION | info::DISPOSITION_EX => {
                 let delete = b[0] & 1 != 0;
-                if delete && let Kind::Directory(id) = kind {
-                    if self.open(a.0.r10)?.path == "/" {
+                if delete && let Kind::Directory(id) = open.kind {
+                    if open.at.with(|p| p.path == "/") {
                         return Err(status::ACCESS_DENIED);
                     }
                     if sys.files().next_entry(id, &mut 0).map_err(status_of)?.is_some() {
                         return Err(status::DIRECTORY_NOT_EMPTY);
                     }
                 }
-                self.open(a.0.r10)?.delete = delete;
+                open.at.with(|p| p.delete = delete);
             }
             info::POSITION => {
                 if word(0) > i64::MAX as u64 {
                     return Err(status::INVALID_PARAMETER);
                 }
-                self.open(a.0.r10)?.offset = word(0);
+                open.at.with(|p| p.offset = word(0));
             }
             info::ALLOCATION => {} // só reserva espaço adiantado
             info::END_OF_FILE => {
-                if self.open(a.0.r10)?.access & WRITE == 0 {
+                if !open.write || open.at.with(|p| p.append) {
                     return Err(status::ACCESS_DENIED);
                 }
                 sys.files().set_len(id, word(0)).map_err(status_of)?;
@@ -720,9 +523,16 @@ impl Handles {
             38 => 80,
             _ => return Err(status::INVALID_INFO_CLASS),
         };
-        let Kind::Directory(id) = self.kind(a.0.r10)? else { return Err(status::INVALID_PARAMETER) };
+        let open = self.file(a.0.r10)?;
+        let Kind::Directory(id) = open.kind else { return Err(status::INVALID_PARAMETER) };
         let pattern = if pattern == 0 { None } else { Some(unicode(pattern, sys)?) };
-        let o = self.open(a.0.r10)?;
+        // A posição fica fora do arquivo durante a leitura, que pode esperar o disco.
+        let mut o = open.at.with(|p| Position {
+            offset: p.offset,
+            path: p.path.clone(),
+            pattern: p.pattern.take(),
+            ..Position::default()
+        });
         let first = o.pattern.is_none();
         if first || restart && pattern.is_some() {
             o.pattern = Some(pattern.unwrap_or_default());
@@ -731,6 +541,7 @@ impl Handles {
             o.offset = 0;
         }
         let filter = o.pattern.clone().unwrap_or_default();
+        open.at.with(|p| p.pattern.clone_from(&o.pattern));
         let room = len.min(FILE_CHUNK);
         let (mut out, mut last) = (Vec::<u8>::new(), 0);
         loop {
@@ -783,6 +594,7 @@ impl Handles {
                 break;
             }
         }
+        open.at.with(|p| p.offset = o.offset);
         if out.is_empty() {
             return Err(if first { status::NO_SUCH_FILE } else { status::NO_MORE_FILES });
         }
@@ -792,13 +604,14 @@ impl Handles {
 
     pub fn volume(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let class = a.stack(0, sys)? as u32;
-        let kind = self.kind(a.0.r10)?;
+        let open = self.file(a.0.r10)?;
         let mut b = alloc::vec![0u8; 24];
         match class {
             info::FS_DEVICE => {
-                let device: u32 = match kind {
-                    Kind::Input | Kind::Output => 0x50,
-                    Kind::Null => 0x15,
+                let device: u32 = match open.kind {
+                    Kind::Console => 0x50,
+                    Kind::Null | Kind::Zero | Kind::Random => 0x15,
+                    Kind::Pipe(_) => 0x11,
                     _ => 7,
                 };
                 put(&mut b, 0, device.into());
@@ -819,6 +632,10 @@ impl Handles {
         sys.memory().write(a.0.r8, &b).map_err(code)?;
         finish_io(a.0.rdx, b.len() as u32, sys)
     }
+}
+
+fn at_device(at: &Position) -> Position {
+    Position { overlapped: at.overlapped, ..Position::default() }
 }
 
 /// DLL do disco de dados, pelo caminho completo (`C:\pasta\nome.dll`).

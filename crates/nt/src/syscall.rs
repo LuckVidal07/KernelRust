@@ -1,15 +1,20 @@
 //! Chamadas de sistema feitas pela nossa `ntdll`.
 
 use crate::exceptions;
-use crate::files::{Handles, read_library};
+use crate::files::read_library;
+use crate::handles::{Item, Table, clear, drop_item};
+use crate::io::{Operation, Try};
 use crate::pe::Image;
-use crate::threads::Threads;
-use abi::fs::Files;
-use abi::{Fault, LoadError, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
-use alloc::collections::BTreeMap;
+use crate::threads::Apc;
+use crate::world::{Object, World};
+use abi::io::Locked;
+use abi::{Common, ConsoleMode, Fault, LoadError, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use base::layout::{PAGE, USER_MIN, USER_TOP, align_down, align_up};
-use ntabi::{CURRENT_PROCESS, CURRENT_THREAD, Call, mem, status, teb};
+use ntabi::{CURRENT_PROCESS, Call, mem, status, teb};
 
 pub type Res = Result<(), u32>;
 
@@ -37,12 +42,20 @@ pub struct NtProcess {
     pub dispatcher: u64,
     /// Reservas de `NtAllocateVirtualMemory`: base e tamanho.
     regions: BTreeMap<u64, u64>,
-    pub files: Handles,
-    pub threads: Threads,
+    pub world: &'static World,
+    pub table: Arc<Locked<Table>>,
+    /// Pilha de cada thread, vazia na primeira, que dura até o fim.
+    pub threads: BTreeMap<u32, (u64, u64)>,
+    /// Operações que continuam enquanto o programa segue.
+    pub pending: Vec<Operation>,
+    pub tries: BTreeMap<u32, Try>,
+    pub apcs: BTreeMap<u32, VecDeque<Apc>>,
+    /// Falta entregar o `\n` de um fim de linha já iniciado.
+    pub pending_lf: bool,
 }
 
 impl NtProcess {
-    pub fn new(teb: u64, entry: u64, stack: u64) -> Self {
+    pub fn new(teb: u64, entry: u64, stack: u64, table: Arc<Locked<Table>>, world: &'static World) -> Self {
         Self {
             teb,
             entry,
@@ -50,8 +63,13 @@ impl NtProcess {
             started: false,
             dispatcher: 0,
             regions: BTreeMap::new(),
-            files: Handles::new(),
-            threads: Threads::default(),
+            world,
+            table,
+            threads: BTreeMap::new(),
+            pending: Vec::new(),
+            tries: BTreeMap::new(),
+            apcs: BTreeMap::new(),
+            pending_lf: false,
         }
     }
 
@@ -185,39 +203,15 @@ impl NtProcess {
             return Err(status::INVALID_HANDLE);
         }
         match call {
-            Call::TerminateProcess => Err(status::INVALID_HANDLE), // o próprio é tratado antes
-            Call::WriteFile => self.files.write(a, sys),
-            Call::ReadFile => self.files.read(a, sys),
-            Call::Close => {
-                if let Some(id) = self.files.close(r.r10, sys.files())? {
-                    self.threads.closed(id);
-                }
-                Ok(())
-            }
-            Call::CreateFile => self.files.create(a, false, sys),
-            Call::OpenFile => self.files.create(a, true, sys),
-            Call::QueryInformationFile => self.files.query(a, sys),
-            Call::SetInformationFile => self.files.set(a, sys),
-            Call::QueryDirectoryFile => self.files.list(a, sys),
-            Call::QueryFullAttributesFile => self.files.attributes(a, sys),
-            Call::QueryVolumeInformationFile => self.files.volume(a, sys),
-            Call::FlushBuffersFile => self.files.flush(a, sys),
-            Call::DuplicateObject => {
-                if r.r10 != CURRENT_PROCESS || r.r8 != CURRENT_PROCESS {
-                    return Err(status::INVALID_HANDLE);
-                }
-                if r.rdx == CURRENT_THREAD {
-                    let (h, first) = self.files.open_object(self.object(r.rdx, sys)?)?;
-                    if first {
-                        self.threads.opened(self.files.object(h)?);
-                    }
-                    return sys.memory().write(r.r9, &h.to_le_bytes()).map_err(code);
-                }
-                if let Some(id) = self.files.duplicate(a, sys)? {
-                    self.threads.closed(id);
-                }
-                Ok(())
-            }
+            Call::Close => self.close(r.r10, sys),
+            Call::CreateFile => self.create(a, false, sys),
+            Call::OpenFile => self.create(a, true, sys),
+            Call::QueryInformationFile => self.query_file(a, sys),
+            Call::SetInformationFile => self.set(a, sys),
+            Call::QueryDirectoryFile => self.list(a, sys),
+            Call::QueryFullAttributesFile => self.attributes(a, sys),
+            Call::QueryVolumeInformationFile => self.volume(a, sys),
+            Call::DuplicateObject => self.duplicate(a, sys),
             Call::AllocateVirtualMemory => self.allocate(a, sys),
             Call::FreeVirtualMemory => self.free(a, sys),
             Call::ProtectVirtualMemory => {
@@ -251,8 +245,37 @@ impl NtProcess {
                 self.dispatcher = r.r10;
                 Ok(())
             }
-            // As que podem suspender a thread são tratadas antes.
-            Call::DelayExecution
+            Call::OpenProcess => self.open_process(a, sys),
+            Call::QueryProcess => self.query_process(a, sys),
+            Call::OpenNamed => self.open_named(a, sys),
+            Call::HandleFlags => self.handle_flags(a, sys),
+            Call::CreatePipe => self.create_pipe(a, sys),
+            Call::CreateNamedPipe => self.create_named_pipe(a, sys),
+            Call::CancelIo => self.cancel_io(a, sys),
+            Call::CreatePort => self.publish(r.r10, 0, Object::Port(VecDeque::new()), sys),
+            Call::PostPort => self.post(a, sys),
+            Call::CreateJob => self.publish(r.r10, r.rdx, Object::Job { members: Vec::new(), limits: 0 }, sys),
+            Call::AssignJob => self.assign_job(a, sys),
+            Call::SetJob => self.set_job(a, sys),
+            Call::QueryJob => self.query_job(a, sys),
+            Call::TerminateJob => self.terminate_job(a, sys),
+            Call::QueueApc => self.queue_apc(a, sys),
+            Call::NextApc => self.next_apc(a, sys),
+            Call::ConsoleMode => {
+                sys.console_mode().with(|m| *m = ConsoleMode { lines: r.r10 & 1 != 0, echo: r.r10 & 2 != 0 });
+                Ok(())
+            }
+            // As que podem suspender ou encerrar a thread são tratadas antes.
+            Call::TerminateProcess
+            | Call::WriteFile
+            | Call::ReadFile
+            | Call::FlushBuffersFile
+            | Call::CreateProcess
+            | Call::PipeControl
+            | Call::WaitPipe
+            | Call::WaitIo
+            | Call::RemovePort
+            | Call::DelayExecution
             | Call::WaitForSingleObject
             | Call::WaitForMultipleObjects
             | Call::WaitOnAddress
@@ -311,29 +334,24 @@ impl NtProcess {
     }
 }
 
-impl Process for NtProcess {
-    fn finish(&mut self, files: &mut dyn Files) {
-        self.files.close_all(files);
-    }
-
-    fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
-        if !core::mem::replace(&mut self.started, true) {
-            // O número do processo só existe depois do carregamento.
-            let pid = u64::from(sys.pid()).to_le_bytes();
-            self.threads.start(self.teb, sys);
-            for at in [teb::PROCESS_ID, teb::THREAD_ID] {
-                let _ = sys.memory().write(self.teb + at as u64, &pid);
-            }
-        }
+impl NtProcess {
+    fn dispatch(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
         let Some(&call) = Call::ALL.get(r.rax as u32 as usize) else {
             sys.log_unknown(r.rax);
             return Outcome::Return(status::NOT_IMPLEMENTED.into());
         };
-        if call == Call::TerminateProcess && (r.r10 == CURRENT_PROCESS || r.r10 == 0) {
-            return Outcome::Exit(r.rdx as i32);
-        }
         let a = Args(r);
+        let done = |()| Outcome::Return(status::SUCCESS.into());
         let result = match call {
+            Call::TerminateProcess => self.terminate_process(&a, sys),
+            Call::WriteFile => self.write(&a, sys),
+            Call::ReadFile => self.read(&a, sys),
+            Call::FlushBuffersFile => self.flush(&a, sys),
+            Call::CreateProcess => self.create_process(&a, sys).map(done),
+            Call::PipeControl => self.pipe_control(&a, sys),
+            Call::WaitPipe => self.wait_pipe(&a, sys),
+            Call::WaitIo => self.until_done(Some(r.r10), r.rdx, 0, sys),
+            Call::RemovePort => self.remove(&a, sys),
             Call::DelayExecution => self.delay(&a, sys),
             Call::WaitForSingleObject => self.wait_one(&a, sys),
             Call::WaitForMultipleObjects => self.wait_many(&a, sys),
@@ -341,19 +359,50 @@ impl Process for NtProcess {
             Call::TerminateThread => self.terminate_thread(&a, sys),
             Call::Continue => self.continue_at(&a, sys),
             Call::RaiseException => self.raise(&a, sys),
-            _ => self.call(call, &a, sys).map(|()| Outcome::Return(status::SUCCESS.into())),
+            _ => self.call(call, &a, sys).map(done),
         };
-        result.unwrap_or_else(|e| match e {
-            // Leitura do teclado sem uma linha pronta.
-            status::PENDING => Outcome::Wait { until: None, input: true },
-            e => Outcome::Return(e.into()),
-        })
+        result.unwrap_or_else(|e| Outcome::Return(e.into()))
+    }
+}
+
+impl Process for NtProcess {
+    fn finish(&mut self, sys: &mut dyn Common) {
+        for o in core::mem::take(&mut self.pending) {
+            drop_item(Item::File(o.open), self.world, sys);
+        }
+        clear(&self.table, self.world, sys);
+        let threads: Vec<u32> = core::mem::take(&mut self.threads).into_keys().collect();
+        self.world.with(|w| w.forget(&threads, &self.table, sys));
+    }
+
+    fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
+        if !core::mem::replace(&mut self.started, true) {
+            // O número do processo só existe depois do carregamento.
+            let pid = sys.pid();
+            self.first_thread(sys);
+            self.world.with(|w| {
+                w.tables.entry(pid).or_insert_with(|| self.table.clone());
+            });
+            for at in [teb::PROCESS_ID, teb::THREAD_ID] {
+                let _ = sys.memory().write(self.teb + at as u64, &u64::from(pid).to_le_bytes());
+            }
+        }
+        if !self.pending.is_empty() {
+            self.pump(sys);
+        }
+        if !self.tries.is_empty() {
+            self.tries.remove(&sys.thread());
+        }
+        self.dispatch(r, sys)
     }
 
     fn resume(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
-        match self.threads.resume(sys) {
+        if !self.pending.is_empty() {
+            self.pump(sys);
+        }
+        match self.waiting(sys) {
             Some(outcome) => outcome,
-            None => self.syscall(r, sys),
+            None => self.dispatch(r, sys),
         }
     }
 
@@ -431,19 +480,33 @@ fn commit(m: &mut dyn Memory, base: u64, len: u64, prot: Prot, fresh: bool) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use abi::testing::Fake;
+    use abi::fs::Files as _;
     use ntabi::{STDIN, STDOUT, info};
 
-    const AREA: u64 = 0x10_0000;
-    fn setup() -> (NtProcess, Fake) {
+    pub const AREA: u64 = 0x10_0000;
+    /// Processo ligado ao console, em um mundo só dele.
+    pub fn process(teb: u64, entry: u64) -> NtProcess {
+        let world = Box::leak(Box::new(Locked::new(crate::world::State::new())));
+        let console = abi::io::Open::device(abi::io::Kind::Console, true, true);
+        let (table, _) = crate::processes::standard(core::array::from_fn(|_| Some(console.clone())));
+        NtProcess::new(teb, entry, 0, Arc::new(Locked::new(table)), world)
+    }
+    pub fn setup() -> (NtProcess, Fake) {
         let mut f = Fake::default();
         f.map(AREA, 4 * PAGE, Prot::RW).unwrap();
-        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0), f)
+        (process(AREA + 2 * PAGE, 0x7000), f)
+    }
+    pub fn go(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> u32 {
+        match run(p, s, call, a) {
+            Outcome::Return(v) => v as u32,
+            o => panic!("{o:?}"),
+        }
     }
     /// Quatro argumentos em registradores e os demais na pilha.
-    fn go(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> u32 {
+    pub fn run(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> Outcome {
         let at = |i: usize| a.get(i).copied().unwrap_or(0);
         let rsp = AREA + PAGE;
         for i in 4..a.len() {
@@ -451,16 +514,21 @@ mod tests {
         }
         let r =
             SyscallRegs { rax: call as u64, r10: at(0), rdx: at(1), r8: at(2), r9: at(3), rsp, ..Default::default() };
-        match p.syscall(&r, s) {
-            Outcome::Return(v) => v as u32,
-            o => panic!("{o:?}"),
-        }
+        p.syscall(&r, s)
     }
-    fn put(s: &mut Fake, at: u64, v: u64) -> u64 {
+    /// Continua a última chamada, com os argumentos que ainda estão na pilha.
+    pub fn again(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> Outcome {
+        let at = |i: usize| a.get(i).copied().unwrap_or(0);
+        let rsp = AREA + PAGE;
+        let r =
+            SyscallRegs { rax: call as u64, r10: at(0), rdx: at(1), r8: at(2), r9: at(3), rsp, ..Default::default() };
+        p.resume(&r, s)
+    }
+    pub fn put(s: &mut Fake, at: u64, v: u64) -> u64 {
         s.write(AREA + at, &v.to_le_bytes()).unwrap();
         AREA + at
     }
-    fn val(s: &mut Fake, at: u64) -> u64 {
+    pub fn val(s: &mut Fake, at: u64) -> u64 {
         read_u64(s, AREA + at).unwrap()
     }
     const ME: u64 = CURRENT_PROCESS;
@@ -564,14 +632,14 @@ mod tests {
     }
 
     /// Escreve um texto e o UNICODE_STRING dele; devolve o endereço da estrutura.
-    fn text(s: &mut Fake, at: u64, t: &str) -> u64 {
+    pub fn text(s: &mut Fake, at: u64, t: &str) -> u64 {
         let b: Vec<u8> = t.encode_utf16().flat_map(u16::to_le_bytes).collect();
         put(s, at, b.len() as u64);
         put(s, at + 8, AREA + at + 16);
         s.write(AREA + at + 16, &b).unwrap();
         AREA + at
     }
-    fn object(s: &mut Fake, root: u64, name: &str) -> u64 {
+    pub fn object(s: &mut Fake, root: u64, name: &str) -> u64 {
         let t = text(s, 0x3000, name);
         put(s, 0x2f08, root);
         put(s, 0x2f10, t);
@@ -640,7 +708,7 @@ mod tests {
         assert_eq!(go(&mut p, &mut s, Call::Close, &[f]), status::INVALID_HANDLE);
         assert!(s.volume.stat("/pasta/ação.txt").is_err());
         assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &delete), 0);
-        p.finish(&mut s.volume);
+        p.finish(&mut s);
         assert!(s.volume.stat("/pasta").is_err());
     }
 

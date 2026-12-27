@@ -4,9 +4,11 @@
 
 use crate::syscall::Errno::{self, *};
 use crate::syscall::{CHUNK, NS, Res, console_stat, read_words};
-use abi::fs::{DirEntry, FileId, Files, FsError, Info, OpenOptions, path};
-use abi::{Memory, Services};
+use abi::fs::{DirEntry, FileId, FsError, Info, OpenOptions, path};
+use abi::io::{self, Kind, Open, Peek, Position};
+use abi::{Common, Memory, Services};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const MAX_FDS: usize = 256;
@@ -14,6 +16,8 @@ const MAX_PATH: usize = 4096;
 /// Maior trecho de arquivo copiado por vez.
 const FILE_CHUNK: u64 = 64 * 1024;
 const AT_FDCWD: i32 = -100;
+/// Até este tamanho, uma escrita em um cano entra inteira ou espera.
+const PIPE_BUF: usize = 4096;
 
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
@@ -21,6 +25,7 @@ const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 const O_DIRECTORY: u32 = 0o200_000;
 const O_CLOEXEC: u32 = 0o2_000_000;
+const O_NONBLOCK: u32 = 0o4000;
 const O_PATH: u32 = 0o10_000_000;
 const O_TMPFILE: u32 = 0o20_000_000;
 
@@ -41,44 +46,37 @@ impl From<FsError> for Errno {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Console,
-    Null,
-    Zero,
-    Random,
-    File(FileId),
-    Directory(FileId),
-}
-
-/// Abertura de um arquivo, que `dup` compartilha entre descritores.
-struct Open {
-    kind: Kind,
-    flags: u32,
-    offset: u64,
-    path: String,
-    refs: u32,
-}
-
-impl Open {
-    fn readable(&self) -> bool {
-        self.flags & 3 != 1 && self.flags & O_PATH == 0
-    }
-    fn writable(&self) -> bool {
-        self.flags & 3 != 0 && self.flags & O_PATH == 0
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Fd {
-    open: usize,
+    open: Arc<Open>,
     cloexec: bool,
+}
+
+/// Como `fcntl` descreve o modo de abertura.
+fn flags_of(o: &Open) -> u32 {
+    let mode = match (o.read, o.write) {
+        (true, true) => 2,
+        (false, true) => 1,
+        (true, false) => 0,
+        (false, false) => O_PATH,
+    };
+    let kind = if let Kind::Directory(_) = o.kind { O_DIRECTORY } else { 0 };
+    let (append, nonblocking) = o.at.with(|p| (p.append, p.nonblocking));
+    mode | kind | if append { O_APPEND } else { 0 } | if nonblocking { O_NONBLOCK } else { 0 }
+}
+
+/// Situação de um descritor para `poll` e `select`.
+#[derive(Clone, Copy, Default)]
+pub struct Ready {
+    pub read: bool,
+    pub write: bool,
+    /// O outro lado foi embora.
+    pub closed: bool,
 }
 
 pub struct Table {
     fds: Vec<Option<Fd>>,
-    opens: Vec<Option<Open>>,
-    cwd: String,
+    pub cwd: String,
 }
 
 /// Onde uma leitura ou escrita acontece.
@@ -132,13 +130,21 @@ pub fn read_path(mem: &mut dyn Memory, addr: u64) -> Result<String, Errno> {
 }
 
 impl Table {
-    pub fn new(cwd: &str) -> Self {
-        let console = Open { kind: Kind::Console, flags: 2, offset: 0, path: String::new(), refs: 3 };
-        Self {
-            fds: alloc::vec![Some(Fd { open: 0, cloexec: false }); 3],
-            opens: alloc::vec![Some(console)],
-            cwd: String::from(cwd),
-        }
+    /// Os três primeiros descritores são os dados.
+    pub fn new(cwd: &str, streams: [Option<Arc<Open>>; 3]) -> Self {
+        let fds = streams.into_iter().map(|s| s.map(|open| Fd { open, cloexec: false })).collect();
+        Self { fds, cwd: String::from(cwd) }
+    }
+
+    /// Cópia para um processo novo; com `exec`, sem os descritores marcados para fechar.
+    pub fn inherit(&self, exec: bool) -> Self {
+        let fds = self.fds.iter().map(|f| f.as_ref().filter(|f| !(exec && f.cloexec)).cloned()).collect();
+        Self { fds, cwd: self.cwd.clone() }
+    }
+
+    /// Entrada, saída e saída de erros, para um programa da outra camada.
+    pub fn streams(&self) -> [Option<Arc<Open>>; 3] {
+        core::array::from_fn(|i| self.fds.get(i)?.as_ref().filter(|f| !f.cloexec).map(|f| f.open.clone()))
     }
 
     fn fd(&mut self, fd: u64) -> Result<&mut Fd, Errno> {
@@ -146,17 +152,16 @@ impl Table {
         self.fds.get_mut(fd as u32 as usize).and_then(Option::as_mut).ok_or(Badf)
     }
 
-    fn open(&mut self, fd: u64) -> Result<&mut Open, Errno> {
-        let i = self.fd(fd)?.open;
-        self.opens[i].as_mut().ok_or(Badf)
+    fn open(&self, fd: u64) -> Result<&Arc<Open>, Errno> {
+        self.fds.get(fd as u32 as usize).and_then(Option::as_ref).map(|f| &f.open).ok_or(Badf)
     }
 
-    pub fn check(&mut self, fd: u64) -> Result<(), Errno> {
-        self.fd(fd).map(|_| ())
+    pub fn check(&self, fd: u64) -> Result<(), Errno> {
+        self.open(fd).map(|_| ())
     }
 
-    pub fn is_console(&mut self, fd: u64) -> Result<bool, Errno> {
-        Ok(self.open(fd)?.kind == Kind::Console)
+    pub fn is_console(&self, fd: u64) -> Result<bool, Errno> {
+        Ok(self.open(fd)?.is_console())
     }
 
     /// Menor número livre a partir de `min`.
@@ -173,46 +178,84 @@ impl Table {
 
     fn install(&mut self, kind: Kind, flags: u32, path: String) -> Res {
         let fd = self.free_slot(0)?;
-        let open = self.opens.iter().position(Option::is_none).unwrap_or_else(|| {
-            self.opens.push(None);
-            self.opens.len() - 1
-        });
-        self.opens[open] = Some(Open { kind, flags: flags & !O_CLOEXEC, offset: 0, path, refs: 1 });
-        self.fds[fd] = Some(Fd { open, cloexec: flags & O_CLOEXEC != 0 });
+        let path_only = flags & O_PATH != 0;
+        let (read, write) = (flags & 3 != 1 && !path_only, flags & 3 != 0 && !path_only);
+        let at = Position {
+            path,
+            append: flags & O_APPEND != 0,
+            nonblocking: flags & O_NONBLOCK != 0,
+            ..Position::default()
+        };
+        self.fds[fd] = Some(Fd { open: Open::new(kind, read, write, at), cloexec: flags & O_CLOEXEC != 0 });
         Ok(fd as u64)
     }
 
-    pub fn close(&mut self, fd: u64, files: &mut dyn Files) -> Res {
-        let i = self.fd(fd)?.open;
-        self.fds[fd as u32 as usize] = None;
-        let open = self.opens[i].as_mut().ok_or(Badf)?;
-        open.refs -= 1;
-        if open.refs == 0 {
-            if let Kind::File(id) | Kind::Directory(id) = open.kind {
-                files.close(id);
-            }
-            self.opens[i] = None;
+    /// `pipe2`.
+    pub fn pipe(&mut self, out: u64, flags: u64, sys: &mut dyn Services) -> Res {
+        let flags = flags as u32;
+        if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+            return Err(Inval);
+        }
+        // Confere antes de criar: os números não podem se perder.
+        sys.memory().write(out, &[0; 8])?;
+        let mut numbers = [0; 8];
+        let a = self.free_slot(0)?;
+        let b = self.free_slot(a + 1)?;
+        for (i, (fd, open)) in [a, b].into_iter().zip(Open::pipe()).enumerate() {
+            open.at.with(|p| p.nonblocking = flags & O_NONBLOCK != 0);
+            self.fds[fd] = Some(Fd { open, cloexec: flags & O_CLOEXEC != 0 });
+            numbers[i * 4..][..4].copy_from_slice(&(fd as u32).to_le_bytes());
+        }
+        sys.memory().write(out, &numbers)?;
+        Ok(0)
+    }
+
+    pub fn close(&mut self, fd: u64, sys: &mut dyn Common) -> Res {
+        self.fd(fd)?;
+        if let Some(f) = self.fds[fd as u32 as usize].take() {
+            io::close(f.open, sys);
         }
         Ok(0)
     }
 
-    pub fn close_all(&mut self, files: &mut dyn Files) {
-        for fd in 0..self.fds.len() {
-            let _ = self.close(fd as u64, files);
+    pub fn close_all(&mut self, sys: &mut dyn Common) {
+        for f in self.fds.drain(..).flatten() {
+            io::close(f.open, sys);
         }
     }
 
+    /// `close_range`.
+    pub fn close_range(&mut self, first: u64, last: u64, flags: u64, sys: &mut dyn Common) -> Res {
+        const CLOEXEC: u64 = 4;
+        let (first, last) = (first as u32, last as u32);
+        if first > last || flags & !(CLOEXEC | 2) != 0 {
+            return Err(Inval);
+        }
+        for fd in first as usize..self.fds.len().min((last as usize).saturating_add(1)) {
+            match &mut self.fds[fd] {
+                Some(f) if flags & CLOEXEC != 0 => f.cloexec = true,
+                Some(_) => {
+                    let _ = self.close(fd as u64, sys);
+                }
+                None => {}
+            }
+        }
+        Ok(0)
+    }
+
     pub fn dup(&mut self, fd: u64, min: u64, cloexec: bool) -> Res {
-        let open = self.fd(fd)?.open;
+        let open = self.open(fd)?.clone();
+        // Se não couber, a cópia some sem fechar nada: o original continua aberto.
         if min >= MAX_FDS as u64 {
             return Err(Inval);
         }
         let new = self.free_slot(min as usize)?;
-        self.share(open, new, cloexec)
+        self.fds[new] = Some(Fd { open, cloexec });
+        Ok(new as u64)
     }
 
-    pub fn dup_to(&mut self, fd: u64, new: u64, cloexec: bool, files: &mut dyn Files) -> Res {
-        let open = self.fd(fd)?.open;
+    pub fn dup_to(&mut self, fd: u64, new: u64, cloexec: bool, sys: &mut dyn Common) -> Res {
+        let open = self.open(fd)?.clone();
         let new = new as u32 as usize;
         if new >= MAX_FDS {
             return Err(Badf);
@@ -220,12 +263,7 @@ impl Table {
         if new >= self.fds.len() {
             self.fds.resize(new + 1, None);
         }
-        let _ = self.close(new as u64, files);
-        self.share(open, new, cloexec)
-    }
-
-    fn share(&mut self, open: usize, new: usize, cloexec: bool) -> Res {
-        self.opens[open].as_mut().ok_or(Badf)?.refs += 1;
+        let _ = self.close(new as u64, sys);
         self.fds[new] = Some(Fd { open, cloexec });
         Ok(new as u64)
     }
@@ -238,20 +276,56 @@ impl Table {
                 self.fd(fd)?.cloexec = arg & 1 != 0;
                 Ok(0)
             }
-            3 => Ok(self.open(fd)?.flags.into()),
+            3 => Ok(flags_of(self.open(fd)?).into()),
             4 => {
-                let o = self.open(fd)?;
-                o.flags = o.flags & !O_APPEND | arg as u32 & O_APPEND;
+                self.open(fd)?.at.with(|p| {
+                    p.append = arg as u32 & O_APPEND != 0;
+                    p.nonblocking = arg as u32 & O_NONBLOCK != 0;
+                });
                 Ok(0)
             }
             _ => {
-                self.fd(fd)?;
+                self.check(fd)?;
                 Err(Inval)
             }
         }
     }
 
+    pub fn ready(&self, fd: u64, sys: &mut dyn Services) -> Result<Ready, Errno> {
+        let o = self.open(fd)?;
+        Ok(match &o.kind {
+            Kind::Console => Ready { read: sys.console_ready(), write: true, closed: false },
+            Kind::Pipe(_) => {
+                let ends = o.ends().unwrap_or_default();
+                let mut b = [0; 1];
+                let input = ends.input.map(|c| c.peek(&mut b));
+                let reader = ends.output.as_ref().is_none_or(|c| c.has_reader());
+                Ready {
+                    read: matches!(input, Some(Peek::Data { .. })),
+                    write: ends.output.is_some_and(|c| !c.has_reader() || c.room() >= PIPE_BUF),
+                    closed: input == Some(Peek::Closed) || !reader,
+                }
+            }
+            _ => Ready { read: true, write: true, closed: false },
+        })
+    }
+
+    /// `ioctl(FIONREAD)`: quanto dá para ler sem esperar.
+    pub fn available(&self, fd: u64) -> Result<u32, Errno> {
+        let ends = self.open(fd)?.ends().ok_or(Notty)?;
+        Ok(ends.input.map_or(0, |c| c.available().0 as u32))
+    }
+
     // ---- caminhos ----
+
+    /// Caminho de uma pasta aberta.
+    fn folder(&self, fd: u64) -> Result<String, Errno> {
+        let o = self.open(fd)?;
+        if !matches!(o.kind, Kind::Directory(_)) {
+            return Err(Notdir);
+        }
+        Ok(o.at.with(|p| p.path.clone()))
+    }
 
     /// Caminho absoluto e se ele exige uma pasta (terminava em barra).
     fn resolve(&mut self, dir: u64, addr: u64, mem: &mut dyn Memory) -> Result<(String, bool), Errno> {
@@ -260,18 +334,14 @@ impl Table {
             return Err(Noent);
         }
         let base = if text.starts_with('/') || dir as i32 == AT_FDCWD {
-            self.cwd.as_str()
+            self.cwd.clone()
         } else {
-            let o = self.open(dir)?;
-            if !matches!(o.kind, Kind::Directory(_)) {
-                return Err(Notdir);
-            }
-            o.path.as_str()
+            self.folder(dir)?
         };
-        Ok((path::join(base, &text), text.ends_with('/')))
+        Ok((path::join(&base, &text), text.ends_with('/')))
     }
 
-    fn path(&mut self, dir: u64, addr: u64, sys: &mut dyn Services) -> Result<String, Errno> {
+    pub fn path(&mut self, dir: u64, addr: u64, sys: &mut dyn Services) -> Result<String, Errno> {
         Ok(self.resolve(dir, addr, sys.memory())?.0)
     }
 
@@ -330,6 +400,12 @@ impl Table {
     pub fn fstat(&mut self, fd: u64, out: u64, sys: &mut dyn Services) -> Res {
         let st = match self.open(fd)?.kind {
             Kind::File(id) | Kind::Directory(id) => stat(&sys.files().info(id)?),
+            Kind::Pipe(_) => {
+                let mut st = console_stat();
+                st[24..28].copy_from_slice(&0o10600u32.to_le_bytes()); // cano
+                st[40..48].fill(0);
+                st
+            }
             _ => console_stat(),
         };
         sys.memory().write(out, &st)?;
@@ -390,13 +466,19 @@ impl Table {
     pub fn ftruncate(&mut self, fd: u64, len: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
         match o.kind {
-            Kind::File(id) if o.writable() && len <= i64::MAX as u64 => sys.files().set_len(id, len)?,
+            Kind::File(id) if o.write && len <= i64::MAX as u64 => sys.files().set_len(id, len)?,
             _ => return Err(Inval),
         }
         Ok(0)
     }
 
-    pub fn readlink(&mut self, dir: u64, addr: u64, sys: &mut dyn Services) -> Res {
+    /// O único atalho que existe é o do próprio programa.
+    pub fn readlink(&mut self, dir: u64, addr: u64, out: u64, len: u64, exe: &str, sys: &mut dyn Services) -> Res {
+        if self.path(dir, addr, sys)? == "/proc/self/exe" {
+            let n = exe.len().min(len as usize);
+            sys.memory().write(out, &exe.as_bytes()[..n])?;
+            return Ok(n as u64);
+        }
         self.exists(dir, addr, sys).and(Err(Inval)) // existe, mas não é atalho
     }
 
@@ -405,7 +487,7 @@ impl Table {
     pub fn set_times(&mut self, dir: u64, addr: u64, times: u64, unit: u64, sys: &mut dyn Services) -> Res {
         const NOW: u64 = 0x3fff_ffff;
         const OMIT: u64 = 0x3fff_fffe;
-        let path = if addr == 0 { self.open(dir)?.path.clone() } else { self.path(dir, addr, sys)? };
+        let path = if addr == 0 { self.open(dir)?.at.with(|p| p.path.clone()) } else { self.path(dir, addr, sys)? };
         let now = sys.boot_time() + sys.uptime_ns() / NS;
         let when = if times == 0 {
             now
@@ -438,11 +520,7 @@ impl Table {
     }
 
     pub fn fchdir(&mut self, fd: u64) -> Res {
-        let o = self.open(fd)?;
-        if !matches!(o.kind, Kind::Directory(_)) {
-            return Err(Notdir);
-        }
-        self.cwd = o.path.clone();
+        self.cwd = self.folder(fd)?;
         Ok(0)
     }
 
@@ -460,26 +538,28 @@ impl Table {
 
     pub fn read(&mut self, fd: u64, addr: u64, len: u64, at: At, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
-        if !o.readable() {
+        if !o.read {
             return Err(Badf);
+        }
+        if let (At::Offset(_), Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_)) = (at, &o.kind) {
+            return Err(Spipe);
         }
         if len == 0 {
             return Ok(0);
         }
-        let n = len.min(CHUNK as u64) as usize;
-        let mut small = [0; CHUNK];
-        let n = match (o.kind, at) {
-            (Kind::Directory(_), _) => return Err(Isdir),
-            (Kind::File(id), _) => {
+        match &o.kind {
+            Kind::Directory(_) => Err(Isdir),
+            Kind::Null => Ok(0),
+            Kind::File(id) => {
                 let mut pos = match at {
-                    At::Current => o.offset,
+                    At::Current => o.at.with(|p| p.offset),
                     At::Offset(p) => p,
                 };
                 let mut buf = alloc::vec![0; len.min(FILE_CHUNK) as usize];
                 let (mut done, mut result) = (0, Ok(()));
                 while done < len {
                     let want = (len - done).min(FILE_CHUNK) as usize;
-                    let step = sys.files().read_at(id, pos, &mut buf[..want]).map_err(Errno::from);
+                    let step = sys.files().read_at(*id, pos, &mut buf[..want]).map_err(Errno::from);
                     let step = step.and_then(|n| Ok(sys.memory().write(addr + done, &buf[..n]).map(|_| n)?));
                     match step {
                         Ok(n) => {
@@ -496,41 +576,71 @@ impl Table {
                     }
                 }
                 if let At::Current = at {
-                    o.offset = pos;
+                    o.at.with(|p| p.offset = pos);
                 }
-                return if done > 0 { Ok(done) } else { result.map(|_| 0) };
+                if done > 0 { Ok(done) } else { result.map(|_| 0) }
             }
-            (_, At::Offset(_)) => return Err(Spipe),
-            (Kind::Console, _) => sys.console_read(&mut small[..n]).ok_or(Pending)?,
-            (Kind::Null, _) => 0,
-            (Kind::Zero | Kind::Random, _) => {
+            Kind::Console => {
+                let mut small = [0; CHUNK];
+                let n = sys.console_read(&mut small[..len.min(CHUNK as u64) as usize]).ok_or(Pending)?;
+                sys.memory().write(addr, &small[..n])?;
+                Ok(n as u64)
+            }
+            Kind::Zero | Kind::Random => {
                 let len = len.min(FILE_CHUNK);
+                let mut small = [0; CHUNK];
                 for done in (0..len).step_by(CHUNK) {
                     let part = &mut small[..(len - done).min(CHUNK as u64) as usize];
-                    if o.kind == Kind::Random && !sys.random(part) {
+                    if let Kind::Random = o.kind
+                        && !sys.random(part)
+                    {
                         return Err(Io);
                     }
                     sys.memory().write(addr.wrapping_add(done), part)?;
                 }
-                return Ok(len);
+                Ok(len)
             }
-        };
-        sys.memory().write(addr, &small[..n])?;
-        Ok(n as u64)
+            Kind::Pipe(_) => {
+                let input = o.ends().and_then(|e| e.input).ok_or(Badf)?;
+                let mut buf = alloc::vec![0; len.min(FILE_CHUNK) as usize];
+                match input.peek(&mut buf) {
+                    Peek::Data { len, .. } => {
+                        sys.memory().write(addr, &buf[..len])?;
+                        input.consume(len);
+                        sys.notify();
+                        Ok(len as u64)
+                    }
+                    Peek::Closed => Ok(0),
+                    Peek::Empty if o.at.with(|p| p.nonblocking) => Err(Again),
+                    Peek::Empty => Err(Blocked),
+                }
+            }
+        }
     }
 
-    pub fn write(&mut self, fd: u64, addr: u64, len: u64, at: At, sys: &mut dyn Services) -> Res {
+    /// `before` é o que uma escrita interrompida pela espera já tinha entregado.
+    pub fn write(
+        &mut self,
+        fd: u64,
+        addr: u64,
+        len: u64,
+        at: At,
+        before: &mut u64,
+        sys: &mut dyn Services,
+    ) -> Res {
         let o = self.open(fd)?;
-        if !o.writable() {
+        if !o.write {
             return Err(Badf);
         }
-        if let (At::Offset(_), Kind::Console | Kind::Null | Kind::Zero | Kind::Random) = (at, o.kind) {
+        if let (At::Offset(_), Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_)) = (at, &o.kind) {
             return Err(Spipe);
         }
-        let mut pos = match (at, o.kind) {
-            (At::Current, Kind::File(id)) if o.flags & O_APPEND != 0 => sys.files().info(id)?.size,
-            (At::Current, _) => o.offset,
-            (At::Offset(p), _) => p,
+        if let Kind::Pipe(_) = o.kind {
+            return Self::write_pipe(o, addr, len, before, sys);
+        }
+        let mut pos = match at {
+            At::Current => 0,
+            At::Offset(p) => p,
         };
         let chunk = if let Kind::File(_) = o.kind { FILE_CHUNK } else { CHUNK as u64 };
         let mut buf = alloc::vec![0; len.min(chunk) as usize];
@@ -539,8 +649,20 @@ impl Table {
             let part = &mut buf[..(len - done).min(chunk) as usize];
             let mut step = || -> Result<(), Errno> {
                 sys.memory().read(addr.checked_add(done).ok_or(Fault)?, part)?;
-                match o.kind {
-                    Kind::File(id) => sys.files().write_at(id, pos, part)?,
+                match &o.kind {
+                    Kind::File(id) => {
+                        if let At::Current = at {
+                            // Outros processos podem escrever pela mesma abertura.
+                            let end = if o.at.with(|p| p.append) { Some(sys.files().info(*id)?.size) } else { None };
+                            pos = o.at.with(|p| {
+                                let start = end.unwrap_or(p.offset);
+                                p.offset = start.saturating_add(part.len() as u64);
+                                start
+                            });
+                        }
+                        sys.files().write_at(*id, pos, part)?;
+                        pos += part.len() as u64;
+                    }
                     Kind::Console => sys.console_write(part),
                     _ => {}
                 }
@@ -548,39 +670,67 @@ impl Table {
             };
             result = step();
             if result.is_err() {
+                if let (Kind::File(_), At::Current) = (&o.kind, at) {
+                    o.at.with(|p| p.offset = p.offset.min(pos));
+                }
                 break;
             }
             done += part.len() as u64;
-            pos += part.len() as u64;
-        }
-        if let At::Current = at {
-            o.offset = pos;
         }
         if done > 0 { Ok(done) } else { result.map(|_| 0) }
     }
 
+    fn write_pipe(o: &Open, addr: u64, len: u64, done: &mut u64, sys: &mut dyn Services) -> Res {
+        let output = o.ends().and_then(|e| e.output).ok_or(Badf)?;
+        let nonblocking = o.at.with(|p| p.nonblocking);
+        let mut buf = alloc::vec![0; (len - *done).min(FILE_CHUNK) as usize];
+        while *done < len {
+            if !output.has_reader() {
+                return if *done > 0 { Ok(*done) } else { Err(Pipe) };
+            }
+            let room = output.room();
+            // As escritas pequenas de vários processos não se misturam.
+            if room == 0 || len <= PIPE_BUF as u64 && (room as u64) < len {
+                return match (nonblocking, *done) {
+                    (true, 0) => Err(Again),
+                    (true, n) => Ok(n),
+                    (false, _) => Err(Blocked),
+                };
+            }
+            let part = &mut buf[..((len - *done) as usize).min(room).min(FILE_CHUNK as usize)];
+            if let Err(e) = sys.memory().read(addr.checked_add(*done).ok_or(Fault)?, part) {
+                return if *done > 0 { Ok(*done) } else { Err(e.into()) };
+            }
+            *done += output.write(part, true, true).unwrap_or(0) as u64;
+            sys.notify();
+        }
+        Ok(len)
+    }
+
     pub fn seek(&mut self, fd: u64, offset: u64, whence: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
-        let base = match (o.kind, whence) {
-            (Kind::Console, _) => return Err(Spipe),
+        let base = match (&o.kind, whence) {
+            (Kind::Console | Kind::Pipe(_), _) => return Err(Spipe),
             (Kind::File(_) | Kind::Directory(_), 0) => 0,
-            (Kind::File(_) | Kind::Directory(_), 1) => o.offset,
-            (Kind::File(id), 2) => sys.files().info(id)?.size,
+            (Kind::File(_) | Kind::Directory(_), 1) => o.at.with(|p| p.offset),
+            (Kind::File(id), 2) => sys.files().info(*id)?.size,
             (Kind::Null | Kind::Zero | Kind::Random, _) => return Ok(0),
             _ => return Err(Inval),
         };
-        o.offset = base.checked_add_signed(offset as i64).filter(|&p| p <= i64::MAX as u64).ok_or(Inval)?;
-        Ok(o.offset)
+        let to = base.checked_add_signed(offset as i64).filter(|&p| p <= i64::MAX as u64).ok_or(Inval)?;
+        o.at.with(|p| p.offset = to);
+        Ok(to)
     }
 
     pub fn list(&mut self, fd: u64, addr: u64, len: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
         let Kind::Directory(id) = o.kind else { return Err(Notdir) };
+        let mut position = o.at.with(|p| p.offset);
         let mut out: Vec<u8> = Vec::new();
         let room = len.min(FILE_CHUNK) as usize;
         loop {
             // As duas primeiras posições são `.` e `..`, que o disco não mostra.
-            let (entry, next) = match o.offset {
+            let (entry, next) = match position {
                 p @ 0..2 => {
                     let name = String::from(if p == 0 { "." } else { ".." });
                     (DirEntry { name, info: Info { directory: true, ..Info::default() } }, p + 1)
@@ -605,8 +755,9 @@ impl Table {
             out.push(if entry.info.directory { 4 } else { 8 });
             out.extend(entry.name.as_bytes());
             out.resize(start + size, 0);
-            o.offset = next;
+            position = next;
         }
+        o.at.with(|p| p.offset = position);
         sys.memory().write(addr, &out)?;
         Ok(out.len() as u64)
     }
@@ -615,7 +766,7 @@ impl Table {
     pub fn map(&mut self, fd: u64, offset: u64, shared: bool, write: bool) -> Result<(FileId, u64), Errno> {
         let o = self.open(fd)?;
         let Kind::File(id) = o.kind else { return Err(Nodev) };
-        if !o.readable() {
+        if !o.read {
             return Err(Acces);
         }
         // Escrita compartilhada precisaria voltar ao disco.

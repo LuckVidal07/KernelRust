@@ -7,12 +7,17 @@
 
 extern crate alloc;
 
+pub mod io;
+mod life;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 pub use fs;
 use fs::Files;
+pub use life::{Launch, LaunchError, Life, lethal};
 
 /// A quem um processo pertence. Definida ao carregar o executável e imutável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,16 +143,45 @@ pub trait Host {
     fn file(&self, name: &str) -> Option<&'static [u8]>;
 }
 
-/// O que o kernel oferece a um processo durante uma chamada de sistema.
-pub trait Services: Host {
-    fn memory(&mut self) -> &mut dyn Memory;
+/// O que continua disponível enquanto um processo termina.
+pub trait Common {
     /// Disco de dados. Sem disco, toda operação devolve `NoVolume`.
     fn files(&mut self) -> &mut dyn Files;
+    /// Acorda uma thread que esteja em `Outcome::Wait` ou suspensa.
+    fn wake(&mut self, thread: u32);
+    /// Algo dividido entre processos mudou: quem espera com `shared` deve olhar de novo.
+    fn notify(&mut self);
+    /// Encerra outro processo.
+    fn kill(&mut self, life: &Life, code: i32);
+}
+
+/// O que o kernel oferece a um processo durante uma chamada de sistema.
+pub trait Services: Host + Common {
+    fn memory(&mut self) -> &mut dyn Memory;
     fn pid(&self) -> u32;
+    /// O processo atual.
+    fn life(&self) -> Arc<Life>;
+    /// Todos os processos que ainda não terminaram.
+    fn lives(&self) -> Vec<Arc<Life>>;
+    /// Entrega um sinal a um processo Linux; um de Windows é encerrado se o sinal faria
+    /// isso.
+    fn signal(&mut self, life: &Life, signal: u32);
+    /// Executa um programa em um processo novo.
+    fn launch(&mut self, launch: &mut Launch) -> Result<Arc<Life>, LaunchError>;
+    /// Prepara a troca do programa deste processo por outro. Se der certo, a chamada deve
+    /// devolver `Outcome::Replace`.
+    fn replace(&mut self, launch: &mut Launch) -> Result<(), LaunchError>;
+    /// Cria um processo que continua do mesmo ponto, com zero como resultado da chamada.
+    /// `None` se não houver recursos: `process` é então descartado sem `finish`.
+    fn fork(&mut self, process: Box<dyn Process>, how: &Fork) -> Option<Arc<Life>>;
     fn console_write(&mut self, data: &[u8]);
     /// Copia uma linha digitada. `None` se ainda não há uma completa: a camada deve
     /// devolver `Outcome::Wait` com `input` e tentar de novo em `resume`.
     fn console_read(&mut self, buf: &mut [u8]) -> Option<usize>;
+    /// Há uma linha para `console_read`?
+    fn console_ready(&mut self) -> bool;
+    /// Modo do teclado. O console o devolve ao normal quando o programa termina.
+    fn console_mode(&mut self) -> &'static io::Locked<ConsoleMode>;
     /// (linhas, colunas)
     fn console_size(&self) -> (u16, u16);
     /// Tempo desde o início do kernel.
@@ -165,8 +199,6 @@ pub trait Services: Host {
     fn thread(&self) -> u32;
     /// Cria uma thread neste processo. Ela só começa depois desta chamada.
     fn spawn(&mut self, start: Start) -> Option<u32>;
-    /// Acorda uma thread deste processo que esteja em `Outcome::Wait` ou suspensa.
-    fn wake(&mut self, thread: u32);
     /// Base do segmento FS, usada para dados locais de thread.
     fn set_tls(&mut self, addr: u64) -> bool;
     fn log_unknown(&mut self, number: u64);
@@ -177,6 +209,29 @@ pub trait Services: Host {
     /// Troca os registradores com que a thread volta ao programa. `false` se não forem
     /// aceitáveis. Uma chamada de sistema deve então devolver `Outcome::Jump`.
     fn set_context(&mut self, context: &Context) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleMode {
+    /// Entrega linhas inteiras, com edição.
+    pub lines: bool,
+    /// Mostra o que é digitado.
+    pub echo: bool,
+}
+
+impl ConsoleMode {
+    pub const NORMAL: Self = Self { lines: true, echo: true };
+}
+
+/// Opções de `Services::fork`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fork {
+    pub stack: Option<u64>,
+    pub tls: Option<u64>,
+    /// Onde gravar, na memória do processo novo, o número dele.
+    pub number_at: Option<u64>,
+    /// Usa a mesma memória, em vez de uma cópia, até executar outro programa.
+    pub share: bool,
 }
 
 /// Resolução do relógio do kernel.
@@ -201,9 +256,19 @@ pub enum Outcome {
     Exit(i32),
     /// Encerra só esta thread. Se for a última, o processo termina com este código.
     ExitThread(i32),
-    /// Suspende a thread até `Services::wake`, até o instante `until` (em `uptime_ns`)
-    /// ou, com `input`, até chegar algo do teclado. Depois o kernel chama `resume`.
-    Wait { until: Option<u64>, input: bool },
+    /// Passa ao programa preparado por `Services::replace`.
+    Replace,
+    /// Suspende a thread até `Common::wake`, até o instante `until` (em `uptime_ns`), até
+    /// chegar algo do teclado, com `input`, ou até o próximo `Common::notify`, com
+    /// `shared`. Depois o kernel chama `resume`.
+    Wait { until: Option<u64>, input: bool, shared: bool },
+}
+
+impl Outcome {
+    /// Espera só por `Common::wake` ou pelo prazo.
+    pub const fn wait(until: Option<u64>) -> Self {
+        Self::Wait { until, input: false, shared: false }
+    }
 }
 
 /// Estado que a camada guarda para cada processo. O kernel atende uma chamada por vez
@@ -218,11 +283,16 @@ pub trait Process: Send {
     fn fault(&mut self, _fault: Fault, _sys: &mut dyn Services) -> bool {
         false
     }
+    /// Chamada antes de voltar ao programa quando `Life::attention` está ligado. Pode
+    /// desviar a thread, com `Services::set_context`, ou encerrar o processo.
+    fn attend(&mut self, _sys: &mut dyn Services) -> Option<Outcome> {
+        None
+    }
     /// Código de saída de um programa encerrado por uma falha.
     fn fault_code(&self, fault: Fault) -> i32;
     /// Chamado uma vez quando o processo termina, por qualquer motivo, para fechar o
     /// que ele deixou aberto.
-    fn finish(&mut self, files: &mut dyn Files);
+    fn finish(&mut self, sys: &mut dyn Common);
 }
 
 pub struct Program {
@@ -258,13 +328,11 @@ pub trait Subsystem: Sync {
     fn name(&self) -> &'static str;
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
-    /// Prepara `memory`, um espaço vazio, para executar `image` a partir da pasta
-    /// `cwd`, no formato interno de `fs::path`.
+    /// Prepara `memory`, um espaço vazio, para executar `image` como pedido.
     fn load(
         &self,
         image: &[u8],
-        args: &[&str],
-        cwd: &str,
+        launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError>;

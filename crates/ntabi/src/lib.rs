@@ -4,6 +4,8 @@
 //! no Windows eles mudam entre versões, e os programas usam as DLLs, não os números.
 #![no_std]
 
+pub mod args;
+
 /// Convenção: número em RAX; argumentos em R10, RDX, R8, R9 e depois na pilha, a
 /// partir de RSP+0x28 no momento de `syscall`.
 #[repr(u32)]
@@ -54,10 +56,33 @@ pub enum Call {
     SetDispatcher,
     Continue,
     RaiseException,
+    /// Próprias do Fusao, daqui em diante: processos, canos e operações em andamento.
+    CreateProcess,
+    OpenProcess,
+    QueryProcess,
+    OpenNamed,
+    HandleFlags,
+    CreatePipe,
+    CreateNamedPipe,
+    PipeControl,
+    WaitPipe,
+    CancelIo,
+    WaitIo,
+    CreatePort,
+    PostPort,
+    RemovePort,
+    CreateJob,
+    AssignJob,
+    SetJob,
+    QueryJob,
+    TerminateJob,
+    QueueApc,
+    NextApc,
+    ConsoleMode,
 }
 
 impl Call {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 64] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -100,6 +125,28 @@ impl Call {
         Self::SetDispatcher,
         Self::Continue,
         Self::RaiseException,
+        Self::CreateProcess,
+        Self::OpenProcess,
+        Self::QueryProcess,
+        Self::OpenNamed,
+        Self::HandleFlags,
+        Self::CreatePipe,
+        Self::CreateNamedPipe,
+        Self::PipeControl,
+        Self::WaitPipe,
+        Self::CancelIo,
+        Self::WaitIo,
+        Self::CreatePort,
+        Self::PostPort,
+        Self::RemovePort,
+        Self::CreateJob,
+        Self::AssignJob,
+        Self::SetJob,
+        Self::QueryJob,
+        Self::TerminateJob,
+        Self::QueueApc,
+        Self::NextApc,
+        Self::ConsoleMode,
     ];
 }
 
@@ -109,6 +156,10 @@ pub mod status {
     pub const ABANDONED_WAIT_0: u32 = 0x80;
     pub const TIMEOUT: u32 = 0x102;
     pub const PENDING: u32 = 0x103;
+    /// Uma rotina assíncrona interrompeu a espera.
+    pub const USER_APC: u32 = 0xc0;
+    /// Criar um objeto com o nome de um que já existe o abre, com este aviso.
+    pub const OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
     pub const BREAKPOINT: u32 = 0x8000_0003;
     pub const SINGLE_STEP: u32 = 0x8000_0004;
     pub const LONGJUMP: u32 = 0x8000_0026;
@@ -146,6 +197,20 @@ pub mod status {
     pub const SHARING_VIOLATION: u32 = 0xc000_0043;
     pub const INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
     pub const DISK_FULL: u32 = 0xc000_007f;
+    pub const INSTANCE_NOT_AVAILABLE: u32 = 0xc000_00ab;
+    pub const PIPE_NOT_AVAILABLE: u32 = 0xc000_00ac;
+    pub const INVALID_PIPE_STATE: u32 = 0xc000_00ad;
+    pub const PIPE_BUSY: u32 = 0xc000_00ae;
+    pub const PIPE_DISCONNECTED: u32 = 0xc000_00b0;
+    pub const PIPE_CLOSING: u32 = 0xc000_00b1;
+    pub const PIPE_CONNECTED: u32 = 0xc000_00b2;
+    pub const PIPE_LISTENING: u32 = 0xc000_00b3;
+    pub const IO_TIMEOUT: u32 = 0xc000_00b5;
+    pub const PIPE_EMPTY: u32 = 0xc000_00d9;
+    pub const PIPE_BROKEN: u32 = 0xc000_014b;
+    pub const CANCELLED: u32 = 0xc000_0120;
+    pub const PROCESS_IS_TERMINATING: u32 = 0xc000_010a;
+    pub const ABANDONED: u32 = 0xc000_0098;
     pub const FLOAT_INVALID_OPERATION: u32 = 0xc000_0090;
     pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
     pub const FILE_IS_A_DIRECTORY: u32 = 0xc000_00ba;
@@ -171,8 +236,13 @@ pub mod info {
     pub const POSITION: u32 = 14;
     pub const ALLOCATION: u32 = 19;
     pub const END_OF_FILE: u32 = 20;
+    pub const PIPE: u32 = 23;
+    pub const PIPE_LOCAL: u32 = 24;
+    /// Associa uma porta de conclusão.
+    pub const COMPLETION: u32 = 30;
     pub const NETWORK_OPEN: u32 = 34;
     pub const ATTRIBUTE_TAG: u32 = 35;
+    pub const COMPLETION_MODE: u32 = 41;
     pub const DISPOSITION_EX: u32 = 64;
     pub const RENAME_EX: u32 = 65;
 
@@ -313,6 +383,53 @@ pub mod params {
     pub const ENVIRONMENT: usize = 0x80;
     pub const HEADER: usize = 0x400;
 }
+
+/// Pedido de `Call::CreateProcess`, montado pela `kernel32`. Os textos são UTF-16, com o
+/// tamanho em unidades; um ponteiro nulo pede o que o próprio processo usa.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewProcess {
+    pub image: [u64; 2],
+    pub line: [u64; 2],
+    /// Bloco de variáveis, com o zero final.
+    pub environment: [u64; 2],
+    pub folder: [u64; 2],
+    /// Entrada, saída e saída de erros do programa novo.
+    pub streams: [u64; 3],
+    /// Únicos handles herdados, se o endereço não for nulo.
+    pub list: [u64; 2],
+    pub flags: u64,
+}
+
+pub mod new_process {
+    pub const INHERIT: u64 = 1;
+    pub const SUSPENDED: u64 = 2;
+    /// Os handles de herança do processo e da thread devolvidos.
+    pub const PROCESS_INHERITABLE: u64 = 4;
+    pub const THREAD_INHERITABLE: u64 = 8;
+    /// `streams` foi escolhido por quem pediu, e não copiado do próprio processo.
+    pub const STREAMS: u64 = 16;
+    /// Não entra nos grupos de quem o cria.
+    pub const BREAKAWAY: u64 = 32;
+}
+
+/// Tipos de objeto de `Call::OpenNamed`.
+pub mod kind {
+    pub const EVENT: u32 = 0;
+    pub const MUTEX: u32 = 1;
+    pub const SEMAPHORE: u32 = 2;
+    pub const JOB: u32 = 3;
+}
+
+/// Operações de `Call::PipeControl`, com os números de `FSCTL_PIPE_*`.
+pub mod pipe {
+    pub const DISCONNECT: u32 = 0x11_0004;
+    pub const LISTEN: u32 = 0x11_0008;
+    pub const PEEK: u32 = 0x11_400c;
+}
+
+/// Atributo de OBJECT_ATTRIBUTES: processos novos recebem o handle.
+pub const OBJ_INHERIT: u32 = 2;
 
 /// Versão do Windows informada aos programas.
 pub const VERSION: (u32, u32, u16) = (10, 0, 19045);

@@ -1,12 +1,11 @@
 //! Threads, objetos de sincronização e esperas.
-//!
-//! Quem sinaliza um objeto já entrega o resultado a quem esperava, na ordem de chegada.
-//! Assim um evento pulsado ou um mutex solto nunca se perde entre o aviso e a volta da
-//! thread.
 
+use crate::handles::Item;
 use crate::syscall::{Args, NtProcess, Res, code, read_u64, system_time};
+use crate::world::{ALWAYS, KEYBOARD, Object, Wait, Waiter};
 use abi::{Memory, Outcome, Prot, Services, Start};
-use alloc::collections::BTreeMap;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base::layout::{PAGE, align_up};
 use ntabi::{CURRENT_PROCESS, CURRENT_THREAD, STILL_ACTIVE, status, teb};
@@ -14,50 +13,16 @@ use ntabi::{CURRENT_PROCESS, CURRENT_THREAD, STILL_ACTIVE, status, teb};
 const MAX_WAIT: usize = 64;
 const MIN_STACK: u64 = 64 * 1024;
 const MAX_STACK: u64 = 64 * 1024 * 1024;
+/// Rotinas assíncronas à espera, por thread.
+const MAX_APCS: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Object {
-    Event { manual: bool, set: bool },
-    Mutex { owner: u32, count: u32, abandoned: bool },
-    Semaphore { count: u32, max: u32 },
-    Thread { id: u32, teb: u64, code: Option<u32> },
-}
-
-struct Entry {
-    object: Object,
-    /// Ainda existe algum handle.
-    open: bool,
-}
-
-enum Wait {
-    Objects {
-        ids: Vec<u32>,
-        all: bool,
-    },
-    Address(u64),
-    /// Só o prazo.
-    Delay,
-}
-
-struct Waiter {
-    thread: u32,
-    wait: Wait,
-    until: Option<u64>,
-    /// Resposta já decidida por quem sinalizou.
-    result: Option<u32>,
-}
-
-struct Thread {
-    object: u32,
-    stack: (u64, u64),
-}
-
-#[derive(Default)]
-pub struct Threads {
-    objects: BTreeMap<u32, Entry>,
-    last: u32,
-    waiters: Vec<Waiter>,
-    list: BTreeMap<u32, Thread>,
+/// Rotina a executar em uma thread que aceite ser interrompida.
+#[derive(Clone, Copy)]
+pub struct Apc {
+    pub routine: u64,
+    pub context: u64,
+    /// IO_STATUS_BLOCK, se é o fim de uma operação de arquivo.
+    pub block: u64,
 }
 
 pub fn stack_size(wanted: u64) -> u64 {
@@ -79,171 +44,9 @@ pub fn create_teb(mem: &mut dyn Memory, stack: u64, peb: u64) -> Result<((u64, u
     Ok(((base, size), at))
 }
 
-impl Object {
-    fn ready(&self, me: u32) -> bool {
-        match *self {
-            Self::Event { set, .. } => set,
-            Self::Mutex { owner, .. } => owner == 0 || owner == me,
-            Self::Semaphore { count, .. } => count > 0,
-            Self::Thread { code, .. } => code.is_some(),
-        }
-    }
-
-    /// Consome o sinal. `true` se era um mutex cujo dono terminou sem soltá-lo.
-    fn take(&mut self, me: u32) -> bool {
-        match self {
-            Self::Event { manual, set } => *set = *manual,
-            Self::Mutex { owner, count, abandoned } => {
-                *owner = me;
-                *count += 1;
-                return core::mem::take(abandoned);
-            }
-            Self::Semaphore { count, .. } => *count -= 1,
-            Self::Thread { .. } => {}
-        }
-        false
-    }
-}
-
-impl Threads {
-    fn add(&mut self, object: Object) -> u32 {
-        self.last += 1;
-        self.objects.insert(self.last, Entry { object, open: true });
-        self.last
-    }
-
-    /// Registra a primeira thread, que o carregador criou.
-    pub fn start(&mut self, teb: u64, sys: &dyn Services) {
-        let id = sys.thread();
-        let object = self.add(Object::Thread { id, teb, code: None });
-        self.closed(object);
-        self.list.insert(id, Thread { object, stack: (0, 0) });
-    }
-
-    /// Um objeto que estava sem handles ganhou um.
-    pub fn opened(&mut self, id: u32) {
-        if let Some(e) = self.objects.get_mut(&id) {
-            e.open = true;
-        }
-    }
-
-    /// O último handle do objeto foi fechado. Ele só some quando ninguém mais o usa.
-    pub fn closed(&mut self, id: u32) {
-        if let Some(e) = self.objects.get_mut(&id) {
-            e.open = false;
-        }
-        self.collect(id);
-    }
-
-    fn collect(&mut self, id: u32) {
-        let waited = |w: &Waiter| matches!(&w.wait, Wait::Objects { ids, .. } if ids.contains(&id));
-        let alive = |e: &Entry| e.open || matches!(e.object, Object::Thread { code: None, .. });
-        if self.objects.get(&id).is_some_and(|e| !alive(e)) && !self.waiters.iter().any(waited) {
-            self.objects.remove(&id);
-        }
-    }
-
-    fn get(&mut self, id: u32) -> Result<&mut Object, u32> {
-        self.objects.get_mut(&id).map(|e| &mut e.object).ok_or(status::INVALID_HANDLE)
-    }
-
-    /// Tenta satisfazer uma espera agora e devolve o NTSTATUS.
-    fn satisfy(&mut self, me: u32, ids: &[u32], all: bool) -> Option<u32> {
-        let ready = |t: &Self, id: &u32| t.objects.get(id).is_some_and(|e| e.object.ready(me));
-        let (first, taken) = if all {
-            if !ids.iter().all(|id| ready(self, id)) {
-                return None;
-            }
-            (0, ids)
-        } else {
-            let i = ids.iter().position(|id| ready(self, id))?;
-            (i, &ids[i..=i])
-        };
-        let mut abandoned = false;
-        for id in taken {
-            abandoned |= self.objects.get_mut(id).is_some_and(|e| e.object.take(me));
-        }
-        Some(first as u32 + if abandoned { status::ABANDONED_WAIT_0 } else { status::WAIT_0 })
-    }
-
-    /// Depois de uma mudança em algum objeto: acorda quem já pode seguir.
-    fn deliver(&mut self, sys: &mut dyn Services) {
-        for i in 0..self.waiters.len() {
-            let w = &mut self.waiters[i];
-            let (Wait::Objects { ids, all }, None) = (&mut w.wait, w.result) else { continue };
-            let (thread, ids, all) = (w.thread, core::mem::take(ids), *all);
-            let result = self.satisfy(thread, &ids, all);
-            let w = &mut self.waiters[i];
-            w.wait = Wait::Objects { ids, all };
-            if result.is_some() {
-                w.result = result;
-                sys.wake(thread);
-            }
-        }
-    }
-
-    fn block(&mut self, wait: Wait, until: Option<u64>, sys: &mut dyn Services) -> Outcome {
-        self.waiters.push(Waiter { thread: sys.thread(), wait, until, result: None });
-        self.resume(sys).unwrap_or(Outcome::Return(0))
-    }
-
-    /// Reavalia a espera da thread atual. `None` se ela não estava em nenhuma daqui.
-    pub fn resume(&mut self, sys: &mut dyn Services) -> Option<Outcome> {
-        let me = sys.thread();
-        let i = self.waiters.iter().position(|w| w.thread == me)?;
-        let w = &self.waiters[i];
-        let expired = w.until.is_some_and(|t| sys.uptime_ns() >= t);
-        let result = match (w.result, &w.wait) {
-            (Some(r), _) => r,
-            (None, Wait::Delay) if expired => status::SUCCESS,
-            (None, _) if expired => status::TIMEOUT,
-            _ => return Some(Outcome::Wait { until: w.until, input: false }),
-        };
-        if let Wait::Objects { ids, .. } = self.waiters.remove(i).wait {
-            ids.into_iter().for_each(|id| self.collect(id));
-        }
-        Some(Outcome::Return(result.into()))
-    }
-
-    pub fn delay(&mut self, until: Option<u64>, sys: &mut dyn Services) -> Outcome {
-        self.block(Wait::Delay, until, sys)
-    }
-
-    fn wait(&mut self, ids: Vec<u32>, all: bool, until: Option<u64>, sys: &mut dyn Services) -> Result<Outcome, u32> {
-        if let Some(r) = self.satisfy(sys.thread(), &ids, all) {
-            return Ok(Outcome::Return(r.into()));
-        }
-        Ok(self.block(Wait::Objects { ids, all }, until, sys))
-    }
-
-    /// A thread atual terminou.
-    fn finish(&mut self, code: u32, sys: &mut dyn Services) {
-        let me = sys.thread();
-        for e in self.objects.values_mut() {
-            if let Object::Mutex { owner, count, abandoned } = &mut e.object
-                && *owner == me
-            {
-                (*owner, *count, *abandoned) = (0, 0, true);
-            }
-        }
-        let Some(t) = self.list.remove(&me) else { return };
-        if let Ok(Object::Thread { teb, code: c, .. }) = self.get(t.object) {
-            *c = Some(code);
-            // A thread não volta mais ao programa: pilha e TEB já podem sumir.
-            let teb = core::mem::take(teb);
-            if t.stack.1 > 0 {
-                let _ = sys.memory().unmap(t.stack.0, t.stack.1);
-                let _ = sys.memory().unmap(teb, teb::SIZE as u64);
-            }
-        }
-        self.deliver(sys);
-        self.collect(t.object);
-    }
-}
-
 /// Prazo no formato do Windows: ponteiro nulo é "sem prazo", negativo é duração e
 /// positivo é um instante, em unidades de 100 ns.
-fn deadline(at: u64, sys: &mut dyn Services) -> Result<Option<u64>, u32> {
+pub fn deadline(at: u64, sys: &mut dyn Services) -> Result<Option<u64>, u32> {
     if at == 0 {
         return Ok(None);
     }
@@ -255,21 +58,52 @@ fn deadline(at: u64, sys: &mut dyn Services) -> Result<Option<u64>, u32> {
 }
 
 impl NtProcess {
-    /// Guarda um objeto novo e entrega o handle em `out`.
-    fn publish(&mut self, out: u64, object: Object, sys: &mut dyn Services) -> Res {
+    /// Guarda um objeto novo e entrega o handle em `out`. Se já houver um com o nome pedido
+    /// em `attributes`, entrega o existente e avisa pelo código.
+    pub fn publish(&mut self, out: u64, attributes: u64, object: Object, sys: &mut dyn Services) -> Res {
         sys.memory().write(out, &[0; 8]).map_err(code)?;
-        let h = self.files.reserve_object()?;
-        let id = self.threads.add(object);
-        self.files.set_object(h, id);
-        sys.memory().write(out, &h.to_le_bytes()).map_err(code)
+        self.table.with(|t| t.room())?;
+        let (name, inherit) = self.object_name(attributes, sys)?;
+        let (id, existed) = self.world.with(|w| match name.as_deref().and_then(|n| w.named(n)) {
+            Some((_, kind)) if kind != object.kind() => Err(status::OBJECT_TYPE_MISMATCH),
+            Some((id, _)) => Ok((id, true)),
+            None => Ok((w.add(object, name), false)),
+        })?;
+        let h = self.give(id, inherit);
+        sys.memory().write(out, &h.to_le_bytes()).map_err(code)?;
+        if existed { Err(status::OBJECT_NAME_EXISTS) } else { Ok(()) }
     }
 
-    /// Objeto de um handle, aceitando o pseudo-handle da thread atual.
+    /// Handle novo para um objeto.
+    pub fn give(&mut self, id: u32, inherit: bool) -> u64 {
+        self.world.with(|w| w.opened(id));
+        self.table.with(|t| t.insert(Item::Object(id), inherit))
+    }
+
+    /// `OpenEvent` e semelhantes: (saída, atributos, tipo).
+    pub fn open_named(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        self.table.with(|t| t.room())?;
+        let (name, inherit) = self.object_name(a.0.rdx, sys)?;
+        let name = name.ok_or(status::OBJECT_NAME_INVALID)?;
+        let id = match self.world.with(|w| w.named(&name)) {
+            None => return Err(status::OBJECT_NAME_NOT_FOUND),
+            Some((_, kind)) if kind != Some(a.0.r8 as u32) => return Err(status::OBJECT_TYPE_MISMATCH),
+            Some((id, _)) => id,
+        };
+        let h = self.give(id, inherit);
+        sys.memory().write(a.0.r10, &h.to_le_bytes()).map_err(code)
+    }
+
+    /// Objeto de um handle, aceitando os pseudo-handles.
     pub fn object(&self, h: u64, sys: &dyn Services) -> Result<u32, u32> {
-        if h == CURRENT_THREAD {
-            return self.threads.list.get(&sys.thread()).map(|t| t.object).ok_or(status::INVALID_HANDLE);
+        match h {
+            CURRENT_THREAD => self.world.with(|w| w.thread(sys.thread())).ok_or(status::INVALID_HANDLE),
+            CURRENT_PROCESS => Ok(self.world.with(|w| w.process(&sys.life()))),
+            _ => self.table.with(|t| match t.get(h)?.item {
+                Item::Object(id) => Ok(id),
+                Item::File(_) => Err(status::OBJECT_TYPE_MISMATCH),
+            }),
         }
-        self.files.object(h)
     }
 
     fn write_u32(at: u64, v: u32, sys: &mut dyn Services) -> Res {
@@ -282,37 +116,41 @@ impl NtProcess {
         if kind > 1 {
             return Err(status::INVALID_PARAMETER);
         }
-        self.publish(a.0.r10, Object::Event { manual: kind == 0, set }, sys)
+        self.publish(a.0.r10, a.0.r8, Object::Event { manual: kind == 0, set }, sys)
     }
 
     pub fn change_event(&mut self, a: &Args, value: bool, sys: &mut dyn Services) -> Res {
-        let id = self.files.object(a.0.r10)?;
-        let Object::Event { set, .. } = self.threads.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
-        let old = core::mem::replace(set, value);
-        self.threads.deliver(sys);
+        let id = self.object(a.0.r10, sys)?;
+        let old = self.world.with(|w| {
+            let Object::Event { set, .. } = w.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
+            let old = core::mem::replace(set, value);
+            w.deliver(sys);
+            Ok(old)
+        })?;
         Self::write_u32(a.0.rdx, old.into(), sys)
     }
 
     pub fn create_mutex(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let owned = a.0.r9 as u8 != 0;
         let owner = if owned { sys.thread() } else { 0 };
-        self.publish(a.0.r10, Object::Mutex { owner, count: owned.into(), abandoned: false }, sys)
+        self.publish(a.0.r10, a.0.r8, Object::Mutex { owner, count: owned.into(), abandoned: false }, sys)
     }
 
     pub fn release_mutex(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let id = self.files.object(a.0.r10)?;
-        let Object::Mutex { owner, count, .. } = self.threads.get(id)? else {
-            return Err(status::OBJECT_TYPE_MISMATCH);
-        };
-        if *owner != sys.thread() {
-            return Err(status::MUTANT_NOT_OWNED);
-        }
-        let old = *count;
-        *count -= 1;
-        if *count == 0 {
-            *owner = 0;
-            self.threads.deliver(sys);
-        }
+        let id = self.object(a.0.r10, sys)?;
+        let old = self.world.with(|w| {
+            let Object::Mutex { owner, count, .. } = w.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
+            if *owner != sys.thread() {
+                return Err(status::MUTANT_NOT_OWNED);
+            }
+            let old = *count;
+            *count -= 1;
+            if *count == 0 {
+                *owner = 0;
+                w.deliver(sys);
+            }
+            Ok(old)
+        })?;
         Self::write_u32(a.0.rdx, old, sys)
     }
 
@@ -321,29 +159,107 @@ impl NtProcess {
         if max == 0 || max > i32::MAX as u32 || count > max {
             return Err(status::INVALID_PARAMETER);
         }
-        self.publish(a.0.r10, Object::Semaphore { count, max }, sys)
+        self.publish(a.0.r10, a.0.r8, Object::Semaphore { count, max }, sys)
     }
 
     pub fn release_semaphore(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let id = self.files.object(a.0.r10)?;
+        let id = self.object(a.0.r10, sys)?;
         let n = a.0.rdx as u32;
-        let Object::Semaphore { count, max } = self.threads.get(id)? else {
-            return Err(status::OBJECT_TYPE_MISMATCH);
-        };
-        if n == 0 || n > *max - *count {
-            return Err(status::SEMAPHORE_LIMIT_EXCEEDED);
-        }
-        let old = *count;
-        *count += n;
-        self.threads.deliver(sys);
+        let old = self.world.with(|w| {
+            let Object::Semaphore { count, max } = w.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
+            if n == 0 || n > *max - *count {
+                return Err(status::SEMAPHORE_LIMIT_EXCEEDED);
+            }
+            let old = *count;
+            *count += n;
+            w.deliver(sys);
+            Ok(old)
+        })?;
         Self::write_u32(a.0.r8, old, sys)
+    }
+
+    // ---- esperas ----
+
+    pub fn block(&mut self, wait: Wait, until: Option<u64>, alertable: bool, sys: &mut dyn Services) -> Outcome {
+        let w = Waiter { thread: sys.thread(), wait, until, alertable, result: None };
+        self.world.with(|s| s.waiters.push(w));
+        self.waiting(sys).unwrap_or(Outcome::Return(0))
+    }
+
+    /// Reavalia a espera da thread atual. `None` se ela não estava em nenhuma daqui.
+    pub fn waiting(&mut self, sys: &mut dyn Services) -> Option<Outcome> {
+        let me = sys.thread();
+        let interrupted = self.apcs.get(&me).is_some_and(|q| !q.is_empty());
+        let keyboard = |w: &Waiter| matches!(&w.wait, Wait::Objects { ids, .. } if ids.contains(&KEYBOARD));
+        let (now, moving) = (sys.uptime_ns(), !self.pending.is_empty());
+        self.world.with(|s| {
+            let i = s.waiters.iter().position(|w| w.thread == me)?;
+            let (input, mut outside) = (keyboard(&s.waiters[i]), false);
+            if s.waiters[i].result.is_none()
+                && let Wait::Objects { ids, all } = &mut s.waiters[i].wait
+            {
+                // Um processo que terminou, ou o teclado, não entrega nada a quem espera.
+                let (ids, all) = (core::mem::take(ids), *all);
+                outside = s.outside(&ids);
+                if outside || input {
+                    s.waiters[i].result = s.satisfy(me, &ids, all, input && sys.console_ready());
+                }
+                s.waiters[i].wait = Wait::Objects { ids, all };
+            }
+            let w = &s.waiters[i];
+            let expired = w.until.is_some_and(|t| now >= t);
+            let result = match (w.result, &w.wait) {
+                (Some(r), _) => r,
+                _ if w.alertable && interrupted => status::USER_APC,
+                (None, Wait::Delay) if expired => status::SUCCESS,
+                (None, _) if expired => status::TIMEOUT,
+                // Uma operação deste processo que termine pode ser o que se espera.
+                _ => return Some(Outcome::Wait { until: w.until, input, shared: outside || moving }),
+            };
+            if let Wait::Objects { ids, .. } = s.waiters.remove(i).wait {
+                ids.into_iter().for_each(|id| s.collect(id, sys));
+            }
+            Some(Outcome::Return(result.into()))
+        })
+    }
+
+    fn wait(
+        &mut self,
+        ids: Vec<u32>,
+        all: bool,
+        until: Option<u64>,
+        alertable: bool,
+        sys: &mut dyn Services,
+    ) -> Result<Outcome, u32> {
+        let keyboard = ids.contains(&KEYBOARD) && sys.console_ready();
+        if let Some(r) = self.world.with(|w| w.satisfy(sys.thread(), &ids, all, keyboard)) {
+            return Ok(Outcome::Return(r.into()));
+        }
+        Ok(self.block(Wait::Objects { ids, all }, until, alertable, sys))
+    }
+
+    /// O que esperar por um handle qualquer. Um arquivo está pronto, a não ser que tenha uma
+    /// operação em andamento; o console, quando há uma linha.
+    fn awaited(&self, h: u64, sys: &dyn Services) -> Result<u32, u32> {
+        let file = self.table.with(|t| match t.get(h).map(|s| &s.item) {
+            Ok(Item::File(o)) => Some(o.is_console() && o.read),
+            _ => None,
+        });
+        match file {
+            Some(true) => Ok(KEYBOARD),
+            Some(false) => Ok(ALWAYS),
+            None => self.object(h, sys),
+        }
     }
 
     /// `NtWaitForSingleObject(handle, alertável, prazo)`.
     pub fn wait_one(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Outcome, u32> {
-        let id = self.object(a.0.r10, sys)?;
+        let id = self.awaited(a.0.r10, sys)?;
+        if id == ALWAYS && self.moving(a.0.r10) {
+            return self.until_done(None, a.0.r8, a.0.r10, sys);
+        }
         let until = deadline(a.0.r8, sys)?;
-        self.threads.wait(alloc::vec![id], true, until, sys)
+        self.wait(alloc::vec![id], true, until, a.0.rdx as u8 != 0, sys)
     }
 
     /// `NtWaitForMultipleObjects(quantos, handles, tipo, alertável, prazo)`. Tipo 0 = todos.
@@ -355,14 +271,14 @@ impl NtProcess {
         let mut ids = Vec::with_capacity(n);
         for i in 0..n as u64 {
             let h = read_u64(sys.memory(), a.0.rdx.wrapping_add(i * 8))?;
-            ids.push(self.object(h, sys)?);
+            ids.push(self.awaited(h, sys)?);
         }
-        if all && (1..n).any(|i| ids[..i].contains(&ids[i])) {
+        if all && (1..n).any(|i| ids[i] != ALWAYS && ids[..i].contains(&ids[i])) {
             return Err(status::INVALID_PARAMETER); // o mesmo objeto duas vezes
         }
         let until = a.stack(0, sys)?;
         let until = deadline(until, sys)?;
-        self.threads.wait(ids, all, until, sys)
+        self.wait(ids, all, until, a.0.r9 as u8 != 0, sys)
     }
 
     pub fn delay(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Outcome, u32> {
@@ -370,7 +286,7 @@ impl NtProcess {
             return Err(status::ACCESS_VIOLATION);
         }
         let until = deadline(a.0.rdx, sys)?;
-        Ok(self.threads.delay(until, sys))
+        Ok(self.block(Wait::Delay, until, a.0.r10 as u8 != 0, sys))
     }
 
     /// Espera enquanto os `tamanho` bytes em um endereço forem iguais aos esperados.
@@ -386,18 +302,60 @@ impl NtProcess {
         if now != expected {
             return Ok(Outcome::Return(0));
         }
-        Ok(self.threads.block(Wait::Address(a.0.r10), until, sys))
+        Ok(self.block(Wait::Address(sys.pid(), a.0.r10), until, false, sys))
     }
 
     pub fn wake_address(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let limit = if a.0.rdx as u32 == 0 { 1 } else { usize::MAX };
-        let waiting = |w: &&mut Waiter| w.result.is_none() && matches!(w.wait, Wait::Address(at) if at == a.0.r10);
-        for w in self.threads.waiters.iter_mut().filter(waiting).take(limit) {
-            w.result = Some(status::SUCCESS);
-            sys.wake(w.thread);
-        }
+        let place = (sys.pid(), a.0.r10);
+        let waiting =
+            |w: &&mut Waiter| w.result.is_none() && matches!(w.wait, Wait::Address(pid, at) if (pid, at) == place);
+        self.world.with(|s| {
+            for w in s.waiters.iter_mut().filter(waiting).take(limit) {
+                w.result = Some(status::SUCCESS);
+                sys.wake(w.thread);
+            }
+        });
         Ok(())
     }
+
+    // ---- rotinas assíncronas ----
+
+    pub fn interrupt(&mut self, thread: u32, apc: Apc, sys: &mut dyn Services) -> Res {
+        let q: &mut VecDeque<Apc> = self.apcs.entry(thread).or_default();
+        if q.len() >= MAX_APCS {
+            return Err(status::NO_MEMORY);
+        }
+        q.push_back(apc);
+        sys.wake(thread);
+        Ok(())
+    }
+
+    /// `QueueUserAPC`, só para threads do próprio processo: (thread, rotina, contexto).
+    pub fn queue_apc(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        let id = self.object(a.0.r10, sys)?;
+        let (thread, ended) = self.world.with(|w| match w.get(id)? {
+            Object::Thread { id, code, .. } => Ok((*id, code.is_some())),
+            _ => Err(status::OBJECT_TYPE_MISMATCH),
+        })?;
+        if ended || !self.threads.contains_key(&thread) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.interrupt(thread, Apc { routine: a.0.rdx, context: a.0.r8, block: 0 }, sys)
+    }
+
+    /// Próxima rotina da thread atual: [rotina, contexto, bloco], ou NO_MORE_FILES.
+    pub fn next_apc(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        let q = self.apcs.get_mut(&sys.thread()).ok_or(status::NO_MORE_FILES)?;
+        let apc = q.pop_front().ok_or(status::NO_MORE_FILES)?;
+        let mut b = [0; 24];
+        for (i, v) in [apc.routine, apc.context, apc.block].into_iter().enumerate() {
+            b[i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+        }
+        sys.memory().write(a.0.r10, &b).map_err(code)
+    }
+
+    // ---- threads ----
 
     /// `NtCreateThreadEx`. A thread começa na `ntdll`, que prepara os dados locais e
     /// chama a função pedida.
@@ -409,32 +367,46 @@ impl NtProcess {
             return Err(status::INVALID_PARAMETER);
         }
         sys.memory().write(out, &[0; 8]).map_err(code)?;
+        self.table.with(|t| t.room())?;
+        let (_, inherit) = self.object_name(a.0.r8, sys)?;
         let size = if commit.max(reserve) == 0 { self.stack } else { commit.max(reserve) };
         let peb = read_u64(sys.memory(), self.teb + teb::PEB as u64)?;
-        let h = self.files.reserve_object()?;
-        let mut create = || {
-            let (stack, teb) = create_teb(sys.memory(), size, peb).map_err(code)?;
-            let id = sys.spawn(Start::At {
-                entry: self.entry,
-                stack: stack.0 + stack.1 - 0x28,
-                args: [start, argument],
-                gs_base: teb,
-                suspended: flags & 1 != 0,
-            });
-            if id.is_none() {
-                let _ = sys.memory().unmap(stack.0, stack.1);
-                let _ = sys.memory().unmap(teb, teb::SIZE as u64);
-            }
-            Ok((id.ok_or(status::NO_MEMORY)?, stack, teb))
+        let (stack, teb) = create_teb(sys.memory(), size, peb).map_err(code)?;
+        let id = sys.spawn(Start::At {
+            entry: self.entry,
+            stack: stack.0 + stack.1 - 0x28,
+            args: [start, argument],
+            gs_base: teb,
+            suspended: flags & 1 != 0,
+        });
+        let Some(id) = id else {
+            let _ = sys.memory().unmap(stack.0, stack.1);
+            let _ = sys.memory().unmap(teb, teb::SIZE as u64);
+            return Err(status::NO_MEMORY);
         };
-        let (id, stack, teb) = create().inspect_err(|_: &u32| self.files.cancel_object(h))?;
         for (at, v) in [(teb::PROCESS_ID, sys.pid()), (teb::THREAD_ID, id)] {
             let _ = sys.memory().write(teb + at as u64, &u64::from(v).to_le_bytes());
         }
-        let object = self.threads.add(Object::Thread { id, teb, code: None });
-        self.threads.list.insert(id, Thread { object, stack });
-        self.files.set_object(h, object);
+        self.threads.insert(id, stack);
+        let life = sys.life();
+        let object = self.world.with(|w| w.add(Object::Thread { id, teb, code: None, life }, None));
+        let h = self.give(object, inherit);
         sys.memory().write(out, &h.to_le_bytes()).map_err(code)
+    }
+
+    /// Registra a primeira thread, que o carregador criou. Quem criou o processo pode já ter
+    /// um handle dela.
+    pub fn first_thread(&mut self, sys: &mut dyn Services) {
+        let (id, life) = (sys.thread(), sys.life());
+        self.threads.insert(id, (0, 0));
+        self.world.with(|w| match w.thread(id) {
+            Some(o) => {
+                if let Ok(Object::Thread { teb, .. }) = w.get(o) {
+                    *teb = self.teb;
+                }
+            }
+            None => _ = w.add(Object::Thread { id, teb: self.teb, code: None, life }, None),
+        });
     }
 
     /// `NtTerminateThread`. Só a própria: parar outra no meio de algo deixaria travas
@@ -444,13 +416,45 @@ impl NtProcess {
         if !own {
             return Err(status::NOT_SUPPORTED);
         }
-        self.threads.finish(a.0.rdx as u32, sys);
+        self.end_thread(a.0.rdx as u32, sys);
         Ok(Outcome::ExitThread(a.0.rdx as i32))
+    }
+
+    fn end_thread(&mut self, exit: u32, sys: &mut dyn Services) {
+        let me = sys.thread();
+        self.cancel(|o| o.thread == me && !o.has_port(), sys);
+        self.apcs.remove(&me);
+        self.tries.remove(&me);
+        let Some(stack) = self.threads.remove(&me) else { return };
+        let teb = self.world.with(|w| {
+            w.abandon(me);
+            let id = w.thread(me);
+            let mut old = 0;
+            if let Some(id) = id
+                && let Ok(Object::Thread { teb, code, .. }) = w.get(id)
+            {
+                *code = Some(exit);
+                old = core::mem::take(teb);
+            }
+            w.deliver(sys);
+            if let Some(id) = id {
+                w.collect(id, sys);
+            }
+            old
+        });
+        // A thread não volta mais ao programa: pilha e TEB já podem sumir.
+        if stack.1 > 0 {
+            let _ = sys.memory().unmap(stack.0, stack.1);
+            let _ = sys.memory().unmap(teb, teb::SIZE as u64);
+        }
     }
 
     pub fn resume_thread(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let id = self.object(a.0.r10, sys)?;
-        let Object::Thread { id, .. } = *self.threads.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
+        let id = self.world.with(|w| match w.get(id)? {
+            Object::Thread { id, .. } => Ok(*id),
+            _ => Err(status::OBJECT_TYPE_MISMATCH),
+        })?;
         // Uma thread que já começou só volta a olhar a própria espera.
         sys.wake(id);
         Self::write_u32(a.0.rdx, 1, sys)
@@ -459,9 +463,12 @@ impl NtProcess {
     /// `NtQueryInformationThread`, só THREAD_BASIC_INFORMATION.
     pub fn query_thread(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let id = self.object(a.0.r10, sys)?;
-        let Object::Thread { id, teb, code: exit } = *self.threads.get(id)? else {
-            return Err(status::OBJECT_TYPE_MISMATCH);
-        };
+        let (id, teb, exit, pid) = self.world.with(|w| match w.get(id)? {
+            Object::Thread { id, teb, code, life } => {
+                Ok((*id, *teb, code.or(life.code().map(|c| c as u32)), life.pid))
+            }
+            _ => Err(status::OBJECT_TYPE_MISMATCH),
+        })?;
         if a.0.rdx as u32 != 0 {
             return Err(status::INVALID_INFO_CLASS);
         }
@@ -470,10 +477,44 @@ impl NtProcess {
         }
         let mut b = [0; 48];
         b[..4].copy_from_slice(&exit.unwrap_or(STILL_ACTIVE).to_le_bytes());
-        for (at, v) in [(8, teb), (16, sys.pid().into()), (24, id.into()), (32, 1)] {
+        for (at, v) in [(8, teb), (16, pid.into()), (24, id.into()), (32, 1)] {
             b[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         sys.memory().write(a.0.r8, &b).map_err(code)
+    }
+
+    /// `DuplicateHandle`, entre quaisquer dois processos de Windows.
+    pub fn duplicate(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        const CLOSE_SOURCE: u32 = 1;
+        const SAME_ATTRIBUTES: u32 = 4;
+        let (attributes, options) = (a.stack(1, sys)? as u32, a.stack(2, sys)? as u32);
+        let (source, target) = (self.table_of(a.0.r10, sys)?, self.table_of(a.0.r8, sys)?);
+        let mut inherit = attributes & ntabi::OBJ_INHERIT != 0;
+        if !matches!(a.0.rdx, CURRENT_PROCESS | CURRENT_THREAD) {
+            source.with(|t| t.get(a.0.rdx).map(|s| inherit |= options & SAME_ATTRIBUTES != 0 && s.inherit))?;
+        }
+        if a.0.r9 != 0 {
+            sys.memory().write(a.0.r9, &[0; 8]).map_err(code)?;
+            target.with(|t| t.room())?;
+            let item = match a.0.rdx {
+                CURRENT_PROCESS | CURRENT_THREAD if a.0.r10 == CURRENT_PROCESS => {
+                    let id = self.object(a.0.rdx, sys)?;
+                    self.world.with(|w| w.opened(id));
+                    Item::Object(id)
+                }
+                h => self.world.with(|w| source.with(|t| t.get(h).map(|s| w.copy(&s.item))))?,
+            };
+            let h = target.with(|t| t.insert(item, inherit));
+            sys.memory().write(a.0.r9, &h.to_le_bytes()).map_err(code)?;
+        }
+        if options & CLOSE_SOURCE != 0 && a.0.rdx < CURRENT_THREAD {
+            if Arc::ptr_eq(&source, &self.table) {
+                return self.close(a.0.rdx, sys);
+            }
+            let item = source.with(|t| t.take(a.0.rdx))?;
+            crate::handles::drop_item(item, self.world, sys);
+        }
+        Ok(())
     }
 }
 
@@ -482,17 +523,17 @@ mod tests {
     use super::*;
     use abi::testing::Fake;
     use abi::{Process, SyscallRegs};
-    use alloc::string::String;
     use ntabi::Call;
 
     const AREA: u64 = 0x10_0000;
     const STACK: u64 = AREA + PAGE;
-    const WAIT: Outcome = Outcome::Wait { until: None, input: false };
+    const WAIT: Outcome = Outcome::wait(None);
+    const WATCH: Outcome = Outcome::Wait { until: None, input: false, shared: true };
 
     fn setup() -> (NtProcess, Fake) {
         let mut f = Fake::default();
         f.map(AREA, 4 * PAGE, Prot::RW).unwrap();
-        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0), f)
+        (crate::syscall::tests::process(AREA + 2 * PAGE, 0x7000), f)
     }
     fn go(p: &mut NtProcess, s: &mut Fake, thread: u32, call: Call, a: &[u64]) -> Outcome {
         s.thread = thread;
@@ -546,7 +587,8 @@ mod tests {
         assert_eq!((wait(&mut p, &mut s, 3, manual), wait(&mut p, &mut s, 3, manual)), (ret(0), ret(0)));
         go(&mut p, &mut s, 7, Call::ResetEvent, &[manual]);
         assert_eq!(wait(&mut p, &mut s, 3, manual), WAIT);
-        assert_eq!(wait(&mut p, &mut s, 4, 8), ret(status::OBJECT_TYPE_MISMATCH));
+        assert_eq!(wait(&mut p, &mut s, 4, 8), ret(0)); // um arquivo está sempre pronto
+        assert_eq!(go(&mut p, &mut s, 4, Call::SetEvent, &[8]), ret(status::OBJECT_TYPE_MISMATCH));
         assert_eq!(wait(&mut p, &mut s, 4, 400), ret(status::INVALID_HANDLE));
         // Fechar o evento não derruba quem ainda espera por ele.
         go(&mut p, &mut s, 7, Call::Close, &[auto]);
@@ -578,7 +620,7 @@ mod tests {
         // Duração de 5 ms.
         let t = put(&mut s, -50_000);
         let until = Some(5_000_000 + abi::TICK_NS);
-        assert_eq!(go(&mut p, &mut s, 7, Call::WaitForSingleObject, &[e, 0, t]), Outcome::Wait { until, input: false });
+        assert_eq!(go(&mut p, &mut s, 7, Call::WaitForSingleObject, &[e, 0, t]), Outcome::wait(until));
         s.now = until.unwrap();
         assert_eq!(again(&mut p, &mut s, 7), ret(status::TIMEOUT));
         assert_eq!(
@@ -622,7 +664,7 @@ mod tests {
         let m = new(&mut p, &mut s, Call::CreateMutant, 0, 0);
         assert_eq!(go(&mut p, &mut s, 100, Call::WaitForSingleObject, &[m, 0, 0]), ret(0));
         assert_eq!(go(&mut p, &mut s, 7, Call::TerminateThread, &[h, 1]), ret(status::NOT_SUPPORTED));
-        assert_eq!(go(&mut p, &mut s, 7, Call::WaitForSingleObject, &[h, 0, 0]), WAIT);
+        assert_eq!(go(&mut p, &mut s, 7, Call::WaitForSingleObject, &[h, 0, 0]), WATCH);
         let end = go(&mut p, &mut s, 100, Call::TerminateThread, &[CURRENT_THREAD, 5]);
         assert_eq!(end, Outcome::ExitThread(5));
         assert!(s.query(gs_base).is_none() && s.query(stack).is_none());
@@ -639,7 +681,9 @@ mod tests {
         for h in [h, m, me] {
             assert_eq!(go(&mut p, &mut s, 7, Call::Close, &[h]), ret(0));
         }
-        assert_eq!(p.threads.objects.len(), 1); // só a thread 7
+        assert_eq!(p.world.with(|w| w.objects().count()), 1); // só a thread 7
+        p.finish(&mut s);
+        assert_eq!(p.world.with(|w| w.objects().count()), 0);
     }
 
     #[test]

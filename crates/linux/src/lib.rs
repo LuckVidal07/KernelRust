@@ -6,10 +6,12 @@ extern crate alloc;
 
 mod files;
 mod load;
+mod processes;
+mod signals;
 mod syscall;
 mod threads;
 
-use abi::{Host, LoadError, Memory, Personality, Program, Subsystem};
+use abi::{Host, Launch, LoadError, Memory, Personality, Program, Subsystem};
 
 pub struct Linux;
 
@@ -26,11 +28,10 @@ impl Subsystem for Linux {
     fn load(
         &self,
         image: &[u8],
-        args: &[&str],
-        cwd: &str,
+        launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError> {
-        load::load(image, args, cwd, memory, host)
+        load::load(image, launch, memory, host)
     }
 }
