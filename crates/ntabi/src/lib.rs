@@ -34,10 +34,26 @@ pub enum Call {
     QueryVolumeInformationFile,
     FlushBuffersFile,
     DuplicateObject,
+    CreateThread,
+    TerminateThread,
+    ResumeThread,
+    QueryInformationThread,
+    WaitForSingleObject,
+    WaitForMultipleObjects,
+    CreateEvent,
+    SetEvent,
+    ResetEvent,
+    CreateMutant,
+    ReleaseMutant,
+    CreateSemaphore,
+    ReleaseSemaphore,
+    /// Próprias do Fusao.
+    WaitOnAddress,
+    WakeByAddress,
 }
 
 impl Call {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 39] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -62,11 +78,30 @@ impl Call {
         Self::QueryVolumeInformationFile,
         Self::FlushBuffersFile,
         Self::DuplicateObject,
+        Self::CreateThread,
+        Self::TerminateThread,
+        Self::ResumeThread,
+        Self::QueryInformationThread,
+        Self::WaitForSingleObject,
+        Self::WaitForMultipleObjects,
+        Self::CreateEvent,
+        Self::SetEvent,
+        Self::ResetEvent,
+        Self::CreateMutant,
+        Self::ReleaseMutant,
+        Self::CreateSemaphore,
+        Self::ReleaseSemaphore,
+        Self::WaitOnAddress,
+        Self::WakeByAddress,
     ];
 }
 
 pub mod status {
     pub const SUCCESS: u32 = 0;
+    pub const WAIT_0: u32 = 0;
+    pub const ABANDONED_WAIT_0: u32 = 0x80;
+    pub const TIMEOUT: u32 = 0x102;
+    pub const PENDING: u32 = 0x103;
     pub const BREAKPOINT: u32 = 0x8000_0003;
     pub const DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
     pub const BUFFER_OVERFLOW: u32 = 0x8000_0005;
@@ -86,6 +121,9 @@ pub mod status {
     pub const ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
     pub const ACCESS_DENIED: u32 = 0xc000_0022;
     pub const DISK_CORRUPT_ERROR: u32 = 0xc000_0032;
+    pub const OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
+    pub const MUTANT_NOT_OWNED: u32 = 0xc000_0046;
+    pub const SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xc000_0047;
     pub const OBJECT_NAME_INVALID: u32 = 0xc000_0033;
     pub const OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
     pub const OBJECT_NAME_COLLISION: u32 = 0xc000_0035;
@@ -148,6 +186,9 @@ pub mod mem {
 }
 
 pub const CURRENT_PROCESS: u64 = u64::MAX;
+pub const CURRENT_THREAD: u64 = u64::MAX - 1;
+/// Código de saída de uma thread que ainda não terminou.
+pub const STILL_ACTIVE: u32 = 259;
 pub const STDIN: u64 = 4;
 pub const STDOUT: u64 = 8;
 pub const STDERR: u64 = 12;
@@ -163,6 +204,12 @@ pub mod teb {
     pub const PEB: usize = 0x60;
     pub const LAST_ERROR: usize = 0x68;
     pub const TLS_SLOTS: usize = 0x1480;
+    /// Depois do fim do TEB do Windows, dados por thread das nossas DLLs: `errno`,
+    /// semente de `rand` e posição de `strtok`, da `msvcrt`, e valores FLS.
+    pub const ERRNO: usize = 0x1900;
+    pub const SEED: usize = 0x1908;
+    pub const STRTOK: usize = 0x1910;
+    pub const FLS: usize = 0x1a00;
     pub const SIZE: usize = 0x2000;
 }
 

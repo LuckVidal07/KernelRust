@@ -10,9 +10,12 @@ mod format;
 mod io;
 mod start;
 mod string;
+mod threads;
 
-use apoio::Global;
+use apoio::lock::Section;
+use apoio::{Global, teb};
 use core::ptr::null_mut;
+use ntabi::teb as teb_at;
 
 mod k32 {
     #[link(name = "kernel32", kind = "raw-dylib")]
@@ -57,6 +60,8 @@ mod k32 {
         pub fn GetTickCount64() -> u64;
         pub fn GetSystemTimeAsFileTime(out: *mut u64);
         pub fn ExitProcess(code: u32) -> !;
+        pub fn ExitThread(code: u32) -> !;
+        pub fn CreateThread(sec: usize, stack: usize, f: usize, arg: usize, flags: u32, id: *mut u32) -> u64;
     }
 }
 
@@ -65,16 +70,18 @@ const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;
 
-static ERRNO: Global<i32> = Global::new(0);
+fn thread_field<T>(offset: usize) -> *mut T {
+    (teb(teb_at::SELF) + offset) as *mut T
+}
 
 fn set_errno(v: i32) {
-    // SAFETY: uma só thread.
-    unsafe { *ERRNO.get() = v }
+    // SAFETY: campo do TEB desta thread.
+    unsafe { _errno().write(v) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _errno() -> *mut i32 {
-    ERRNO.ptr()
+    thread_field(teb_at::ERRNO)
 }
 
 fn or_enomem(p: *mut u8) -> *mut u8 {
@@ -143,17 +150,17 @@ pub extern "C" fn clock() -> i32 {
     unsafe { k32::GetTickCount64() as i32 }
 }
 
-static SEED: Global<u32> = Global::new(1);
+/// Semente de `rand`, uma por thread, que começa em 1.
 #[unsafe(no_mangle)]
 pub extern "C" fn srand(seed: u32) {
-    // SAFETY: uma só thread.
-    unsafe { *SEED.get() = seed }
+    // SAFETY: campo do TEB desta thread.
+    unsafe { thread_field::<u32>(teb_at::SEED).write(seed) }
 }
 /// Gerador congruente com `RAND_MAX` de 32767, como o do Windows.
 #[unsafe(no_mangle)]
 pub extern "C" fn rand() -> i32 {
     // SAFETY: idem.
-    let s = unsafe { SEED.get() };
+    let s = unsafe { &mut *thread_field::<u32>(teb_at::SEED) };
     *s = s.wrapping_mul(214_013).wrapping_add(2_531_011);
     (*s >> 16 & 0x7fff) as i32
 }

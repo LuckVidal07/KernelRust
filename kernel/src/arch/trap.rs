@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Estado salvo na pilha pelos stubs abaixo, na ordem da memória.
 #[repr(C)]
+#[derive(Clone, Default)]
 pub struct Frame {
     r15: u64,
     r14: u64,
@@ -185,38 +186,31 @@ impl Frame {
     pub fn set_result(&mut self, v: u64) {
         self.rax = v;
     }
+    /// Quadro de um programa que vai começar em `entry`.
+    pub fn new(entry: u64, stack: u64, [rcx, rdx]: [u64; 2]) -> Self {
+        Self {
+            rip: entry,
+            rcx,
+            rdx,
+            cs: gdt::USER_CODE.into(),
+            rflags: 0x202, // só interrupções ligadas
+            rsp: stack,
+            ss: gdt::USER_DATA.into(),
+            ..Self::default()
+        }
+    }
+    /// Cópia para uma thread nova, que sai da mesma chamada com zero, em outra pilha.
+    pub fn fork(&self, stack: u64) -> Self {
+        Self { rax: 0, rsp: stack, ..self.clone() }
+    }
 }
 
 /// Prepara uma pilha de kernel nova para que a primeira troca para ela entre no
-/// programa em `entry`. Devolve o valor inicial de RSP.
+/// programa com o estado de `frame`. Devolve o valor inicial de RSP.
 ///
 /// # Safety
 /// `top` deve ser o topo de uma pilha gravável e sem uso.
-pub unsafe fn prepare_stack(top: u64, entry: u64, stack: u64) -> u64 {
-    let frame = Frame {
-        r15: 0,
-        r14: 0,
-        r13: 0,
-        r12: 0,
-        r11: 0,
-        r10: 0,
-        r9: 0,
-        r8: 0,
-        rbp: 0,
-        rdi: 0,
-        rsi: 0,
-        rdx: 0,
-        rcx: 0,
-        rbx: 0,
-        rax: 0,
-        vector: 0,
-        error: 0,
-        rip: entry,
-        cs: gdt::USER_CODE.into(),
-        rflags: 0x202, // só interrupções ligadas
-        rsp: stack,
-        ss: gdt::USER_DATA.into(),
-    };
+pub unsafe fn prepare_stack(top: u64, frame: Frame) -> u64 {
     let at = top - size_of::<Frame>() as u64;
     // Seis registradores zerados e o endereço de retorno de `switch_stacks`.
     let rsp = at - 7 * 8;
@@ -285,7 +279,12 @@ extern "sysv64" fn handle(f: &mut Frame) {
     // Falhas de um programa encerram só o programa. NMI, falha dupla e erro de
     // hardware nunca são culpa dele.
     if f.user_mode() && f.vector < 32 && !matches!(f.vector, 2 | 8 | 18) {
-        process::fault(f.vector, f.error, f.rip, cpu::cr2());
+        // Lido já: outra tarefa pode causar outra falha antes do fim desta.
+        let addr = cpu::cr2();
+        if f.vector != 14 || !process::page_in(addr, f.error) {
+            process::fault(f.vector, f.error, f.rip, addr);
+        }
+        return;
     }
     match f.vector {
         3 => {

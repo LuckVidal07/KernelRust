@@ -1,0 +1,104 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+Fusao: carregando o kernel...
+Fusao 0.5.0 - kernel x86_64 em Rust
+
+CPU        QEMU TCG CPU version 2.5+
+Proteções  NX WP SMEP SMAP UMIP
+Memória    487 MiB livres de 496 MiB
+Vídeo      1280x800 (firmware UEFI)
+ACPI       tabela encontrada
+Programas  13 no disco
+Relógio    100 Hz, interrupções ligadas
+Disco      QEMU HARDDISK: 85 MiB livres de 85 MiB
+
+  ok     exceções são tratadas e o kernel continua
+  ok     relógio avança por interrupção
+  ok     quadros físicos: únicos, zerados e devolvidos
+  ok     memória dinâmica: uso e devolução sem vazamento
+  ok     tabelas de páginas: mapear e desmapear
+  ok     código e constantes não aceitam escrita
+  ok     dados não podem ser executados
+  ok     ponteiro nulo e estouro de pilha são barrados
+  ok     proteções do processador ligadas
+  ok     reconhece executáveis de Windows e de Linux
+  ok     programa Linux roda e confere o próprio ambiente
+  ok     programa Windows roda e confere o próprio ambiente
+[kernel] processo 3 (violar) encerrado: exceção 14, erro 0x4, rip 0x55550cb58a2b, endereço 0x0
+[kernel] processo 4 (violar) encerrado: exceção 14, erro 0x5, rip 0x555508fd79fe, endereço 0xffffffff80000000
+[kernel] processo 5 (violar) encerrado: exceção 14, erro 0x7, rip 0x555504dd59a5, endereço 0xffffffff80000000
+[kernel] processo 6 (violar) encerrado: exceção 13, erro 0x0, rip 0x55550db3d6f4, endereço 0x0
+[kernel] processo 7 (violar) encerrado: exceção 13, erro 0x0, rip 0x5555033b09fb, endereço 0x0
+[kernel] processo 8 (violar) encerrado: exceção 14, erro 0x7, rip 0x55550f24b800, endereço 0x55550f24b580
+[kernel] processo 9 (violar) encerrado: exceção 14, erro 0x15, rip 0x7ef3843e4450, endereço 0x7ef3843e4450
+[kernel] processo 10 (violar) encerrado: exceção 14, erro 0x6, rip 0x55550d8c1b12, endereço 0x7ffdf0240c40
+[kernel] processo 11 (violar) encerrado: exceção 13, erro 0x402, rip 0x5555040bf73c, endereço 0x0
+[kernel] processo 12 (violar) encerrado: exceção 0, erro 0x0, rip 0x555508cc2a17, endereço 0x0
+[kernel] processo 13 (violar.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef6be3a1137, endereço 0x0
+[kernel] processo 14 (violar.exe) encerrado: exceção 14, erro 0x5, rip 0x7ef89c8810ad, endereço 0xffffffff80000000
+[kernel] processo 15 (violar.exe) encerrado: exceção 14, erro 0x7, rip 0x7ef2897d1308, endereço 0x7ef2897d1000
+[kernel] processo 16 (violar.exe) encerrado: exceção 0, erro 0x0, rip 0x7ef9892d11c5, endereço 0x0
+  ok     programa que viola o isolamento é encerrado
+  ok     programa em laço infinito não trava os outros
+  ok     registradores SSE não se misturam entre programas
+  ok     threads em programa Linux
+  ok     threads em programa Windows
+[kernel] processo 861 (threads) encerrado: exceção 14, erro 0x4, rip 0x555508459883, endereço 0x0
+[kernel] processo 863 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef275801080, endereço 0x0
+  ok     encerrar um programa encerra todas as threads dele
+[kernel] processo 872 (violar) encerrado: exceção 14, erro 0x6, rip 0x5555058eeb12, endereço 0x7ffdfb5f1c40
+[kernel] processo 874 (threads) encerrado: exceção 14, erro 0x4, rip 0x5555059aa883, endereço 0x0
+[kernel] processo 876 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7efb26b21080, endereço 0x0
+[kernel] processo 879 (violar) encerrado: exceção 14, erro 0x6, rip 0x5555098bfb12, endereço 0x7ffdf0128c40
+[kernel] processo 881 (threads) encerrado: exceção 14, erro 0x4, rip 0x5555008d8883, endereço 0x0
+[kernel] processo 883 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef2bc1b1080, endereço 0x0
+[kernel] processo 886 (violar) encerrado: exceção 14, erro 0x6, rip 0x555504a58b12, endereço 0x7ffdf9162c40
+[kernel] processo 888 (threads) encerrado: exceção 14, erro 0x4, rip 0x55550b551883, endereço 0x0
+[kernel] processo 890 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef742fd1080, endereço 0x0
+[kernel] processo 893 (violar) encerrado: exceção 14, erro 0x6, rip 0x555502df5b12, endereço 0x7ffdfd548c40
+[kernel] processo 895 (threads) encerrado: exceção 14, erro 0x4, rip 0x555500b64883, endereço 0x0
+[kernel] processo 897 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef5debb1080, endereço 0x0
+[kernel] processo 900 (violar) encerrado: exceção 14, erro 0x6, rip 0x5555034afb12, endereço 0x7ffdf49f0c40
+[kernel] processo 902 (threads) encerrado: exceção 14, erro 0x4, rip 0x555508669883, endereço 0x0
+[kernel] processo 904 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7eff52a71080, endereço 0x0
+  ok     processos encerrados devolvem toda a memória
+  ok     disco: grava, relê, apaga e devolve o espaço
+  ok     arquivos por programa Linux
+  ok     arquivos por programa Windows
+  ok     um arquivo passa entre Linux e Windows
+  ok     vários programas usam o disco ao mesmo tempo
+[kernel] processo 916 (violar) encerrado: exceção 14, erro 0x4, rip 0x555505ee79e2, endereço 0x0
+[kernel] processo 917 (violar.exe) encerrado: exceção 14, erro 0x6, rip 0x7ef449f01137, endereço 0x0
+  ok     programa encerrado não deixa arquivos abertos
+Autoteste: 25 de 25 passaram
+
+Digite "ajuda" para ver os comandos.
+fusao> limpar
+fusao> ola Maria
+Olá, Maria!
+Sou um programa Linux x86_64, processo 918.
+fusao> ola.exe Maria
+Olá, Maria!
+Sou um programa Windows x86_64, processo 919.
+fusao> threads & threads.exe
+fusao> programas
+arquivos     477 KiB
+arquivos.exe 18 KiB
+contador     424 KiB
+eco          424 KiB
+ola          425 KiB
+ola.exe      10 KiB
+sse          429 KiB
+teste        448 KiB
+teste.exe    13 KiB
+threads      516 KiB
+threads.exe  17 KiB
+violar       432 KiB
+violar.exe   9 KiB
+fusao> threads.exe falha
+[kernel] processo 1758 (threads.exe) encerrado: exceção 14, erro 0x6, rip 0x7efa8e8a1080, endereço 0x0
+threads.exe falha: saiu com código 0xc0000005 (acesso inválido à memória)
+fusao> memoria
+RAM   487 de 496 MiB livres
+Heap  7929 de 8192 KiB livres
+fusao> 

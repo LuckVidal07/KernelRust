@@ -270,7 +270,7 @@ pub struct Locale {
 #[unsafe(no_mangle)]
 pub extern "C" fn localeconv() -> *mut Locale {
     static LOCALE: Global<Locale> = Global::new(Locale { text: [core::ptr::null(); 10], numbers: [127; 8] });
-    // SAFETY: uma só thread.
+    // SAFETY: todas as threads escrevem os mesmos valores.
     unsafe {
         let l = LOCALE.get();
         l.text = [c"".as_ptr().cast(); 10];
@@ -317,21 +317,74 @@ pub unsafe extern "C" fn strpbrk(s: *const u8, set: *const u8) -> *const u8 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strtok(s: *mut u8, set: *const u8) -> *mut u8 {
-    static REST: Global<*mut u8> = Global::new(null_mut());
-    // SAFETY: idem; uma só thread.
+    let rest = thread_field::<*mut u8>(teb_at::STRTOK);
+    // SAFETY: idem; campo do TEB desta thread.
     unsafe {
-        let from = if s.is_null() { *REST.get() } else { s };
+        let from = if s.is_null() { *rest } else { s };
         if from.is_null() {
             return from;
         }
         let start = from.add(strspn(from, set));
         if start.read() == 0 {
-            *REST.get() = null_mut();
+            *rest = null_mut();
             return null_mut();
         }
         let end = start.add(strcspn(start, set));
-        *REST.get() = if end.read() == 0 { null_mut() } else { end.add(1) };
+        *rest = if end.read() == 0 { null_mut() } else { end.add(1) };
         end.write(0);
         start
     }
+}
+
+/// Escreve `v` na base pedida, com o sinal só na base 10, como no Windows.
+unsafe fn number(v: u64, negative: bool, out: *mut u8, base: u32) -> *mut u8 {
+    let mut digits = [0u8; 65];
+    let (mut at, mut v) = (64, if negative { v.wrapping_neg() } else { v });
+    if !(2..=36).contains(&base) {
+        // SAFETY: contrato da função: `out` comporta o resultado.
+        unsafe { out.write(0) };
+        return out;
+    }
+    loop {
+        at -= 1;
+        digits[at] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(v % u64::from(base)) as usize];
+        v /= u64::from(base);
+        if v == 0 {
+            break;
+        }
+    }
+    // SAFETY: idem.
+    unsafe {
+        if negative {
+            out.write(b'-');
+        }
+        out.add(negative.into()).copy_from_nonoverlapping(digits[at..].as_ptr(), 65 - at);
+    }
+    out
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _itoa(v: i32, out: *mut u8, base: u32) -> *mut u8 {
+    let negative = base == 10 && v < 0;
+    // SAFETY: idem.
+    unsafe { number(if negative { v as i64 as u64 } else { (v as u32).into() }, negative, out, base) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _ltoa(v: i32, out: *mut u8, base: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { _itoa(v, out, base) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _ultoa(v: u32, out: *mut u8, base: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { number(v.into(), false, out, base) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _i64toa(v: i64, out: *mut u8, base: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { number(v as u64, base == 10 && v < 0, out, base) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _ui64toa(v: u64, out: *mut u8, base: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { number(v, false, out, base) }
 }

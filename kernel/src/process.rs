@@ -1,18 +1,20 @@
-//! Processos e escalonador.
+//! Processos, threads e escalonador.
 //!
-//! A tarefa 0 é o próprio kernel (autoteste e console). As demais são programas,
-//! cada um com seu espaço de endereços e sua pilha de kernel. O relógio
-//! interrompe programas a cada tique; código do kernel nunca é interrompido por
-//! outra tarefa, só cede a vez quando quer.
+//! A tarefa 0 é o próprio kernel (autoteste e console). As demais são threads de
+//! programas, cada uma com sua pilha de kernel; as de um mesmo processo dividem o
+//! espaço de endereços e o estado da camada. O relógio interrompe programas a cada
+//! tique; código do kernel nunca é interrompido por outra tarefa, só cede a vez
+//! quando quer.
 
 use crate::arch::{cpu, input, timer, trap};
-use crate::mm::space::AddressSpace;
+use crate::mm::space::{AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
-use crate::sync::Lock;
+use crate::sync::{Lock, Mutex};
 use crate::{console, disk, log, mm, tty};
-use abi::{Fault, Host, LoadError, Memory, Outcome, Process, Services, Subsystem};
+use abi::{Fault, Host, LoadError, Memory, Outcome, Process, Services, Start, Subsystem};
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base::bootinfo::{BootInfo, Program};
 use base::layout::USER_TOP;
@@ -26,30 +28,48 @@ static BOOT_TIME: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Ready,
-    WaitingInput,
-    SleepingUntil(u64),
-    Exited(i32),
+    Waiting { until: Option<u64>, input: bool },
+    Exited,
 }
 
-/// Parte de um processo que as chamadas de sistema usam. Sai da tarefa durante
-/// cada chamada, para que o escalonador não fique travado enquanto ela espera.
+/// Parte de um processo que as chamadas de sistema usam, uma por vez.
 struct User {
     space: AddressSpace,
     process: Box<dyn Process>,
 }
 
-struct Task {
+struct Shared {
     pid: u32,
     name: String,
+    user: Mutex<User>,
+}
+
+/// Processo que ainda não foi recolhido.
+struct Record {
+    pid: u32,
+    threads: usize,
+    code: Option<i32>,
+}
+
+/// Threads por processo, para conter o uso de memória do kernel.
+const MAX_THREADS: usize = 512;
+
+struct Task {
+    /// Número da thread. A primeira tem o número do processo.
+    tid: u32,
+    pid: u32,
     state: State,
     killed: bool,
+    /// Alguém acordou a tarefa desde que ela começou a esperar.
+    woken: bool,
     /// RSP salvo enquanto a tarefa não está rodando.
     rsp: u64,
     root: u64,
     fs_base: u64,
     gs_base: u64,
     fpu: Box<cpu::FpuState>,
-    user: Option<User>,
+    /// `None` só na tarefa 0.
+    process: Option<Arc<Shared>>,
     /// `None` só na tarefa 0, que usa a pilha de boot.
     stack: Option<KernelStack>,
 }
@@ -57,11 +77,12 @@ struct Task {
 impl Task {
     fn runnable(&self) -> bool {
         match self.state {
-            State::Exited(_) => false,
-            _ if self.killed => true,
+            State::Exited => false,
+            _ if self.killed || self.woken => true,
             State::Ready => true,
-            State::WaitingInput => input::pending(),
-            State::SleepingUntil(t) => timer::ticks() >= t,
+            State::Waiting { until, input } => {
+                until.is_some_and(|t| timer::uptime_ns() >= t) || input && input::pending()
+            }
         }
     }
 }
@@ -70,26 +91,38 @@ struct Scheduler {
     // Em caixas, para que cada tarefa tenha endereço fixo durante uma troca.
     #[allow(clippy::vec_box)]
     tasks: Vec<Box<Task>>,
+    processes: Vec<Record>,
     current: usize,
-    last_pid: u32,
+    last_id: u32,
 }
 
-static SCHEDULER: Lock<Scheduler> = Lock::new(Scheduler { tasks: Vec::new(), current: 0, last_pid: 0 });
+impl Scheduler {
+    fn record(&mut self, pid: u32) -> Option<&mut Record> {
+        self.processes.iter_mut().find(|r| r.pid == pid)
+    }
+    fn threads(&mut self, pid: u32) -> impl Iterator<Item = &mut Box<Task>> {
+        self.tasks.iter_mut().skip(1).filter(move |t| t.pid == pid)
+    }
+}
+
+static SCHEDULER: Lock<Scheduler> =
+    Lock::new(Scheduler { tasks: Vec::new(), processes: Vec::new(), current: 0, last_id: 0 });
 
 pub fn init(info: &'static BootInfo) {
     *PROGRAMS.lock() = info.programs();
     BOOT_TIME.store(info.boot_time, Ordering::Relaxed);
     SCHEDULER.lock().tasks.push(Box::new(Task {
+        tid: 0,
         pid: 0,
-        name: String::from("kernel"),
         state: State::Ready,
         killed: false,
+        woken: false,
         rsp: 0,
         root: mm::kernel_root(),
         fs_base: 0,
         gs_base: 0,
         fpu: Box::new(cpu::FpuState::new()),
-        user: None,
+        process: None,
         stack: None,
     }));
 }
@@ -131,9 +164,8 @@ pub fn yield_now() -> bool {
             old.fpu.save();
             let save = &raw mut old.rsp;
             let new = &mut *s.tasks[next];
-            if !matches!(new.state, State::Exited(_)) {
-                new.state = State::Ready;
-            }
+            new.state = State::Ready;
+            new.woken = false;
             new.fpu.restore();
             cpu::set_fs_base(new.fs_base);
             cpu::set_gs_base(new.gs_base);
@@ -145,7 +177,7 @@ pub fn yield_now() -> bool {
     };
     let switched = switch.is_some();
     if let Some((save, rsp, top)) = switch {
-        // SAFETY: interrupções desligadas; as tarefas ficam em caixas e só `reap`,
+        // SAFETY: interrupções desligadas; as tarefas ficam em caixas e só `sweep`,
         // que roda na tarefa 0, as destrói, e nunca a que está rodando.
         unsafe { trap::switch(save, rsp, top) };
     }
@@ -155,21 +187,56 @@ pub fn yield_now() -> bool {
     switched
 }
 
-/// Suspende o programa atual até `state` ser satisfeito. `false` se foi interrompido.
-fn block(state: State) -> bool {
-    current(|t| t.state = state);
+/// Suspende a thread atual até a condição ou até ser acordada. `false` se o processo
+/// deve terminar.
+fn block(until: Option<u64>, input: bool) -> bool {
+    current(|t| t.state = State::Waiting { until, input });
     // Só volta quando escolhida de novo; a tarefa 0 está sempre pronta.
     yield_now();
     !current(|t| t.killed)
 }
 
+/// Processo da thread atual.
+fn process() -> Arc<Shared> {
+    current(|t| t.process.clone()).expect("a tarefa 0 não é um programa")
+}
+
+/// Encerra o processo atual, com todas as threads. As outras param assim que saírem do
+/// kernel ou forem interrompidas.
 fn exit(code: i32) -> ! {
-    // Pode esperar o disco, então precisa vir antes de marcar o fim.
-    if let Some(mut user) = current(|t| t.user.take()) {
-        user.process.finish(&mut disk::Shared);
-        current(|t| t.user = Some(user));
+    {
+        let mut s = SCHEDULER.lock();
+        let pid = {
+            let i = s.current;
+            s.tasks[i].pid
+        };
+        if let Some(r) = s.record(pid) {
+            r.code.get_or_insert(code);
+        }
+        s.threads(pid).for_each(|t| t.killed = true);
     }
-    current(|t| t.state = State::Exited(code));
+    exit_thread(code)
+}
+
+fn exit_thread(code: i32) -> ! {
+    let last = {
+        let mut s = SCHEDULER.lock();
+        let i = s.current;
+        let pid = s.tasks[i].pid;
+        let r = s.record(pid).expect("processo já recolhido");
+        r.threads -= 1;
+        let last = r.threads == 0;
+        if last {
+            r.code.get_or_insert(code);
+        }
+        last
+    };
+    if last {
+        // Pode esperar o disco, então precisa vir antes de marcar o fim.
+        process().user.lock().process.finish(&mut disk::Shared);
+    }
+    // Daqui em diante nada pode ficar nesta pilha: ela é destruída sem ser desfeita.
+    current(|t| t.state = State::Exited);
     loop {
         yield_now();
     }
@@ -188,9 +255,19 @@ pub fn interrupt_all() {
     }
 }
 
+/// Falha de página de um programa. `true` se era só a primeira vez que ele usou uma
+/// página sua, que agora tem um quadro.
+pub fn page_in(addr: u64, error: u64) -> bool {
+    let result = process().user.lock().space.page_in(addr, error & 2 != 0, error & 16 != 0);
+    if let Err(PageFault::NoMemory) = result {
+        log!("falta memória para o processo {}", current(|t| t.pid));
+    }
+    result.is_ok()
+}
+
 /// Exceção causada por um programa: encerra-o com o código que o Linux usaria.
 pub fn fault(vector: u64, error: u64, rip: u64, addr: u64) -> ! {
-    let (pid, name) = current(|t| (t.pid, t.name.clone()));
+    let process = process();
     let fault = match (vector, error) {
         (0, _) => Fault::Divide,
         (1 | 3, _) => Fault::Breakpoint,
@@ -201,10 +278,14 @@ pub fn fault(vector: u64, error: u64, rip: u64, addr: u64) -> ! {
         (13, 0x14a) => Fault::FailFast,
         _ => Fault::Access,
     };
-    let code = current(|t| t.user.as_ref().map_or(-1, |u| u.process.fault_code(fault)));
+    let code = process.user.lock().process.fault_code(fault);
     let addr = if vector == 14 { addr } else { 0 };
-    log!("processo {pid} ({name}) encerrado: exceção {vector}, erro {error:#x}, rip {rip:#x}, endereço {addr:#x}");
-    drop(name);
+    log!(
+        "processo {} ({}) encerrado: exceção {vector}, erro {error:#x}, rip {rip:#x}, endereço {addr:#x}",
+        process.pid,
+        process.name
+    );
+    drop(process);
     exit(code)
 }
 
@@ -254,38 +335,104 @@ pub fn spawn(line: &str, cwd: &str) -> Result<u32, SpawnError> {
     assert!(program.entry < USER_TOP && program.stack < USER_TOP && program.gs_base < USER_TOP);
     let stack = KernelStack::new().ok_or(SpawnError::NoMemory)?;
     // SAFETY: pilha recém-criada.
-    let rsp = unsafe { trap::prepare_stack(stack.top(), program.entry, program.stack) };
+    let rsp = unsafe { trap::prepare_stack(stack.top(), trap::Frame::new(program.entry, program.stack, [0; 2])) };
 
     let mut s = SCHEDULER.lock();
-    s.last_pid += 1;
-    let pid = s.last_pid;
+    s.last_id += 1;
+    let pid = s.last_id;
+    s.processes.push(Record { pid, threads: 1, code: None });
     s.tasks.push(Box::new(Task {
+        tid: pid,
         pid,
-        name: String::from(name),
         state: State::Ready,
         killed: false,
+        woken: false,
         rsp,
         root: space.root(),
         fs_base: 0,
         gs_base: program.gs_base,
         fpu: Box::new(cpu::FpuState::new()),
-        user: Some(User { space, process: program.process }),
+        process: Some(Arc::new(Shared {
+            pid,
+            name: String::from(name),
+            user: Mutex::new(User { space, process: program.process }),
+        })),
         stack: Some(stack),
     }));
     Ok(pid)
 }
 
+/// Cria uma thread no processo atual.
+fn spawn_thread(caller: &trap::Frame, root: u64, start: Start) -> Option<u32> {
+    let mut fpu = Box::new(cpu::FpuState::new());
+    let (fs, gs) = current(|t| (t.fs_base, t.gs_base));
+    let (frame, stack, fs_base, gs_base, suspended) = match start {
+        Start::Copy { stack, tls } => {
+            fpu.save();
+            (caller.fork(stack), stack, tls.unwrap_or(fs), gs, false)
+        }
+        Start::At { entry, stack, args, gs_base, suspended } => {
+            // Um endereço não canônico faria a própria volta ao programa falhar.
+            (trap::Frame::new((entry < USER_TOP).then_some(entry)?, stack, args), stack, 0, gs_base, suspended)
+        }
+    };
+    if [stack, fs_base, gs_base].into_iter().any(|a| a >= USER_TOP) {
+        return None;
+    }
+    let kernel_stack = KernelStack::new()?;
+    // SAFETY: pilha recém-criada.
+    let rsp = unsafe { trap::prepare_stack(kernel_stack.top(), frame) };
+    let process = Some(process());
+    let mut s = SCHEDULER.lock();
+    let i = s.current;
+    let pid = s.tasks[i].pid;
+    let record = s.record(pid)?;
+    // Depois do fim do processo não pode nascer mais nada nele.
+    if record.threads >= MAX_THREADS || record.code.is_some() {
+        return None;
+    }
+    record.threads += 1;
+    s.last_id += 1;
+    let tid = s.last_id;
+    s.tasks.push(Box::new(Task {
+        tid,
+        pid,
+        state: if suspended { State::Waiting { until: None, input: false } } else { State::Ready },
+        killed: false,
+        woken: false,
+        rsp,
+        root,
+        fs_base,
+        gs_base,
+        fpu,
+        process,
+        stack: Some(kernel_stack),
+    }));
+    Some(tid)
+}
+
+/// Destrói as threads encerradas e, com elas, os processos que já não têm nenhuma.
+fn sweep() {
+    loop {
+        let task = {
+            let mut s = SCHEDULER.lock();
+            assert!(s.current == 0, "só a tarefa 0 recolhe threads");
+            let Some(i) = s.tasks.iter().position(|t| t.state == State::Exited) else { return };
+            s.tasks.remove(i)
+        };
+        drop(task); // devolve memória, fora da trava
+    }
+}
+
 /// Retira um processo já encerrado e devolve seu código de saída.
 fn reap(pid: u32) -> Option<i32> {
-    let (task, code) = {
-        let mut s = SCHEDULER.lock();
-        assert!(s.current == 0, "só a tarefa 0 recolhe processos");
-        let i = s.tasks.iter().position(|t| t.pid == pid)?;
-        let State::Exited(code) = s.tasks[i].state else { return None };
-        (s.tasks.remove(i), code)
-    };
-    drop(task); // devolve memória, fora da trava
-    Some(code)
+    sweep();
+    let mut s = SCHEDULER.lock();
+    if s.threads(pid).next().is_some() {
+        return None;
+    }
+    let i = s.processes.iter().position(|r| r.pid == pid)?;
+    s.processes.remove(i).code
 }
 
 /// Roda os programas até `pid` terminar, ou até `deadline` (em tiques).
@@ -308,9 +455,7 @@ pub fn wait(pid: u32) -> i32 {
 }
 
 pub fn kill(pid: u32) {
-    if let Some(t) = SCHEDULER.lock().tasks.iter_mut().find(|t| t.pid == pid && pid != 0) {
-        t.killed = true;
-    }
+    SCHEDULER.lock().threads(pid).for_each(|t| t.killed = true);
 }
 
 /// Dá a vez aos programas ou, se nenhum puder rodar, dorme até algo acontecer.
@@ -325,12 +470,37 @@ fn idle() {
 
 /// Entrada de toda chamada de sistema, com interrupções desligadas.
 pub extern "sysv64" fn syscall(f: &mut trap::Frame) {
-    let mut user = current(|t| t.user.take()).expect("chamada de sistema sem processo");
-    let outcome = user.process.syscall(&f.syscall_regs(), &mut Sys { space: &mut user.space, files: disk::Shared });
-    current(|t| t.user = Some(user));
+    let regs = f.syscall_regs();
+    let mut first = true;
+    let outcome = loop {
+        let (outcome, yielded) = {
+            let process = process();
+            let mut user = process.user.lock();
+            let User { space, process } = &mut *user;
+            let mut sys = Sys { space, files: disk::Shared, caller: f, yielded: false };
+            let outcome = if first { process.syscall(&regs, &mut sys) } else { process.resume(&regs, &mut sys) };
+            (outcome, sys.yielded)
+        };
+        first = false;
+        match outcome {
+            Outcome::Wait { until, input } => {
+                if !block(until, input) {
+                    exit(130);
+                }
+            }
+            other => {
+                if yielded {
+                    yield_now();
+                }
+                break other;
+            }
+        }
+    };
     match outcome {
         Outcome::Return(v) => f.set_result(v),
+        Outcome::ExitThread(code) => exit_thread(code),
         Outcome::Exit(code) => exit(code),
+        Outcome::Wait { .. } => unreachable!(),
     }
     exit_if_killed();
 }
@@ -359,6 +529,8 @@ impl Host for Sys<'_> {
 struct Sys<'a> {
     space: &'a mut AddressSpace,
     files: disk::Shared,
+    caller: &'a trap::Frame,
+    yielded: bool,
 }
 
 impl Services for Sys<'_> {
@@ -374,8 +546,8 @@ impl Services for Sys<'_> {
     fn console_write(&mut self, data: &[u8]) {
         console::write_bytes(data);
     }
-    fn console_read(&mut self, buf: &mut [u8]) -> usize {
-        tty::read_bytes(buf, || block(State::WaitingInput))
+    fn console_read(&mut self, buf: &mut [u8]) -> Option<usize> {
+        tty::read_bytes(buf)
     }
     fn console_size(&self) -> (u16, u16) {
         console::size()
@@ -386,14 +558,18 @@ impl Services for Sys<'_> {
     fn boot_time(&self) -> u64 {
         BOOT_TIME.load(Ordering::Relaxed)
     }
-    fn sleep_ns(&mut self, ns: u64) {
-        let ticks = ns.div_ceil(1_000_000_000 / timer::HZ);
-        // Um tique a mais: o atual já começou, e nunca se dorme menos que o pedido.
-        let extra = u64::from(ticks > 0);
-        block(State::SleepingUntil(timer::ticks().saturating_add(ticks + extra)));
-    }
     fn yield_now(&mut self) {
-        yield_now();
+        self.yielded = true;
+    }
+    fn thread(&self) -> u32 {
+        current(|t| t.tid)
+    }
+    fn spawn(&mut self, start: Start) -> Option<u32> {
+        spawn_thread(self.caller, self.space.root(), start)
+    }
+    fn wake(&mut self, thread: u32) {
+        let pid = self.pid();
+        SCHEDULER.lock().threads(pid).filter(|t| t.tid == thread).for_each(|t| t.woken = true);
     }
     fn set_tls(&mut self, addr: u64) -> bool {
         let ok = addr < USER_TOP;
@@ -404,6 +580,11 @@ impl Services for Sys<'_> {
         ok
     }
     fn log_unknown(&mut self, number: u64) {
-        log!("processo {} usou a chamada {number}, que ainda não existe", self.pid());
+        // Só a primeira vez de uma sequência igual, para um laço não encher o console.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let this = u64::from(self.pid()) << 32 | number & 0xffff_ffff;
+        if LAST.swap(this, Ordering::Relaxed) != this {
+            log!("processo {} usou a chamada {number}, que ainda não existe", self.pid());
+        }
     }
 }

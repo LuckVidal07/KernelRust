@@ -4,6 +4,8 @@
 // As assinaturas usam `u8` no lugar de `c_void`, que tem a mesma representação.
 #![allow(suspicious_runtime_symbol_definitions)]
 
+pub mod lock;
+
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 
@@ -120,8 +122,8 @@ pub fn fail_fast() -> ! {
     unsafe { asm!("int 0x29", in("ecx") 7, options(noreturn, nostack)) }
 }
 
-/// Estado global. Os processos têm uma única thread, então não há disputa; quem
-/// usa não pode guardar duas referências ao mesmo tempo.
+/// Estado global. Quem usa precisa segurar a trava que o protege, ou garantir que só
+/// uma thread chega a ele, e não pode guardar duas referências ao mesmo tempo.
 pub struct Global<T>(UnsafeCell<T>);
 // SAFETY: ver acima.
 unsafe impl<T> Sync for Global<T> {}

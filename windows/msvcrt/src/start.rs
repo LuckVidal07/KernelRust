@@ -6,6 +6,7 @@ use apoio::cstr;
 type Callback = unsafe extern "C" fn();
 
 const MAX_CALLBACKS: usize = 256;
+static EXIT_LOCK: Section = Section::new();
 static AT_EXIT: Global<([Option<Callback>; MAX_CALLBACKS], usize)> = Global::new(([None; MAX_CALLBACKS], 0));
 
 #[unsafe(no_mangle)]
@@ -113,7 +114,8 @@ pub unsafe extern "C" fn _initterm(mut at: *const Option<Callback>, end: *const 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _onexit(f: Option<Callback>) -> Option<Callback> {
-    // SAFETY: uma só thread.
+    let _guard = EXIT_LOCK.lock();
+    // SAFETY: trava presa.
     let (list, n) = unsafe { AT_EXIT.get() };
     *list.get_mut(*n)? = f;
     *n += 1;
@@ -128,7 +130,9 @@ pub extern "C" fn atexit(f: Option<Callback>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn _cexit() {
     loop {
-        // SAFETY: a referência acaba antes da chamada, que pode registrar outras.
+        // SAFETY: trava presa, e a referência acaba antes da chamada, que pode
+        // registrar outras.
+        let guard = EXIT_LOCK.lock();
         let f = unsafe {
             let (list, n) = AT_EXIT.get();
             if *n == 0 {
@@ -137,6 +141,7 @@ pub extern "C" fn _cexit() {
             *n -= 1;
             list[*n]
         };
+        drop(guard);
         if let Some(f) = f {
             // SAFETY: função registrada pelo programa.
             unsafe { f() };
@@ -173,10 +178,6 @@ pub extern "C" fn __set_app_type(_kind: i32) {}
 pub extern "C" fn __setusermatherr(_handler: usize) {}
 #[unsafe(no_mangle)]
 pub extern "C" fn _fpreset() {}
-#[unsafe(no_mangle)]
-pub extern "C" fn _lock(_n: i32) {}
-#[unsafe(no_mangle)]
-pub extern "C" fn _unlock(_n: i32) {}
 /// Sinais não são entregues ainda; devolve o tratador padrão.
 #[unsafe(no_mangle)]
 pub extern "C" fn signal(_signal: i32, _handler: usize) -> usize {

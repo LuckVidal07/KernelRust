@@ -1,5 +1,5 @@
 //! `kernel32.dll` do Fusao, sobre a nossa `ntdll.dll`. Segue a documentação pública
-//! da Microsoft. Cobre programas de console com uma thread; o que falta devolve o
+//! da Microsoft. Cobre programas de console; o que falta devolve o
 //! erro que o Windows usaria, ou nem é exportado.
 #![no_std]
 #![allow(non_snake_case)]
@@ -18,7 +18,7 @@ mod time;
 
 use alloc::alloc::{GlobalAlloc, Layout};
 use apoio::teb;
-use ntabi::{CURRENT_PROCESS, params, peb, status, teb as teb_at};
+use ntabi::{CURRENT_PROCESS, CURRENT_THREAD, params, peb, status, teb as teb_at};
 
 mod nt {
     #[link(name = "ntdll", kind = "raw-dylib")]
@@ -102,6 +102,36 @@ mod nt {
             attributes: u32,
             options: u32,
         ) -> u32;
+        pub fn NtCreateThreadEx(
+            out: *mut u64,
+            access: u32,
+            object: usize,
+            process: u64,
+            start: usize,
+            argument: usize,
+            flags: u32,
+            zero_bits: usize,
+            stack: usize,
+            max_stack: usize,
+            attributes: usize,
+        ) -> u32;
+        pub fn NtTerminateThread(thread: u64, status: u32) -> u32;
+        pub fn NtResumeThread(thread: u64, count: *mut u32) -> u32;
+        pub fn NtQueryInformationThread(thread: u64, class: u32, out: *mut u8, len: u32, done: *mut u32) -> u32;
+        pub fn NtWaitForSingleObject(h: u64, alertable: u8, deadline: *const i64) -> u32;
+        pub fn NtWaitForMultipleObjects(n: u32, h: *const u64, any: u32, alertable: u8, deadline: *const i64) -> u32;
+        pub fn NtCreateEvent(out: *mut u64, access: u32, object: usize, kind: u32, set: u8) -> u32;
+        pub fn NtSetEvent(h: u64, old: *mut i32) -> u32;
+        pub fn NtResetEvent(h: u64, old: *mut i32) -> u32;
+        pub fn NtCreateMutant(out: *mut u64, access: u32, object: usize, owned: u8) -> u32;
+        pub fn NtReleaseMutant(h: u64, old: *mut i32) -> u32;
+        pub fn NtCreateSemaphore(out: *mut u64, access: u32, object: usize, count: i32, max: i32) -> u32;
+        pub fn NtReleaseSemaphore(h: u64, count: i32, old: *mut i32) -> u32;
+        pub fn RtlExitUserThread(code: u32) -> !;
+        pub fn FusaoClearTebField(offset: usize);
+        pub fn FusaoFlsAlloc(cleanup: usize) -> u32;
+        pub fn FusaoFlsFree(i: u32) -> i32;
+        pub fn FusaoFlsField(i: u32) -> *mut usize;
         pub fn RtlExitUserProcess(code: u32) -> !;
         pub fn RtlNtStatusToDosError(status: u32) -> u32;
         pub fn RtlAllocateHeap(heap: usize, flags: u32, size: usize) -> *mut u8;
@@ -133,6 +163,7 @@ mod error {
     pub const ALREADY_EXISTS: u32 = 183;
     pub const ENVVAR_NOT_FOUND: u32 = 203;
     pub const FILENAME_EXCED_RANGE: u32 = 206;
+    pub const TIMEOUT: u32 = 1460;
     pub const MORE_DATA: u32 = 234;
     pub const DIRECTORY: u32 = 267;
 }
@@ -201,7 +232,7 @@ pub extern "system" fn GetCurrentProcess() -> u64 {
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentThread() -> u64 {
-    CURRENT_PROCESS - 1
+    CURRENT_THREAD
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentProcessId() -> u32 {

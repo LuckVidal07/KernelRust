@@ -8,6 +8,8 @@ pub const USER: u64 = 1 << 2;
 /// Sem cache, para registradores de dispositivos.
 pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const HUGE: u64 = 1 << 7;
+/// Página prometida, mas ainda sem quadro. É um dos bits que o processador ignora.
+const LAZY: u64 = 1 << 9;
 pub const NO_EXEC: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
@@ -75,6 +77,46 @@ impl<P: Phys> Mapper<P> {
         Ok(())
     }
 
+    /// Promete uma página de 4 KiB: `lazy` passa a devolver `flags`, e o quadro só é
+    /// entregue depois, com `fill`.
+    pub fn map_lazy(&mut self, virt: u64, flags: u64) -> Result<(), MapError> {
+        let mut table = self.root;
+        for level in (1..4).rev() {
+            table = self.descend(table, index(virt, level), flags & USER)?;
+        }
+        let e = self.entry(table, index(virt, 0));
+        if *e != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        *e = flags | LAZY;
+        Ok(())
+    }
+
+    /// Entrada final de uma página de 4 KiB, se as tabelas até ela existirem.
+    fn leaf(&mut self, virt: u64) -> Option<&mut u64> {
+        let mut table = self.root;
+        for level in (1..4).rev() {
+            let e = *self.entry(table, index(virt, level));
+            if e & PRESENT == 0 || e & HUGE != 0 {
+                return None;
+            }
+            table = e & ADDR;
+        }
+        Some(self.entry(table, index(virt, 0)))
+    }
+
+    /// Permissões de uma página prometida e ainda sem quadro.
+    pub fn lazy(&mut self, virt: u64) -> Option<u64> {
+        self.leaf(virt).filter(|e| **e & (PRESENT | LAZY) == LAZY).map(|e| *e & !LAZY)
+    }
+
+    /// Entrega o quadro de uma página prometida.
+    pub fn fill(&mut self, virt: u64, phys: u64) {
+        if let Some(e) = self.leaf(virt).filter(|e| **e & (PRESENT | LAZY) == LAZY) {
+            *e = *e & !LAZY | phys | PRESENT;
+        }
+    }
+
     fn descend(&mut self, table: u64, i: usize, user: u64) -> Result<u64, MapError> {
         let e = *self.entry(table, i);
         if e & HUGE != 0 {
@@ -89,52 +131,45 @@ impl<P: Phys> Mapper<P> {
         Ok(new)
     }
 
-    /// Remove uma página de 4 KiB e devolve seu quadro. Quem chama deve
+    /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um. Quem chama deve
     /// invalidar a TLB.
     pub fn unmap(&mut self, virt: u64) -> Option<u64> {
-        let mut table = self.root;
-        for level in (1..4).rev() {
-            let e = *self.entry(table, index(virt, level));
-            if e & PRESENT == 0 || e & HUGE != 0 {
-                return None;
-            }
-            table = e & ADDR;
-        }
-        let e = core::mem::take(self.entry(table, index(virt, 0)));
+        let e = core::mem::take(self.leaf(virt)?);
         (e & PRESENT != 0).then_some(e & ADDR)
     }
 
     /// Troca os bits de permissão de uma página de 4 KiB já mapeada.
     pub fn protect(&mut self, virt: u64, flags: u64) -> bool {
-        let mut table = self.root;
-        for level in (1..4).rev() {
-            let e = *self.entry(table, index(virt, level));
-            if e & PRESENT == 0 || e & HUGE != 0 {
-                return false;
+        let Some(e) = self.leaf(virt).filter(|e| **e != 0) else { return false };
+        *e = *e & (ADDR | PRESENT | LAZY) | flags;
+        if flags & USER != 0 {
+            // Uma área criada sem acesso tem tabelas que também o negam.
+            let mut table = self.root;
+            for level in (1..4).rev() {
+                let e = self.entry(table, index(virt, level));
+                *e |= USER;
+                table = *e & ADDR;
             }
-            table = e & ADDR;
         }
-        let e = self.entry(table, index(virt, 0));
-        if *e & PRESENT == 0 {
-            return false;
-        }
-        *e = *e & ADDR | flags | PRESENT;
         true
     }
 
-    /// Primeira página mapeada em `from..end`, pulando de uma vez as regiões vazias.
+    /// Primeira página mapeada ou prometida em `from..end`, pulando de uma vez as regiões vazias.
     pub fn next_mapped(&mut self, from: u64, end: u64) -> Option<u64> {
         let mut virt = from & !(PAGE - 1);
         'search: while virt < end {
             let mut table = self.root;
             for level in (0..4).rev() {
                 let e = *self.entry(table, index(virt, level));
+                if level == 0 && e != 0 {
+                    return Some(virt);
+                }
                 if e & PRESENT == 0 {
                     let size = PAGE << (9 * level);
                     virt = (virt & !(size - 1)).checked_add(size)?;
                     continue 'search;
                 }
-                if level == 0 || e & HUGE != 0 {
+                if e & HUGE != 0 {
                     return Some(virt);
                 }
                 table = e & ADDR;
@@ -253,6 +288,36 @@ mod tests {
         // 3 de dados; tabelas: nível 1 (3), nível 2 (2), nível 3 (2).
         assert_eq!(freed.len(), 10);
         assert_eq!(m.next_mapped(0, 0x7fff_ffff_f000), None);
+    }
+
+    #[test]
+    fn lazy_pages() {
+        let mut m = mapper(10);
+        m.map_lazy(0x5000, USER | WRITE).unwrap();
+        assert_eq!(m.map(0x5000, 0x1000, PAGE, USER, false), Err(MapError::AlreadyMapped));
+        assert_eq!(m.map_lazy(0x5000, USER), Err(MapError::AlreadyMapped));
+        assert_eq!((m.lookup(0x5000), m.next_mapped(0, PAGE_2M)), (None, Some(0x5000)));
+        assert!(m.protect(0x5000, USER | NO_EXEC));
+        assert_eq!((m.lazy(0x5000), m.lazy(0x6000)), (Some(USER | NO_EXEC), None));
+        // Criada sem acesso e liberada depois: todos os níveis precisam permitir.
+        m.map_lazy(0x4000_0000, NO_EXEC).unwrap();
+        assert!(m.protect(0x4000_0000, USER));
+        let mut table = m.root;
+        for level in (1..4).rev() {
+            let e = *m.entry(table, index(0x4000_0000, level));
+            assert!(e & USER != 0);
+            table = e & ADDR;
+        }
+        m.unmap(0x4000_0000);
+        m.fill(0x5000, 0x9000);
+        assert_eq!(m.lookup(0x5001), Some((0x9001, USER | NO_EXEC | PRESENT)));
+        assert_eq!((m.lazy(0x5000), m.unmap(0x5000)), (None, Some(0x9000)));
+        m.map_lazy(0x7000, USER).unwrap();
+        assert_eq!((m.unmap(0x7000), m.next_mapped(0, PAGE_2M)), (None, None));
+        m.map_lazy(0x7000, USER).unwrap();
+        let mut freed = 0;
+        m.clear_low_half(&mut |_| freed += 1);
+        assert_eq!(freed, 5); // só as tabelas
     }
 
     #[test]

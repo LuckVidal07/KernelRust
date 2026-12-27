@@ -3,6 +3,7 @@
 use crate::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use apoio::lock::Section;
 use apoio::{Global, cstr, wstr};
 use core::ptr::{null, null_mut};
 use ntabi::info;
@@ -83,13 +84,16 @@ unsafe fn copy_out<T: Copy + Default>(text: &[T], out: *mut T, cap: u32) -> u32 
 /// Pasta atual, sempre terminada em barra.
 static CURRENT: Global<Vec<u16>> = Global::new(Vec::new());
 
-fn current() -> &'static Vec<u16> {
-    // SAFETY: uma só thread; só `SetCurrentDirectoryW` altera, sem outra referência.
+static CURRENT_LOCK: Section = Section::new();
+
+fn current() -> Vec<u16> {
+    let _guard = CURRENT_LOCK.lock();
+    // SAFETY: trava presa.
     unsafe {
         if CURRENT.get().is_empty() {
             CURRENT.get().extend_from_slice(wstr(parameter_text(params::CURRENT_DIR)));
         }
-        CURRENT.get()
+        CURRENT.get().clone()
     }
 }
 
@@ -110,12 +114,12 @@ fn full(p: &[u16]) -> Res<Vec<u16>> {
     if verbatim(p) || (is_slash(p[0]) && p.get(1).is_some_and(|&c| is_slash(c))) {
         return Ok(p.iter().map(|&c| if is_slash(c) { SLASH } else { c }).collect());
     }
-    let mut out = Vec::new();
+    let (current, mut out) = (current(), Vec::new());
     // Raiz do disco, e o trecho da pasta atual que vale para este caminho.
-    let (drive, rest) = if p.get(1) == Some(&COLON) { (p[0], &p[2..]) } else { (current()[0], p) };
+    let (drive, rest) = if p.get(1) == Some(&COLON) { (p[0], &p[2..]) } else { (current[0], p) };
     out.extend([if (0x61..=0x7a).contains(&drive) { drive - 32 } else { drive }, COLON]);
-    let same_drive = current()[0] == out[0];
-    let base = if rest.first().is_some_and(|&c| is_slash(c)) || !same_drive { &[][..] } else { &current()[2..] };
+    let same_drive = current[0] == out[0];
+    let base = if rest.first().is_some_and(|&c| is_slash(c)) || !same_drive { &[][..] } else { &current[2..] };
     for part in base.split(|&c| is_slash(c)).chain(rest.split(|&c| is_slash(c))) {
         // Pontos e espaços no fim de um nome são ignorados pelo Windows.
         let end = part.iter().rposition(|&c| c != DOT && c != 32).map_or(0, |i| i + 1);
@@ -284,7 +288,7 @@ pub unsafe extern "system" fn CreateFileA(
 #[unsafe(no_mangle)]
 pub extern "system" fn CloseHandle(h: u64) -> i32 {
     // Pseudo-handles do processo e da thread.
-    if h >= CURRENT_PROCESS - 1 {
+    if h >= CURRENT_THREAD {
         return TRUE;
     }
     // SAFETY: o kernel confere o handle.
@@ -301,13 +305,27 @@ pub unsafe extern "system" fn DuplicateHandle(
     _inherit: i32,
     options: u32,
 ) -> i32 {
-    if h >= CURRENT_PROCESS - 1 {
+    if h == CURRENT_PROCESS {
         // SAFETY: contrato da função.
         unsafe { out.write(h) };
         return TRUE;
     }
     // SAFETY: o kernel confere os endereços.
     check(unsafe { nt::NtDuplicateObject(source_process, h, target_process, out, access, 0, options) })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetHandleInformation(h: u64, flags: *mut u32) -> i32 {
+    // Um handle de thread ou evento não tem tipo de arquivo, mas pode ser duplicado.
+    let mut copy = 0;
+    // SAFETY: contrato da função.
+    unsafe {
+        if DuplicateHandle(CURRENT_PROCESS, h, CURRENT_PROCESS, &mut copy, 0, 0, 2) == 0 {
+            return FALSE;
+        }
+        CloseHandle(copy);
+        flags.write(0);
+    }
+    TRUE
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn SetHandleInformation(h: u64, _mask: u32, _flags: u32) -> i32 {
@@ -931,7 +949,8 @@ pub unsafe extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
         if p.last() != Some(&SLASH) {
             p.push(SLASH);
         }
-        // SAFETY: nenhuma referência ao valor antigo sobrevive a esta função.
+        let _guard = CURRENT_LOCK.lock();
+        // SAFETY: trava presa.
         unsafe { *CURRENT.get() = p };
     }))
 }
@@ -1058,7 +1077,8 @@ pub extern "system" fn GetLogicalDrives() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetDriveTypeW(root: *const u16) -> u32 {
     // SAFETY: contrato da função.
-    let root = if root.is_null() { &current()[..3] } else { unsafe { wstr(root) } };
+    let current = current();
+    let root = if root.is_null() { &current[..3] } else { unsafe { wstr(root) } };
     match stat(root) {
         Ok(_) => 3, // DRIVE_FIXED
         Err(_) => 1,

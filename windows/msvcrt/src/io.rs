@@ -5,6 +5,7 @@
 //! entrada e na saída da memória, e assim as posições são exatas nos dois modos.
 
 use crate::*;
+use apoio::lock::Guard;
 use apoio::{cstr, wstr};
 use core::arch::naked_asm;
 
@@ -59,12 +60,22 @@ const FREE: Stream = Stream {
     at: 0,
     len: 0,
 };
+/// Protege a tabela e todos os fluxos.
+static LOCK: Section = Section::new();
+pub fn lock() -> Guard<'static> {
+    LOCK.lock()
+}
+
+pub fn unlock() {
+    LOCK.release();
+}
+
 struct Table([Stream; MAX]);
 static TABLE: Global<Table> = Global::new(Table([FREE; MAX]));
 
 /// Prepara os três fluxos padrão. Chamado antes de qualquer uso da tabela.
 fn table() -> &'static mut Table {
-    // SAFETY: uma só thread; as funções deste módulo não guardam a referência
+    // SAFETY: quem chama segura `LOCK`; as funções deste módulo não guardam a referência
     // enquanto chamam outra que também a peça.
     let t = unsafe { TABLE.get() };
     if t.0[0].handle == 0 && t.0[1].handle == 0 {
@@ -143,10 +154,13 @@ fn write_all(handle: u64, data: &[u8]) -> bool {
         || unsafe { k32::WriteFile(handle, data.as_ptr(), data.len() as u32, &mut done, null_mut()) != 0 }
         || failed()
 }
-fn read_some(handle: u64, p: *mut u8, len: usize) -> Option<usize> {
+fn read_some(handle: u64, console: bool, p: *mut u8, len: usize) -> Option<usize> {
     let mut done = 0;
     // SAFETY: quem chama garante a área.
-    if unsafe { k32::ReadFile(handle, p, len as u32, &mut done, null_mut()) } == 0 {
+    let mut read = || unsafe { k32::ReadFile(handle, p, len as u32, &mut done, null_mut()) };
+    // Quem espera o teclado não pode impedir as outras threads de escrever.
+    let ok = if console { LOCK.unlocked(read) } else { read() };
+    if ok == 0 {
         failed();
         return None;
     }
@@ -163,6 +177,7 @@ fn seek_handle(handle: u64, distance: i64, method: u32) -> Option<i64> {
 }
 
 pub fn raw_error(text: &[u8]) {
+    let _guard = lock();
     write_all(table().0[2].handle, text);
 }
 
@@ -242,7 +257,7 @@ impl Stream {
         if self.at == self.len {
             (self.at, self.len) = (0, 0);
             let limit = if self.console { 256 } else { BUFFER };
-            match read_some(self.handle, self.data, limit) {
+            match read_some(self.handle, self.console, self.data, limit) {
                 Some(0) => self.eof = true,
                 Some(n) => self.len = n,
                 None => self.error = true,
@@ -292,6 +307,7 @@ impl Stream {
 }
 
 pub fn flush_all() -> bool {
+    let _guard = lock();
     let mut ok = true;
     for s in table().0.iter_mut().filter(|s| s.open) {
         ok &= s.flush();
@@ -355,6 +371,7 @@ fn open_descriptor(flags: i32, create: impl FnOnce(u32, u32, u32) -> u64) -> i32
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _open(path: *const u8, flags: i32) -> i32 {
+    let _guard = lock();
     // SAFETY: contrato da função.
     open_descriptor(flags, |access, how, attributes| unsafe {
         k32::CreateFileA(path, access, 3, 0, how, attributes, 0)
@@ -362,6 +379,7 @@ pub unsafe extern "C" fn _open(path: *const u8, flags: i32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32) -> i32 {
+    let _guard = lock();
     // SAFETY: idem.
     open_descriptor(flags, |access, how, attributes| unsafe {
         k32::CreateFileW(path, access, 3, 0, how, attributes, 0)
@@ -369,6 +387,7 @@ pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _close(fd: i32) -> i32 {
+    let _guard = lock();
     let Some(s) = descriptor(fd) else { return -1 };
     let s = core::mem::replace(s, FREE);
     // SAFETY: a área veio de `malloc`, e o descritor já saiu da tabela.
@@ -417,21 +436,25 @@ unsafe fn open_stream(m: Option<i32>, open: impl FnOnce(i32) -> i32) -> *mut Fil
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(path: *const u8, m: *const u8) -> *mut File {
+    let _guard = lock();
     // SAFETY: contrato da função.
     unsafe { open_stream(mode(cstr(m).iter().copied()), |flags| _open(path, flags)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen64(path: *const u8, m: *const u8) -> *mut File {
+    let _guard = lock();
     // SAFETY: idem.
     unsafe { fopen(path, m) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _wfopen(path: *const u16, m: *const u16) -> *mut File {
+    let _guard = lock();
     // SAFETY: idem.
     unsafe { open_stream(mode(wstr(m).iter().map(|&c| c as u8)), |flags| _wopen(path, flags)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fdopen(fd: i32, m: *const u8) -> *mut File {
+    let _guard = lock();
     // SAFETY: idem.
     match mode(unsafe { cstr(m) }.iter().copied()) {
         Some(flags) => {
@@ -445,6 +468,7 @@ pub unsafe extern "C" fn _fdopen(fd: i32, m: *const u8) -> *mut File {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fclose(f: *mut File) -> i32 {
+    let _guard = lock();
     let Some(s) = stream(f) else { return EOF };
     let ok = s.flush();
     status(_close(_fileno(f)) == 0 && ok, 0)
@@ -455,8 +479,9 @@ pub extern "C" fn fclose(f: *mut File) -> i32 {
 /// Leitura e escrita pelo descritor não passam pela memória do fluxo.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
+    let _guard = lock();
     let Some(s) = descriptor(fd) else { return -1 };
-    let Some(n) = read_some(s.handle, out, len as usize) else { return -1 };
+    let Some(n) = read_some(s.handle, s.console, out, len as usize) else { return -1 };
     if !s.text || n == 0 {
         return n as i32;
     }
@@ -470,7 +495,7 @@ pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
                 None => {
                     // O par pode estar partido entre duas leituras.
                     let mut b = 0;
-                    let got = read_some(s.handle, &mut b, 1) == Some(1);
+                    let got = read_some(s.handle, s.console, &mut b, 1) == Some(1);
                     if got && !s.console {
                         seek_handle(s.handle, -1, 1);
                     }
@@ -491,6 +516,7 @@ pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _write(fd: i32, p: *const u8, len: u32) -> i32 {
+    let _guard = lock();
     let Some(s) = descriptor(fd) else { return -1 };
     if len == 0 {
         return 0;
@@ -520,18 +546,22 @@ pub unsafe extern "C" fn _write(fd: i32, p: *const u8, len: u32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _lseeki64(fd: i32, offset: i64, whence: i32) -> i64 {
+    let _guard = lock();
     descriptor(fd).and_then(|s| seek_handle(s.handle, offset, whence as u32)).unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _lseek(fd: i32, offset: i32, whence: i32) -> i32 {
+    let _guard = lock();
     i32::try_from(_lseeki64(fd, offset.into(), whence)).unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _telli64(fd: i32) -> i64 {
+    let _guard = lock();
     _lseeki64(fd, 0, 1)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _setmode(fd: i32, flags: i32) -> i32 {
+    let _guard = lock();
     let Some(s) = descriptor(fd) else { return -1 };
     let old = if s.text { 0x4000 } else { O_BINARY };
     s.text = flags & O_BINARY == 0;
@@ -539,15 +569,18 @@ pub extern "C" fn _setmode(fd: i32, flags: i32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _get_osfhandle(fd: i32) -> i64 {
+    let _guard = lock();
     descriptor(fd).map_or(-1, |s| s.handle as i64)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _commit(fd: i32) -> i32 {
+    let _guard = lock();
     // SAFETY: handle da tabela.
     descriptor(fd).map_or(-1, |s| status(unsafe { k32::FlushFileBuffers(s.handle) } != 0 || failed(), 0))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _chsize_s(fd: i32, size: i64) -> i32 {
+    let _guard = lock();
     let Some(h) = descriptor(fd).map(|s| s.handle) else { return EBADF };
     let Some(old) = seek_handle(h, 0, 1) else { return EINVAL };
     // SAFETY: handle da tabela.
@@ -558,6 +591,7 @@ pub extern "C" fn _chsize_s(fd: i32, size: i64) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _isatty(fd: i32) -> i32 {
+    let _guard = lock();
     descriptor(fd).map_or(0, |s| i32::from(s.console) * 0x40)
 }
 
@@ -565,28 +599,34 @@ pub extern "C" fn _isatty(fd: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fputc(c: i32, f: *mut File) -> i32 {
+    let _guard = lock();
     status(write(f, &[c as u8]), c & 0xff)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn putc(c: i32, f: *mut File) -> i32 {
+    let _guard = lock();
     fputc(c, f)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn putchar(c: i32) -> i32 {
+    let _guard = lock();
     fputc(c, stdout())
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fputs(s: *const u8, f: *mut File) -> i32 {
+    let _guard = lock();
     // SAFETY: contrato da função.
     status(write(f, unsafe { cstr(s) }), 0)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn puts(s: *const u8) -> i32 {
+    let _guard = lock();
     // SAFETY: idem.
     status(write(stdout(), unsafe { cstr(s) }) && write(stdout(), b"\n"), 0)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fwrite(p: *const u8, size: usize, n: usize, f: *mut File) -> usize {
+    let _guard = lock();
     let total = size.saturating_mul(n);
     if total == 0 {
         return 0;
@@ -596,6 +636,7 @@ pub unsafe extern "C" fn fwrite(p: *const u8, size: usize, n: usize, f: *mut Fil
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(p: *mut u8, size: usize, n: usize, f: *mut File) -> usize {
+    let _guard = lock();
     let total = size.saturating_mul(n);
     let Some(s) = stream(f) else { return 0 };
     let mut done = 0;
@@ -609,10 +650,12 @@ pub unsafe extern "C" fn fread(p: *mut u8, size: usize, n: usize, f: *mut File) 
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fflush(f: *mut File) -> i32 {
+    let _guard = lock();
     status(if f.is_null() { flush_all() } else { stream(f).is_some_and(|s| s.flush()) }, 0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn setvbuf(f: *mut File, _buf: *mut u8, mode: i32, _size: usize) -> i32 {
+    let _guard = lock();
     const NONE: i32 = 4;
     stream(f).map_or(-1, |s| {
         s.unbuffered = mode == NONE;
@@ -621,23 +664,28 @@ pub extern "C" fn setvbuf(f: *mut File, _buf: *mut u8, mode: i32, _size: usize) 
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn setbuf(f: *mut File, buf: *mut u8) {
+    let _guard = lock();
     setvbuf(f, buf, if buf.is_null() { 4 } else { 0 }, BUFFER);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fgetc(f: *mut File) -> i32 {
+    let _guard = lock();
     stream(f).and_then(Stream::read).map_or(EOF, i32::from)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn getc(f: *mut File) -> i32 {
+    let _guard = lock();
     fgetc(f)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn getchar() -> i32 {
+    let _guard = lock();
     fgetc(__iob_func())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ungetc(c: i32, f: *mut File) -> i32 {
+    let _guard = lock();
     let Some(s) = stream(f) else { return EOF };
     if c == EOF || s.pushed.is_some() || !s.prepare(Doing::Reading) {
         return EOF;
@@ -647,6 +695,7 @@ pub extern "C" fn ungetc(c: i32, f: *mut File) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgets(out: *mut u8, cap: i32, f: *mut File) -> *mut u8 {
+    let _guard = lock();
     let Some(s) = stream(f) else { return null_mut() };
     let mut n = 0;
     while n + 1 < cap {
@@ -668,6 +717,7 @@ pub unsafe extern "C" fn fgets(out: *mut u8, cap: i32, f: *mut File) -> *mut u8 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _fseeki64(f: *mut File, offset: i64, whence: i32) -> i32 {
+    let _guard = lock();
     let Some(s) = stream(f) else { return -1 };
     // `settle` põe a posição real no ponto em que o programa pensa estar.
     let ok = s.settle() && seek_handle(s.handle, offset, whence as u32).is_some();
@@ -676,23 +726,28 @@ pub extern "C" fn _fseeki64(f: *mut File, offset: i64, whence: i32) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fseek(f: *mut File, offset: i32, whence: i32) -> i32 {
+    let _guard = lock();
     _fseeki64(f, offset.into(), whence)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rewind(f: *mut File) {
+    let _guard = lock();
     _fseeki64(f, 0, 0);
     clearerr(f);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _ftelli64(f: *mut File) -> i64 {
+    let _guard = lock();
     stream(f).and_then(|s| s.tell()).unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ftell(f: *mut File) -> i32 {
+    let _guard = lock();
     i32::try_from(_ftelli64(f)).unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgetpos(f: *mut File, out: *mut i64) -> i32 {
+    let _guard = lock();
     let at = _ftelli64(f);
     // SAFETY: contrato da função.
     unsafe { out.write(at) };
@@ -700,25 +755,30 @@ pub unsafe extern "C" fn fgetpos(f: *mut File, out: *mut i64) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fsetpos(f: *mut File, at: *const i64) -> i32 {
+    let _guard = lock();
     // SAFETY: idem.
     _fseeki64(f, unsafe { at.read() }, 0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn feof(f: *mut File) -> i32 {
+    let _guard = lock();
     stream(f).map_or(0, |s| s.eof.into())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ferror(f: *mut File) -> i32 {
+    let _guard = lock();
     stream(f).map_or(0, |s| s.error.into())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn clearerr(f: *mut File) {
+    let _guard = lock();
     if let Some(s) = stream(f) {
         (s.eof, s.error) = (false, false);
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _fileno(f: *mut File) -> i32 {
+    let _guard = lock();
     number(f).map_or(-1, |n| n as i32)
 }
 
@@ -761,6 +821,7 @@ variadic! {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const u8, args: *const u64) -> i32 {
+    let _guard = lock();
     let mut ok = true;
     // SAFETY: contrato da função.
     let n = unsafe { format::format(cstr(fmt), args, &mut |b| ok &= write(f, b)) };
@@ -768,6 +829,7 @@ pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const u8, args: *const u64
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vprintf(fmt: *const u8, args: *const u64) -> i32 {
+    let _guard = lock();
     // SAFETY: idem.
     unsafe { vfprintf(stdout(), fmt, args) }
 }

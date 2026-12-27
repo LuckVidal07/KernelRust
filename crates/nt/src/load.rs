@@ -1,15 +1,14 @@
 use crate::pe::Image;
 use crate::syscall::NtProcess;
+use crate::threads::create_teb;
 use abi::fs::path;
 use abi::{Host, LoadError, MemError, Memory, Program, Prot};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use base::layout::{PAGE, align_up};
-use ntabi::{STDERR, STDIN, STDOUT, VERSION, params, peb, teb};
+use ntabi::{STDERR, STDIN, STDOUT, VERSION, params, peb};
 
-const MAX_STACK: u64 = 1024 * 1024;
-const MIN_STACK: u64 = 64 * 1024;
 const ENVIRONMENT: &[&str] = &[
     "PATH=C:\\Windows\\System32",
     "SystemRoot=C:\\Windows",
@@ -43,12 +42,8 @@ pub fn load(
     let ntdll_base = ntdll.map(mem)?;
     let entry = ntdll.entry(ntdll_base, mem)?;
 
-    let stack_size = align_up(exe.stack_reserve.clamp(MIN_STACK, MAX_STACK), PAGE);
-    let stack = mem.map_anywhere(stack_size, Prot::RW)?;
-    let stack_top = stack + stack_size;
-
     let at = mem.map_anywhere(PAGE, Prot::RW)?;
-    let teb_at = mem.map_anywhere(teb::SIZE as u64, Prot::RW)?;
+    let ((stack, stack_size), teb_at) = create_teb(mem, exe.stack_reserve, at)?;
 
     let params_len = align_up(params::HEADER as u64 + texts.size(), PAGE);
     if params_len > 64 * 1024 {
@@ -66,18 +61,12 @@ pub fn load(
     write(peb::OS_BUILD, &VERSION.2.to_le_bytes())?;
     write(peb::OS_PLATFORM, &2u32.to_le_bytes())?;
 
-    let mut write = |offset: usize, v: u64| mem.write(teb_at + offset as u64, &v.to_le_bytes());
-    write(teb::STACK_BASE, stack_top)?;
-    write(teb::STACK_LIMIT, stack)?;
-    write(teb::SELF, teb_at)?;
-    write(teb::PEB, at)?;
-
     Ok(Program {
         entry,
         // Como depois de um `call`: endereço de retorno nulo e espaço de sombra.
-        stack: stack_top - 0x28,
+        stack: stack + stack_size - 0x28,
         gs_base: teb_at,
-        process: Box::new(NtProcess::new(teb_at, folder)),
+        process: Box::new(NtProcess::new(teb_at, entry, stack_size, folder)),
     })
 }
 
@@ -151,6 +140,7 @@ fn parameters(at: u64, texts: &Texts) -> Vec<u8> {
 mod tests {
     use super::*;
     use abi::testing::Fake;
+    use ntabi::teb;
 
     #[test]
     fn prepares_process() {

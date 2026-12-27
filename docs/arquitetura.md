@@ -27,9 +27,19 @@ especulativa e Secure Boot.
 
 ## Processos
 
-Cada programa tem seu espaço de endereços e sua pilha de kernel. O relógio troca de
-programa cem vezes por segundo; o código do kernel não é interrompido por outra
-tarefa. Uma falha encerra só o programa que a causou.
+Cada programa tem seu espaço de endereços, que todas as suas threads compartilham.
+Cada thread tem sua pilha de kernel. O relógio troca de thread cem vezes por segundo;
+o código do kernel não é interrompido por outra tarefa. Uma falha em qualquer thread
+encerra o programa inteiro, e só ele. O limite é de 512 threads por programa.
+
+As chamadas de sistema de um mesmo programa são atendidas uma por vez. Uma chamada que
+precisa esperar não bloqueia dentro da camada: ela devolve `Outcome::Wait`, o kernel
+suspende a thread com o programa destravado e, quando algo a acorda ou o prazo vence,
+chama `Process::resume` para reavaliar.
+
+A memória é entregue sob demanda: reservar uma área só anota a promessa, e cada página
+ganha um quadro zerado no primeiro uso. Se a RAM acabar nessa hora, o programa é
+encerrado. Por isso uma thread com pilha de 8 MiB custa só o que usar.
 
 O kernel nunca usa um endereço vindo de um programa diretamente: confere as
 permissões nas tabelas de páginas e acessa a memória pela janela de RAM. Por isso o
@@ -67,17 +77,29 @@ PE vai para NT, ELF vai para Linux.
 
 - **Linux:** a interface estável são as chamadas de sistema, documentadas
   publicamente. A camada as implementa direto. Hoje atende memória, console, arquivos,
-  tempo e identificação. Faltam `fork`, `exec`, threads e entrega de sinais.
+  tempo, identificação e threads (`clone` e `futex`). Faltam `fork`, `exec` e entrega
+  de sinais.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
   mudam entre versões do Windows. Temos `ntdll`, `kernel32`, `msvcrt` e
   `bcryptprimitives` próprias, em Rust, e números de chamada nossos. O kernel mapeia
   o programa e a `ntdll`; ela, já com as permissões do programa, liga as outras DLLs.
 
+### Limites da camada Linux
+
+- `clone` só cria threads. `futex` atende esperar, acordar e transferir; mutexes com
+  herança de prioridade ou "robustos" não são atendidos.
+- Um sinal sempre encerra o programa inteiro.
+
 ### Limites da camada Windows
 
 - Exceções não são entregues ao programa: uma falha o encerra com o código que o
   Windows usaria. C++ sem exceções funciona; `throw` e `__try` não.
-- Uma thread por processo, sem janelas.
+- Sem janelas.
+- Eventos, mutexes e semáforos funcionam só dentro do programa que os criou: nomes são
+  aceitos e ignorados.
+- `SuspendThread` e temporizadores de espera sempre falham, e `TerminateThread` só encerra
+  a própria thread.
+- `longjmp` restaura os registradores, sem executar blocos `__finally` no caminho.
 - Abrir um arquivo sem compartilhá-lo não impede outro programa de abri-lo.
 - Dos atributos de arquivo, só existem "pasta" e "arquivo".
 - A única página de código é UTF-8.
@@ -108,11 +130,10 @@ programas que controlam o próprio eco mostram o texto duas vezes.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Threads nas duas camadas. Quase todo programa atual as usa.
-2. Exceções estruturadas no Windows, necessárias para C++ com `throw`, e sinais no Linux.
-3. `fork`, `exec` e programas dinâmicos no Linux.
-4. Janelas e desenho (`user32` e `gdi32`), com mouse.
-5. Rede.
-6. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
+1. Exceções estruturadas no Windows, necessárias para C++ com `throw`, e sinais no Linux.
+2. `fork`, `exec` e programas dinâmicos no Linux.
+3. Janelas e desenho (`user32` e `gdi32`), com mouse.
+4. Rede.
+5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.
-7. Programas de 32 bits.
+6. Programas de 32 bits.

@@ -2,6 +2,7 @@
 
 use crate::files::{At, Table, read_path};
 use crate::load::STACK_SIZE;
+use crate::threads::Threads;
 use abi::fs::Files;
 use abi::{Fault as Trap, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
 use base::layout::{PAGE, USER_TOP, align_up};
@@ -34,6 +35,9 @@ pub enum Errno {
     Nosys = 38,
     Notempty = 39,
     Opnotsupp = 95,
+    Timedout = 110,
+    /// Uso interno: a entrada ainda não tem dados, e a chamada deve ser repetida.
+    Pending = 0xffff,
 }
 use Errno::*;
 
@@ -58,6 +62,7 @@ pub struct LinuxProcess {
     heap_start: u64,
     heap_end: u64,
     files: Table,
+    pub threads: Threads,
 }
 
 /// AT_FDCWD: caminhos relativos partem da pasta atual.
@@ -65,7 +70,7 @@ const CWD: u64 = -100i64 as u64;
 
 impl LinuxProcess {
     pub fn new(heap_start: u64, cwd: &str) -> Self {
-        Self { heap_start, heap_end: heap_start, files: Table::new(cwd) }
+        Self { heap_start, heap_end: heap_start, files: Table::new(cwd), threads: Threads::default() }
     }
 
     /// `readv` e `writev`.
@@ -248,12 +253,13 @@ impl LinuxProcess {
                 sys.yield_now();
                 Ok(0)
             }
-            28 => Ok(0), // madvise: apenas sugestão
+            28 => advise(a, b, c, sys.memory()),
             32 => self.files.dup(a, 0, false),
             33 if a as u32 == b as u32 => self.files.check(a).map(|_| b),
             33 => self.files.dup_to(a, b, false, sys.files()),
-            35 => sleep(a, sys),
-            39 | 186 => Ok(sys.pid().into()),
+            39 => Ok(sys.pid().into()),
+            186 => Ok(sys.thread().into()),
+            56 => self.threads.clone(r, sys),
             63 => uname(a, sys.memory()),
             72 => self.files.fcntl(a, b, c),
             73 | 221 => self.files.check(a).map(|_| 0), // flock e fadvise
@@ -314,17 +320,22 @@ impl LinuxProcess {
                 optional(sys.memory(), a, &t.to_le_bytes())?;
                 Ok(t)
             }
-            // futex: com uma só thread, só faz sentido acordar ninguém.
-            202 => match b & 0x7f {
-                1 => Ok(0),
-                0 => {
-                    let mut v = [0; 4];
-                    sys.memory().read(a, &mut v)?;
-                    if u32::from_le_bytes(v) != c as u32 { Err(Again) } else { Err(Nosys) }
+            218 => self.threads.set_clear(a, sys), // set_tid_address
+            // Um só núcleo e uma só política, que não podem ser trocados.
+            144 | 203 => Ok(0),
+            143 => optional(sys.memory(), b, &[0; 4]),
+            145 => Ok(0),
+            204 => {
+                if b < 8 {
+                    return Err(Inval);
                 }
-                _ => Err(Nosys),
-            },
-            218 => Ok(sys.pid().into()), // set_tid_address
+                sys.memory().write(c, &1u64.to_le_bytes())?;
+                Ok(8)
+            }
+            309 => {
+                optional(sys.memory(), a, &[0; 4])?;
+                optional(sys.memory(), b, &[0; 4])
+            }
             137 => {
                 self.files.exists(CWD, a, sys)?;
                 self.files.statfs(b, sys)
@@ -346,10 +357,6 @@ impl LinuxProcess {
             229 => {
                 clock(a, sys)?;
                 optional(sys.memory(), b, &pair(0, 10_000_000))
-            }
-            230 => {
-                clock(a, sys)?;
-                if b & 1 != 0 { Err(Nosys) } else { sleep(c, sys) } // TIMER_ABSTIME
             }
             273 => Ok(0), // set_robust_list
             302 => {
@@ -377,9 +384,9 @@ impl LinuxProcess {
             292 if a as u32 == b as u32 => Err(Inval),
             292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys.files()),
             59 => Err(Noent), // execve: ainda não há como trocar de programa
-            // Conhecidas e propositalmente ausentes: mremap, sendfile,
-            // copy_file_range, statx e rseq. Os programas têm alternativa.
-            25 | 40 | 326 | 332 | 334 => Err(Nosys),
+            // Conhecidas e propositalmente ausentes: mremap, sendfile, membarrier,
+            // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
+            25 | 40 | 324 | 326 | 332 | 334 | 435 => Err(Nosys),
             n => {
                 sys.log_unknown(n);
                 Err(Nosys)
@@ -405,11 +412,20 @@ impl Process for LinuxProcess {
 
     fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
         match r.rax {
-            60 | 231 => return Outcome::Exit((r.rdi & 0xff) as i32),
+            231 => return Outcome::Exit((r.rdi & 0xff) as i32),
+            60 => {
+                self.threads.exit(sys);
+                return Outcome::ExitThread((r.rdi & 0xff) as i32);
+            }
             62 | 200 | 234 => {
-                // kill, tkill e tgkill: só para o próprio processo.
+                // kill, tkill e tgkill: só para o próprio processo. Um sinal encerra
+                // todas as threads, seja qual for o alvo.
                 let (target, signal) = if r.rax == 234 { (r.rsi, r.rdx) } else { (r.rdi, r.rsi) };
-                let own = target as u32 == sys.pid();
+                let own = if r.rax == 62 {
+                    target as u32 == sys.pid()
+                } else {
+                    self.threads.exists(target as u32, sys) && (r.rax == 200 || r.rdi as u32 == sys.pid())
+                };
                 return match signal as u32 {
                     _ if !own => Outcome::Return(-(Srch as i64) as u64),
                     0 => Outcome::Return(0),
@@ -419,7 +435,18 @@ impl Process for LinuxProcess {
             }
             _ => {}
         }
-        Outcome::Return(self.call(r, sys).unwrap_or_else(|e| -(e as i64) as u64))
+        let result = self.waiting_call(r, sys).unwrap_or_else(|| self.call(r, sys).map(Outcome::Return));
+        result.unwrap_or_else(|e| match e {
+            Pending => Outcome::Wait { until: None, input: true },
+            e => Outcome::Return(-(e as i64) as u64),
+        })
+    }
+
+    fn resume(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
+        match self.threads.resume(sys) {
+            Some(outcome) => outcome,
+            None => self.syscall(r, sys), // esperava o teclado
+        }
     }
 }
 
@@ -497,20 +524,28 @@ fn mmap(r: &SyscallRegs, mem: &mut dyn Memory) -> Res {
     Ok(addr)
 }
 
-fn sleep(request: u64, sys: &mut dyn Services) -> Res {
-    let [secs, nanos] = read_words(sys.memory(), request)?;
-    if secs > i64::MAX as u64 || nanos >= NS {
+/// `madvise`. Só MADV_DONTNEED muda algo: o conteúdo some, e a memória volta ao sistema.
+fn advise(addr: u64, len: u64, advice: u64, mem: &mut dyn Memory) -> Res {
+    const DONTNEED: u64 = 4;
+    if !addr.is_multiple_of(PAGE) {
         return Err(Inval);
     }
-    sys.sleep_ns(secs.saturating_mul(NS).saturating_add(nanos));
+    let end = addr.checked_add(page_len(len)?).filter(|&e| e <= USER_TOP).ok_or(Nomem)?;
+    if advice == DONTNEED {
+        for at in (addr..end).step_by(PAGE as usize) {
+            let prot = mem.query(at).ok_or(Nomem)?;
+            mem.unmap(at, PAGE)?;
+            mem.map(at, PAGE, prot)?;
+        }
+    }
     Ok(0)
 }
 
-fn realtime(sys: &dyn Services) -> u64 {
+pub fn realtime(sys: &dyn Services) -> u64 {
     sys.boot_time() * NS + sys.uptime_ns()
 }
 
-fn clock(id: u64, sys: &dyn Services) -> Res {
+pub fn clock(id: u64, sys: &dyn Services) -> Res {
     match id as u32 {
         0 | 5 => Ok(realtime(sys)),
         1 | 4 | 6 | 7 => Ok(sys.uptime_ns()),
@@ -532,7 +567,7 @@ fn uname(buf: u64, mem: &mut dyn Memory) -> Res {
 fn rlimit(resource: u64, buf: u64, mem: &mut dyn Memory) -> Res {
     let v = match resource {
         3 => STACK_SIZE,
-        7 => 3, // arquivos abertos
+        7 => crate::files::MAX_FDS as u64,
         0..=15 => u64::MAX,
         _ => return Err(Inval),
     };
@@ -560,7 +595,7 @@ mod tests {
         let r = SyscallRegs { rax: n, rdi: a[0], rsi: a[1], rdx: a[2], r10: a[3], ..Default::default() };
         match p.syscall(&r, sys) {
             Outcome::Return(v) => v as i64,
-            Outcome::Exit(c) => panic!("saiu com {c}"),
+            o => panic!("{o:?}"),
         }
     }
     fn err(e: Errno) -> i64 {
@@ -654,6 +689,102 @@ mod tests {
         assert_eq!(go(231, 0x1ff, 0), Outcome::Exit(255));
         assert_eq!(go(200, 7, 6), Outcome::Exit(134));
         assert_eq!(go(62, 1, 9), Outcome::Return(-3i64 as u64));
+    }
+
+    fn as_thread(p: &mut LinuxProcess, s: &mut Fake, thread: u32, n: u64, a: [u64; 6]) -> Outcome {
+        s.thread = thread;
+        let r = SyscallRegs { rax: n, rdi: a[0], rsi: a[1], rdx: a[2], r10: a[3], r8: a[4], r9: a[5], rsp: 0 };
+        p.syscall(&r, s)
+    }
+    const WAIT: Outcome = Outcome::Wait { until: None, input: false };
+    fn ret(v: i64) -> Outcome {
+        Outcome::Return(v as u64)
+    }
+
+    #[test]
+    fn threads_and_join() {
+        let (mut p, mut s) = setup();
+        let (parent, child) = (BUF, BUF + 4);
+        let flags = 0x3d_0f00; // os da glibc
+        let mut clone =
+            |s: &mut Fake, flags, stack, parent| as_thread(&mut p, s, 7, 56, [flags, stack, parent, child, 0x5000, 0]);
+        assert_eq!(clone(&mut s, 17, BUF, parent), ret(err(Nosys)));
+        assert_eq!(clone(&mut s, flags, 0, parent), ret(err(Inval)));
+        assert_eq!(clone(&mut s, flags, BUF, 0), ret(err(Fault)));
+        assert!(s.spawned.is_empty());
+        assert_eq!(clone(&mut s, flags | 0x100_0000, BUF + 99, parent), ret(100));
+        assert_eq!(s.spawned, [abi::Start::Copy { stack: BUF + 99, tls: Some(0x5000) }]);
+        assert_eq!(read_words::<1>(&mut s, BUF).unwrap(), [100 << 32 | 100]);
+        // `pthread_join`: espera o número da thread ser zerado.
+        assert_eq!(as_thread(&mut p, &mut s, 7, 202, [child, 0, 100, 0, 0, 0]), WAIT);
+        assert_eq!(p.resume(&SyscallRegs::default(), &mut s), WAIT);
+        assert_eq!(as_thread(&mut p, &mut s, 100, 60, [3, 0, 0, 0, 0, 0]), Outcome::ExitThread(3));
+        assert_eq!((read_words::<1>(&mut s, BUF).unwrap(), &s.woken[..]), ([100], &[7][..]));
+        s.thread = 7;
+        assert_eq!(p.resume(&SyscallRegs::default(), &mut s), ret(0));
+        // Sinal para uma thread que já não existe.
+        assert_eq!(as_thread(&mut p, &mut s, 7, 234, [7, 100, 6, 0, 0, 0]), ret(err(Srch)));
+    }
+
+    #[test]
+    fn futex_rules() {
+        let (mut p, mut s) = setup();
+        let (a, b, time) = (BUF, BUF + 8, BUF + 64);
+        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [a, 0, 1, 0, 0, 0]), ret(err(Again)));
+        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [a + 1, 0, 0, 0, 0, 0]), ret(err(Inval)));
+        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [8, 0, 0, 0, 0, 0]), ret(err(Fault)));
+        for t in 1..=4 {
+            assert_eq!(as_thread(&mut p, &mut s, t, 202, [a, 128, 0, 0, 0, 0]), WAIT);
+        }
+        assert_eq!(as_thread(&mut p, &mut s, 5, 202, [a, 9, 0, 0, 0, 0b100]), WAIT);
+        // Acorda na ordem de chegada; só com o bit certo; passa um para `b`.
+        assert_eq!(as_thread(&mut p, &mut s, 9, 202, [a, 10, 9, 0, 0, 0b100]), ret(5));
+        assert_eq!(std::mem::take(&mut s.woken), [1, 2, 3, 4, 5]);
+        for t in 1..=4 {
+            assert_eq!(as_thread(&mut p, &mut s, t, 202, [a, 0, 0, 0, 0, 0]), WAIT);
+        }
+        assert_eq!(as_thread(&mut p, &mut s, 9, 202, [a, 4, 1, 2, b, 0]), ret(3));
+        assert_eq!(as_thread(&mut p, &mut s, 9, 202, [a, 4, 1, 2, b, 7]), ret(err(Again)));
+        assert_eq!(as_thread(&mut p, &mut s, 9, 202, [b, 1, 9, 0, 0, 0]), ret(2));
+        assert_eq!(s.woken, [1, 2, 3]);
+        // Prazo: relativo no WAIT, instante no WAIT_BITSET.
+        s.write(time, &pair(1, 5)).unwrap();
+        s.now = NS / 2;
+        let until = Some(NS / 2 + NS + 5 + abi::TICK_NS);
+        assert_eq!(as_thread(&mut p, &mut s, 1, 202, [b, 0, 0, time, 0, 0]), Outcome::Wait { until, input: false });
+        let absolute = Outcome::Wait { until: Some(NS + 5), input: false };
+        assert_eq!(as_thread(&mut p, &mut s, 2, 202, [b, 9, 0, time, 0, 1]), absolute);
+        s.now = NS + 5;
+        assert_eq!(p.resume(&SyscallRegs::default(), &mut s), ret(err(Timedout)));
+        assert_eq!(as_thread(&mut p, &mut s, 9, 202, [b, 1, 9, 0, 0, 0]), ret(1));
+    }
+
+    #[test]
+    fn sleeps_until_deadline() {
+        let (mut p, mut s) = setup();
+        s.write(BUF, &pair(2, 0)).unwrap();
+        s.now = NS;
+        let absolute = Outcome::Wait { until: Some(2 * NS), input: false };
+        assert_eq!(as_thread(&mut p, &mut s, 7, 230, [1, 1, BUF, 0, 0, 0]), absolute);
+        s.now = 2 * NS;
+        assert_eq!(p.resume(&SyscallRegs::default(), &mut s), ret(0));
+        s.write(BUF, &pair(0, NS)).unwrap();
+        assert_eq!(as_thread(&mut p, &mut s, 7, 35, [BUF, 0, 0, 0, 0, 0]), ret(err(Inval)));
+        // Leitura do teclado sem nada digitado.
+        let input = Outcome::Wait { until: None, input: true };
+        assert_eq!(as_thread(&mut p, &mut s, 7, 0, [0, BUF, 10, 0, 0, 0]), input);
+        assert_eq!(p.resume(&SyscallRegs { rsi: BUF, rdx: 10, ..Default::default() }, &mut s), input);
+    }
+
+    #[test]
+    fn dontneed_clears() {
+        let (mut p, mut s) = setup();
+        s.write(BUF + PAGE, b"x").unwrap();
+        assert_eq!(call(&mut p, &mut s, 28, [BUF + PAGE, 1, 8, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + PAGE).unwrap(), [u64::from(b'x')]);
+        assert_eq!(call(&mut p, &mut s, 28, [BUF + PAGE, 1, 4, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + PAGE).unwrap(), [0]);
+        assert_eq!(call(&mut p, &mut s, 28, [BUF + 3 * PAGE, 2 * PAGE, 4, 0]), err(Nomem));
     }
 
     const NAME: u64 = BUF + 0x800;

@@ -1,6 +1,6 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
-use crate::{Host, MemError, Memory, Prot, Services};
+use crate::{Host, MemError, Memory, Prot, Services, Start};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
 use std::collections::BTreeMap;
@@ -12,6 +12,11 @@ pub struct Fake {
     pub output: Vec<u8>,
     pub unknown: Vec<u64>,
     pub volume: Volume<RamDisk>,
+    /// Thread que faz as próximas chamadas, e hora em que elas acontecem.
+    pub thread: u32,
+    pub now: u64,
+    pub spawned: Vec<Start>,
+    pub woken: Vec<u32>,
 }
 
 impl Default for Fake {
@@ -19,7 +24,18 @@ impl Default for Fake {
         let mut disk = RamDisk(vec![0; 40 << 20]);
         fs::format(&mut disk, b"TESTE      ", 1, 0).unwrap();
         let volume = Volume::mount(disk).unwrap();
-        Self { pages: BTreeMap::new(), next: 0, files: vec![], output: vec![], unknown: vec![], volume }
+        Self {
+            pages: BTreeMap::new(),
+            next: 0,
+            files: vec![],
+            output: vec![],
+            unknown: vec![],
+            volume,
+            thread: 7,
+            now: 0,
+            spawned: vec![],
+            woken: vec![],
+        }
     }
 }
 
@@ -115,20 +131,30 @@ impl Services for Fake {
     fn console_write(&mut self, data: &[u8]) {
         self.output.extend(data);
     }
-    fn console_read(&mut self, _: &mut [u8]) -> usize {
-        0
+    fn console_read(&mut self, _: &mut [u8]) -> Option<usize> {
+        None
     }
     fn console_size(&self) -> (u16, u16) {
         (25, 80)
     }
     fn uptime_ns(&self) -> u64 {
-        0
+        self.now
     }
     fn boot_time(&self) -> u64 {
         0
     }
-    fn sleep_ns(&mut self, _: u64) {}
     fn yield_now(&mut self) {}
+    fn thread(&self) -> u32 {
+        self.thread
+    }
+    /// A primeira thread criada é a 100.
+    fn spawn(&mut self, start: Start) -> Option<u32> {
+        self.spawned.push(start);
+        Some(99 + self.spawned.len() as u32)
+    }
+    fn wake(&mut self, thread: u32) {
+        self.woken.push(thread);
+    }
     fn set_tls(&mut self, _: u64) -> bool {
         true
     }

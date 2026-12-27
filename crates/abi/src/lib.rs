@@ -115,31 +115,65 @@ pub trait Services: Host {
     fn files(&mut self) -> &mut dyn Files;
     fn pid(&self) -> u32;
     fn console_write(&mut self, data: &[u8]);
-    /// Espera uma linha digitada. Zero bytes se o processo foi interrompido.
-    fn console_read(&mut self, buf: &mut [u8]) -> usize;
+    /// Copia uma linha digitada. `None` se ainda não há uma completa: a camada deve
+    /// devolver `Outcome::Wait` com `input` e tentar de novo em `resume`.
+    fn console_read(&mut self, buf: &mut [u8]) -> Option<usize>;
     /// (linhas, colunas)
     fn console_size(&self) -> (u16, u16);
     /// Tempo desde o início do kernel.
     fn uptime_ns(&self) -> u64;
     /// Segundos desde 1970 no início do kernel.
     fn boot_time(&self) -> u64;
-    fn sleep_ns(&mut self, ns: u64);
+    /// Prazo para uma espera de `ns`, em `uptime_ns`. Leva em conta que o tique atual
+    /// já começou, para que nunca se espere menos que o pedido.
+    fn after(&self, ns: u64) -> u64 {
+        self.uptime_ns().saturating_add(ns).saturating_add(if ns > 0 { TICK_NS } else { 0 })
+    }
+    /// Passa a vez assim que esta chamada terminar.
     fn yield_now(&mut self);
+    /// Número da thread que fez a chamada. O da primeira é igual a `pid`.
+    fn thread(&self) -> u32;
+    /// Cria uma thread neste processo. Ela só começa depois desta chamada.
+    fn spawn(&mut self, start: Start) -> Option<u32>;
+    /// Acorda uma thread deste processo que esteja em `Outcome::Wait` ou suspensa.
+    fn wake(&mut self, thread: u32);
     /// Base do segmento FS, usada para dados locais de thread.
     fn set_tls(&mut self, addr: u64) -> bool;
     fn log_unknown(&mut self, number: u64);
+}
+
+/// Resolução do relógio do kernel.
+pub const TICK_NS: u64 = 10_000_000;
+
+/// Estado inicial de uma thread nova.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Cópia de quem chama, que volta da mesma chamada com zero, em outra pilha.
+    Copy { stack: u64, tls: Option<u64> },
+    /// Começa em `entry`, com `args` em RCX e RDX.
+    At { entry: u64, stack: u64, args: [u64; 2], gs_base: u64, suspended: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Valor a devolver em RAX, já no formato da camada (NTSTATUS ou -errno).
     Return(u64),
+    /// Encerra o processo, com todas as threads.
     Exit(i32),
+    /// Encerra só esta thread. Se for a última, o processo termina com este código.
+    ExitThread(i32),
+    /// Suspende a thread até `Services::wake`, até o instante `until` (em `uptime_ns`)
+    /// ou, com `input`, até chegar algo do teclado. Depois o kernel chama `resume`.
+    Wait { until: Option<u64>, input: bool },
 }
 
-/// Estado que a camada guarda para cada processo.
+/// Estado que a camada guarda para cada processo. O kernel atende uma chamada por vez
+/// em cada processo, então as threads nunca o alteram ao mesmo tempo.
 pub trait Process: Send {
     fn syscall(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
+    /// Continua a chamada que devolveu `Outcome::Wait`, com os mesmos registradores.
+    /// Pode ser chamada antes da hora, e então deve devolver `Wait` de novo.
+    fn resume(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
     /// Código de saída de um programa encerrado por uma falha.
     fn fault_code(&self, fault: Fault) -> i32;
     /// Chamado uma vez quando o processo termina, por qualquer motivo, para fechar o

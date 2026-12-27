@@ -43,6 +43,9 @@ const TESTS: &[Test] = &[
     ("programa que viola o isolamento é encerrado", isolation),
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
+    ("threads em programa Linux", || run_program("threads") == Some(0)),
+    ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
+    ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
@@ -236,6 +239,19 @@ fn fpu() -> bool {
     pids.len() == 3 && pids.into_iter().all(|p| process::wait(p) == 0)
 }
 
+fn thread_exit() -> bool {
+    let violated =
+        run_program("threads falha") == Some(139) && run_program("threads.exe falha") == Some(0xc000_0005u32 as i32);
+    // De fora, com uma thread ocupada e outras paradas em esperas sem fim.
+    violated
+        && ["threads presa", "threads.exe presa"].into_iter().all(|line| {
+            let Ok(pid) = process::spawn(line, "/") else { return false };
+            let running = process::wait_until(pid, timer::ticks() + timer::HZ / 2).is_none();
+            process::kill(pid);
+            running && process::wait_until(pid, timer::ticks() + 5 * timer::HZ).is_some()
+        })
+}
+
 fn process_leaks() -> bool {
     run_program("teste um dois");
     let before = (mm::stats().free_frames, mm::stats().heap_free);
@@ -243,6 +259,8 @@ fn process_leaks() -> bool {
         run_program("teste um dois");
         run_program("violar pilha");
         run_program("teste.exe um dois");
+        run_program("threads falha");
+        run_program("threads.exe falha");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
 }

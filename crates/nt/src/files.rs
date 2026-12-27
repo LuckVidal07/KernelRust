@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use ntabi::{STDERR, STDIN, STDOUT, info, status};
 
-const MAX_HANDLES: usize = 1024;
+const MAX_HANDLES: usize = 4096;
 const FIRST: u64 = 16;
 const FILE_CHUNK: usize = 64 * 1024;
 const CHUNK: usize = 1024;
@@ -48,6 +48,8 @@ enum Kind {
     Null,
     File(FileId),
     Directory(FileId),
+    /// Evento, mutex, semáforo ou thread, pelo número em `threads`.
+    Object(u32),
 }
 
 struct Open {
@@ -195,18 +197,76 @@ impl Handles {
         Ok(FIRST + slot as u64 * 4)
     }
 
-    pub fn close(&mut self, h: u64, files: &mut dyn Files) -> Res {
+    /// Objeto de sincronização de um handle.
+    pub fn object(&self, h: u64) -> Result<u32, u32> {
+        match self.kind(h)? {
+            Kind::Object(id) => Ok(id),
+            _ => Err(status::OBJECT_TYPE_MISMATCH),
+        }
+    }
+
+    /// Handle para um objeto que ainda vai ser criado.
+    pub fn reserve_object(&mut self) -> Result<u64, u32> {
+        self.install(Open {
+            kind: Kind::Null,
+            access: 0,
+            offset: 0,
+            path: String::new(),
+            delete: false,
+            pattern: None,
+            refs: 1,
+        })
+    }
+
+    pub fn set_object(&mut self, h: u64, id: u32) {
+        if let Ok(o) = self.open(h) {
+            o.kind = Kind::Object(id);
+        }
+    }
+
+    pub fn cancel_object(&mut self, h: u64) {
+        if let Ok(i) = self.index(h) {
+            self.opens[i] = None;
+            self.slots[((h - FIRST) / 4) as usize] = None;
+        }
+    }
+
+    /// Outro handle para o que `i` descreve.
+    fn share(&mut self, i: usize) -> Result<u64, u32> {
+        let slot = self.free_slot()?;
+        self.slots[slot] = Some(i);
+        self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)?.refs += 1;
+        Ok(FIRST + slot as u64 * 4)
+    }
+
+    /// Handle para um objeto que já existe, de uma thread, por exemplo. O `bool` diz se
+    /// é o primeiro.
+    pub fn open_object(&mut self, id: u32) -> Result<(u64, bool), u32> {
+        let same = |o: &Option<Open>| o.as_ref().is_some_and(|o| o.kind == Kind::Object(id));
+        if let Some(i) = self.opens.iter().position(same) {
+            return Ok((self.share(i)?, false));
+        }
+        let h = self.reserve_object()?;
+        self.set_object(h, id);
+        Ok((h, true))
+    }
+
+    /// Fecha um handle. Devolve o objeto de sincronização que ficou sem nenhum.
+    pub fn close(&mut self, h: u64, files: &mut dyn Files) -> Result<Option<u32>, u32> {
         if matches!(h, STDIN | STDOUT | STDERR) {
-            return Ok(()); // o console fica aberto até o fim do processo
+            return Ok(None); // o console fica aberto até o fim do processo
         }
         let i = self.index(h)?;
         self.slots[((h - FIRST) / 4) as usize] = None;
         let open = self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)?;
         open.refs -= 1;
         if open.refs > 0 {
-            return Ok(());
+            return Ok(None);
         }
-        let Some(open) = self.opens[i].take() else { return Ok(()) };
+        let Some(open) = self.opens[i].take() else { return Ok(None) };
+        if let Kind::Object(id) = open.kind {
+            return Ok(Some(id));
+        }
         if let Kind::File(id) | Kind::Directory(id) = open.kind {
             // Outro programa pode ter renomeado o arquivo e posto outro no lugar.
             let same = |f: &mut dyn Files| Some(f.info(id).ok()?.id == f.stat(&open.path).ok()?.id);
@@ -218,7 +278,7 @@ impl Handles {
             }
             files.close(id);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn close_all(&mut self, files: &mut dyn Files) {
@@ -227,23 +287,22 @@ impl Handles {
         }
     }
 
-    pub fn duplicate(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+    pub fn duplicate(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Option<u32>, u32> {
         const CLOSE_SOURCE: u32 = 1;
+        let mut closed = None;
         let options = a.stack(2, sys)? as u32;
         let (source, out) = (a.0.rdx, a.0.r9);
         let new = if matches!(source, STDIN | STDOUT | STDERR) {
             source
         } else {
             let i = self.index(source)?;
-            let slot = self.free_slot()?;
-            self.slots[slot] = Some(i);
-            self.opens[i].as_mut().ok_or(status::INVALID_HANDLE)?.refs += 1;
-            FIRST + slot as u64 * 4
+            self.share(i)?
         };
         if options & CLOSE_SOURCE != 0 {
-            self.close(source, sys.files())?;
+            closed = self.close(source, sys.files())?;
         }
-        sys.memory().write(out, &new.to_le_bytes()).map_err(code)
+        sys.memory().write(out, &new.to_le_bytes()).map_err(code)?;
+        Ok(closed)
     }
 
     /// Interpreta OBJECT_ATTRIBUTES.
@@ -434,13 +493,14 @@ impl Handles {
         let id = match self.kind(a.0.r10)? {
             Kind::Input => {
                 let mut buf = [0; CHUNK];
-                let n = self.read_console(&mut buf[..len.min(CHUNK)], sys);
+                let n = self.read_console(&mut buf[..len.min(CHUNK)], sys).ok_or(status::PENDING)?;
                 sys.memory().write(addr, &buf[..n]).map_err(code)?;
                 return finish_io(iosb, n as u32, sys);
             }
             Kind::Null => return Err(status::END_OF_FILE),
             Kind::Output => return Err(status::ACCESS_DENIED),
             Kind::Directory(_) => return Err(status::INVALID_DEVICE_REQUEST),
+            Kind::Object(_) => return Err(status::OBJECT_TYPE_MISMATCH),
             Kind::File(id) => id,
         };
         let wanted = Self::position(a, sys)?;
@@ -471,26 +531,27 @@ impl Handles {
         finish_io(iosb, done as u32, sys)
     }
 
-    /// Lê do console trocando o fim de linha por `\r\n`, como no Windows.
-    fn read_console(&mut self, buf: &mut [u8], sys: &mut dyn Services) -> usize {
+    /// Lê do console trocando o fim de linha por `\r\n`, como no Windows. `None` se
+    /// ainda não há uma linha.
+    fn read_console(&mut self, buf: &mut [u8], sys: &mut dyn Services) -> Option<usize> {
         if buf.is_empty() {
-            return 0;
+            return Some(0);
         }
         if core::mem::take(&mut self.pending_lf) {
             buf[0] = b'\n';
-            return 1;
+            return Some(1);
         }
         let room = (buf.len() - 1).max(1);
-        let n = sys.console_read(&mut buf[..room]);
+        let n = sys.console_read(&mut buf[..room])?;
         if n > 0 && buf[n - 1] == b'\n' {
             buf[n - 1] = b'\r';
             if n < buf.len() {
                 buf[n] = b'\n';
-                return n + 1;
+                return Some(n + 1);
             }
             self.pending_lf = true;
         }
-        n
+        Some(n)
     }
 
     pub fn flush(&mut self, a: &Args, sys: &mut dyn Services) -> Res {

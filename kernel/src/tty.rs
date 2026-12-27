@@ -8,21 +8,18 @@ use alloc::vec::Vec;
 
 const MAX_LINE: usize = 255;
 
-/// Lê uma linha com eco, sem o fim de linha. `wait` espera por mais teclas e
-/// devolve `false` para desistir.
-pub fn read_line(mut wait: impl FnMut() -> bool) -> Option<String> {
-    let mut line = String::new();
-    loop {
-        let Some(c) = input::read() else {
-            if !wait() {
-                return None;
-            }
-            continue;
-        };
+/// Linha que um programa espera e que ainda não terminou.
+static PARTIAL: Lock<String> = Lock::new(String::new());
+/// Resto de uma linha maior que o espaço que o programa ofereceu.
+static LEFTOVER: Lock<Vec<u8>> = Lock::new(Vec::new());
+
+/// Aplica à linha as teclas que já chegaram, com eco. `true` quando ela termina.
+fn edit(line: &mut String) -> bool {
+    while let Some(c) = input::read() {
         match c {
             '\n' => {
                 print!("\n");
-                return Some(line);
+                return true;
             }
             '\u{8}' => {
                 if line.pop().is_some() {
@@ -36,26 +33,37 @@ pub fn read_line(mut wait: impl FnMut() -> bool) -> Option<String> {
             _ => {}
         }
     }
+    false
 }
 
-/// Resto de uma linha maior que o espaço que o programa ofereceu.
-static LEFTOVER: Lock<Vec<u8>> = Lock::new(Vec::new());
+/// Lê uma linha, sem o fim de linha. `wait` espera por mais teclas.
+pub fn read_line(mut wait: impl FnMut()) -> String {
+    let mut line = String::new();
+    while !edit(&mut line) {
+        wait();
+    }
+    line
+}
 
-pub fn read_bytes(buf: &mut [u8], wait: impl FnMut() -> bool) -> usize {
-    let mut pending = core::mem::take(&mut *LEFTOVER.lock());
+/// Entrada padrão dos programas. `None` se ainda não há uma linha completa.
+pub fn read_bytes(buf: &mut [u8]) -> Option<usize> {
+    let mut pending = LEFTOVER.lock();
     if pending.is_empty() {
-        let Some(line) = read_line(wait) else { return 0 };
-        pending = line.into_bytes();
+        let mut line = PARTIAL.lock();
+        if !edit(&mut line) {
+            return None;
+        }
+        *pending = core::mem::take(&mut *line).into_bytes();
         pending.push(b'\n');
     }
     let n = pending.len().min(buf.len());
     buf[..n].copy_from_slice(&pending[..n]);
     pending.drain(..n);
-    *LEFTOVER.lock() = pending;
-    n
+    Some(n)
 }
 
 /// Descarta sobras, para que não passem de um programa ao seguinte.
 pub fn discard() {
     LEFTOVER.lock().clear();
+    PARTIAL.lock().clear();
 }

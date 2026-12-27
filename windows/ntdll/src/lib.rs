@@ -7,7 +7,9 @@
 
 mod heap;
 mod loader;
+mod threads;
 
+use apoio::lock::Section;
 use apoio::teb;
 use core::arch::naked_asm;
 use ntabi::{CURRENT_PROCESS, Call, STDERR, VERSION, status, teb as teb_at};
@@ -49,6 +51,21 @@ calls! {
     NtQueryVolumeInformationFile = QueryVolumeInformationFile(h: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32);
     NtFlushBuffersFile = FlushBuffersFile(h: u64, iosb: *mut [u64; 2]);
     NtDuplicateObject = DuplicateObject(source_process: u64, source: u64, target_process: u64, target: *mut u64, access: u32, attributes: u32, options: u32);
+    NtCreateThreadEx = CreateThread(out: *mut u64, access: u32, object: usize, process: u64, start: usize,
+        argument: usize, flags: u32, zero_bits: usize, stack: usize, max_stack: usize, attributes: usize);
+    NtTerminateThread = TerminateThread(thread: u64, status: u32);
+    NtResumeThread = ResumeThread(thread: u64, count: *mut u32);
+    NtQueryInformationThread = QueryInformationThread(thread: u64, class: u32, out: *mut u8, len: u32, returned: *mut u32);
+    NtWaitForSingleObject = WaitForSingleObject(h: u64, alertable: u8, deadline: *const i64);
+    NtWaitForMultipleObjects = WaitForMultipleObjects(count: u32, handles: *const u64, any: u32, alertable: u8,
+        deadline: *const i64);
+    NtCreateEvent = CreateEvent(out: *mut u64, access: u32, object: usize, kind: u32, set: u8);
+    NtSetEvent = SetEvent(h: u64, old: *mut i32);
+    NtResetEvent = ResetEvent(h: u64, old: *mut i32);
+    NtCreateMutant = CreateMutant(out: *mut u64, access: u32, object: usize, owned: u8);
+    NtReleaseMutant = ReleaseMutant(h: u64, old: *mut i32);
+    NtCreateSemaphore = CreateSemaphore(out: *mut u64, access: u32, object: usize, count: i32, max: i32);
+    NtReleaseSemaphore = ReleaseSemaphore(h: u64, count: i32, old: *mut i32);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
     FusaoConsoleSize = ConsoleSize(out: *mut u32);
@@ -81,6 +98,10 @@ pub extern "system" fn RtlNtStatusToDosError(s: u32) -> u32 {
     match s {
         status::SUCCESS => 0,
         status::ACCESS_VIOLATION => 998,
+        status::OBJECT_TYPE_MISMATCH => 6,
+        status::MUTANT_NOT_OWNED => 288,
+        status::SEMAPHORE_LIMIT_EXCEEDED => 298,
+        status::TIMEOUT => 1460,
         status::INVALID_HANDLE => 6,
         status::INVALID_PARAMETER => 87,
         status::NO_MEMORY => 8,
@@ -113,6 +134,30 @@ pub extern "system" fn RtlNtStatusToDosError(s: u32) -> u32 {
         status::DISK_CORRUPT_ERROR => 1393,
         _ => 317,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlInitializeCriticalSection(cs: *mut Section) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { cs.write(Section::new()) };
+    status::SUCCESS
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlEnterCriticalSection(cs: *const Section) -> u32 {
+    // SAFETY: idem.
+    unsafe { (*cs).acquire() };
+    status::SUCCESS
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlTryEnterCriticalSection(cs: *const Section) -> u8 {
+    // SAFETY: idem.
+    unsafe { (*cs).try_acquire().into() }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlLeaveCriticalSection(cs: *const Section) -> u32 {
+    // SAFETY: idem.
+    unsafe { (*cs).release() };
+    status::SUCCESS
 }
 
 /// `info` aponta para RTL_OSVERSIONINFOW.

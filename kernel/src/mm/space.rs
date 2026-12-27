@@ -17,6 +17,11 @@ pub struct AddressSpace {
     next_map: u64,
 }
 
+pub enum PageFault {
+    Denied,
+    NoMemory,
+}
+
 fn flags(p: Prot) -> Result<u64, MemError> {
     if p.write && p.exec {
         return Err(MemError::WritableCode);
@@ -64,6 +69,32 @@ impl AddressSpace {
         }
     }
 
+    /// Entrega o quadro de uma página prometida. `None` se ela não existe, já tem quadro
+    /// ou falta memória.
+    fn fill(&mut self, v: u64) -> Option<()> {
+        self.tables.lazy(v)?;
+        if (stats().free_frames as u64) < RESERVED_FRAMES {
+            return None;
+        }
+        self.tables.fill(v, alloc_frame()?);
+        Some(())
+    }
+
+    /// Falha de página do programa em `addr`: `Ok` se ele pode tentar de novo.
+    pub fn page_in(&mut self, addr: u64, write: bool, exec: bool) -> Result<(), PageFault> {
+        let page = addr & !(PAGE - 1);
+        if page >= USER_TOP {
+            return Err(PageFault::Denied);
+        }
+        let lazy = self.tables.lazy(page);
+        // Outra thread pode ter chegado antes.
+        let bits = lazy.or_else(|| self.tables.lookup(page).map(|l| l.1)).ok_or(PageFault::Denied)?;
+        if bits & USER == 0 || write && bits & WRITE == 0 || exec && bits & NO_EXEC != 0 {
+            return Err(PageFault::Denied);
+        }
+        if lazy.is_some() { self.fill(page).ok_or(PageFault::NoMemory) } else { Ok(()) }
+    }
+
     /// Percorre `addr..addr+len` em trechos dentro de uma página, entregando o
     /// ponteiro do kernel para cada um. O acesso passa pela janela de RAM, nunca
     /// pelo endereço do programa, e só depois de conferir as permissões dele.
@@ -77,6 +108,9 @@ impl AddressSpace {
         let mut done = 0;
         while done < len {
             let v = addr.checked_add(done as u64).filter(|&v| v < USER_TOP).ok_or(MemError::BadAddress)?;
+            if self.tables.lazy(v & !(PAGE - 1)).is_some() {
+                self.fill(v & !(PAGE - 1)).ok_or(MemError::OutOfMemory)?;
+            }
             let (phys, bits) = self.tables.lookup(v).ok_or(MemError::BadAddress)?;
             if bits & need != need {
                 return Err(MemError::BadAddress);
@@ -99,15 +133,10 @@ impl Memory for AddressSpace {
         if self.tables.next_mapped(addr, end).is_some() {
             return Err(MemError::Overlap);
         }
+        // Só promete: cada quadro é entregue no primeiro uso. Pilhas de thread pedem
+        // megabytes e usam poucas páginas.
         for v in (addr..end).step_by(PAGE as usize) {
-            let mapped = alloc_frame().is_some_and(|f| {
-                let ok = self.tables.map(v, f, PAGE, flags, false).is_ok();
-                if !ok {
-                    free_frame(f);
-                }
-                ok
-            });
-            if !mapped {
+            if self.tables.map_lazy(v, flags).is_err() {
                 self.release(addr, v);
                 return Err(MemError::OutOfMemory);
             }
@@ -129,7 +158,11 @@ impl Memory for AddressSpace {
     }
 
     fn query(&mut self, addr: u64) -> Option<Prot> {
-        let (_, bits) = self.tables.lookup(addr).filter(|_| addr < USER_TOP)?;
+        let page = addr & !(PAGE - 1);
+        if page >= USER_TOP {
+            return None;
+        }
+        let bits = self.tables.lazy(page).or_else(|| self.tables.lookup(page).map(|l| l.1))?;
         let read = bits & USER != 0;
         Some(Prot { read, write: read && bits & WRITE != 0, exec: read && bits & NO_EXEC == 0 })
     }

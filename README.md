@@ -3,11 +3,12 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.4.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.5.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
-isolados e ao mesmo tempo. Os dois sistemas leem e gravam os mesmos arquivos em um
-disco SATA. Ainda **não** há janelas, rede, threads nem programas de 32 bits. No
-Linux, só rodam programas estáticos.
+isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
+leem e gravam os mesmos arquivos em um disco SATA. Ainda **não** há janelas, rede,
+exceções de C++ no Windows nem programas de 32 bits. No Linux, só rodam programas
+estáticos.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -27,7 +28,10 @@ No console, digite `ajuda`. Para começar:
     ola Maria
     ola.exe Maria
     ola & ola.exe
+    threads.exe & threads
     violar.exe kernel
+
+`threads` confere mutex, eventos e esperas, e não mostra nada quando dá tudo certo.
 
 ## Arquivos
 

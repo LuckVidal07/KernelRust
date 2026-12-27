@@ -3,9 +3,14 @@
 
 pub use core::arch::asm;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, AtomicUsize};
 
 pub const STD_INPUT: u32 = -10i32 as u32;
 pub const STD_OUTPUT: u32 = -11i32 as u32;
+
+/// Área para uma `CRITICAL_SECTION`, de 40 bytes no Windows de 64 bits.
+#[repr(C)]
+pub struct Section(pub [AtomicU64; 5]);
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -46,6 +51,32 @@ unsafe extern "system" {
     pub fn FindFirstFileW(p: *const u16, out: *mut u8) -> usize;
     pub fn FindNextFileW(h: usize, out: *mut u8) -> i32;
     pub fn FindClose(h: usize) -> i32;
+    pub fn CreateThread(
+        security: usize,
+        stack: usize,
+        start: extern "system" fn(usize) -> u32,
+        value: usize,
+        flags: u32,
+        id: *mut u32,
+    ) -> usize;
+    pub fn GetExitCodeThread(h: usize, out: *mut u32) -> i32;
+    pub fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+    pub fn WaitForMultipleObjects(n: u32, handles: *const usize, all: i32, ms: u32) -> u32;
+    pub fn CreateEventW(security: usize, manual: i32, set: i32, name: *const u16) -> usize;
+    pub fn SetEvent(h: usize) -> i32;
+    pub fn ResetEvent(h: usize) -> i32;
+    pub fn CreateMutexW(security: usize, owned: i32, name: *const u16) -> usize;
+    pub fn ReleaseMutex(h: usize) -> i32;
+    pub fn CreateSemaphoreW(security: usize, count: i32, max: i32, name: *const u16) -> usize;
+    pub fn ReleaseSemaphore(h: usize, count: i32, old: *mut i32) -> i32;
+    pub fn InitializeCriticalSection(cs: *const Section);
+    pub fn EnterCriticalSection(cs: *const Section);
+    pub fn LeaveCriticalSection(cs: *const Section);
+    pub fn DeleteCriticalSection(cs: *const Section);
+    pub fn AcquireSRWLockExclusive(lock: *const AtomicUsize);
+    pub fn ReleaseSRWLockExclusive(lock: *const AtomicUsize);
+    pub fn SleepConditionVariableSRW(cv: *const AtomicUsize, lock: *const AtomicUsize, ms: u32, flags: u32) -> i32;
+    pub fn WakeAllConditionVariable(cv: *const AtomicUsize);
 }
 
 pub struct Console;

@@ -7,6 +7,7 @@ extern crate alloc;
 mod files;
 mod load;
 mod syscall;
+mod threads;
 
 use abi::{Host, LoadError, Memory, Personality, Program, Subsystem};
 

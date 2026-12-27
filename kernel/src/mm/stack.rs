@@ -26,6 +26,9 @@ impl KernelStack {
             })
         };
         let stack = Self { slot };
+        if super::stats().free_frames < 1024 {
+            return None;
+        }
         for off in (PAGE..=TASK_STACK_SIZE).step_by(PAGE as usize) {
             let f = alloc_frame()?;
             if map_page(stack.top() - off, f).is_err() {

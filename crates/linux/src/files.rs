@@ -9,7 +9,7 @@ use abi::{Memory, Services};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const MAX_FDS: usize = 256;
+pub const MAX_FDS: usize = 256;
 const MAX_PATH: usize = 4096;
 /// Maior trecho de arquivo copiado por vez.
 const FILE_CHUNK: u64 = 64 * 1024;
@@ -501,7 +501,7 @@ impl Table {
                 return if done > 0 { Ok(done) } else { result.map(|_| 0) };
             }
             (_, At::Offset(_)) => return Err(Spipe),
-            (Kind::Console, _) => sys.console_read(&mut small[..n]),
+            (Kind::Console, _) => sys.console_read(&mut small[..n]).ok_or(Pending)?,
             (Kind::Null, _) => 0,
             (Kind::Zero | Kind::Random, _) => {
                 let len = len.min(FILE_CHUNK);

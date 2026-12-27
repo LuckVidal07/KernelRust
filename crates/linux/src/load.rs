@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use base::elf::{Elf, PH_SIZE};
 use base::layout::{PAGE, USER_TOP, align_down, align_up};
 
-pub const STACK_SIZE: u64 = 256 * 1024;
+/// Também é o tamanho padrão que a glibc usa para as pilhas das threads.
+pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_ARGUMENTS: u64 = 64 * 1024;
 const STACK_TOP: u64 = 0x7ffe_0000_0000;
 /// Base dos executáveis de posição independente.
 const PIE_BASE: u64 = 0x5555_0000_0000;
@@ -83,7 +85,7 @@ fn initial_stack(
     let text: usize = args.iter().chain(env).map(|s| s.len() + 1).sum::<usize>() + seed.len();
     let words = 1 + args.len() + 1 + env.len() + 1 + 2 * (auxv.len() + 3);
     let total = (words * 8 + text) as u64;
-    if total > STACK_SIZE / 4 {
+    if total > MAX_ARGUMENTS {
         return None;
     }
     let sp = (top - total) & !15;

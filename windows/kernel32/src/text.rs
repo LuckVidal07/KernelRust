@@ -1,6 +1,7 @@
 //! Conversão de textos e variáveis de ambiente. A única página de código é UTF-8.
 
 use crate::*;
+use apoio::lock::Section;
 use apoio::{Global, cstr, wstr};
 use core::ptr::null_mut;
 
@@ -128,7 +129,9 @@ unsafe fn leak_utf8(wide: &[u16]) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCommandLineA() -> *mut u8 {
     static TEXT: Global<*mut u8> = Global::new(null_mut());
-    // SAFETY: uma só thread; texto dos parâmetros do processo.
+    static LOCK: Section = Section::new();
+    let _guard = LOCK.lock();
+    // SAFETY: trava presa; texto dos parâmetros do processo.
     unsafe {
         if TEXT.get().is_null() {
             *TEXT.get() = leak_utf8(wstr(GetCommandLineW()));

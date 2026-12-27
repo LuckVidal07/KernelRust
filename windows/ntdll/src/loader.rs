@@ -4,15 +4,22 @@
 //! derrubar o próprio programa, mas não alcança o kernel nem outros processos.
 
 use crate::*;
+use apoio::lock::Section;
 use apoio::{Global, cstr};
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use ntabi::{mem, peb as peb_at};
 
-const MAX_MODULES: usize = 64;
+pub const MAX_MODULES: usize = 64;
 const MAX_NAME: usize = 64;
 const ATTACH: u32 = 1;
 const DETACH: u32 = 0;
+pub const THREAD_ATTACH: u32 = 2;
+pub const THREAD_DETACH: u32 = 3;
+
+/// A trava do carregador: protege todo o estado deste módulo e fica presa durante os
+/// avisos às DLLs, como no Windows.
+pub static LOADER: Section = Section::new();
 
 type Entry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
 
@@ -31,7 +38,6 @@ struct State {
     /// Módulos na ordem em que ficaram prontos: dependências antes de quem as usa.
     order: [usize; MAX_MODULES],
     ordered: usize,
-    tls_vector: [*mut u8; MAX_MODULES],
     tls_count: usize,
     /// Espaço restante na página de funções ausentes.
     thunks: *mut u8,
@@ -43,7 +49,6 @@ static STATE: Global<State> = Global::new(State {
     count: 0,
     order: [0; MAX_MODULES],
     ordered: 0,
-    tls_vector: [null_mut(); MAX_MODULES],
     tls_count: 0,
     thunks: null_mut(),
     thunks_left: 0,
@@ -292,25 +297,53 @@ unsafe extern "system" fn report(dll: *const u8, name: *const u8) -> ! {
     apoio::fail_fast()
 }
 
-/// Cria a cópia dos dados locais de thread do módulo, se ele tiver.
+/// Cria uma cópia do modelo de dados locais do módulo.
+unsafe fn copy_tls(i: usize) -> Result<*mut u8, u32> {
+    // SAFETY: estruturas do formato PE dentro da imagem.
+    unsafe {
+        let m = module(i);
+        let (start, end) = (at::<usize>(m.base, m.tls), at::<usize>(m.base, m.tls + 8));
+        let zeros = at::<u32>(m.base, m.tls + 32) as usize;
+        let len = end.checked_sub(start).ok_or(status::INVALID_IMAGE_FORMAT)?;
+        let block = heap::RtlAllocateHeap(0, 8, len.saturating_add(zeros));
+        if block.is_null() {
+            return Err(status::NO_MEMORY);
+        }
+        block.copy_from_nonoverlapping(start as *const u8, len);
+        Ok(block)
+    }
+}
+
+/// Dados locais de todos os módulos para a thread atual, que já tem um bloco.
+pub unsafe fn thread_tls() -> Result<(), u32> {
+    // SAFETY: trava do carregador presa por quem chama.
+    unsafe {
+        let block = teb(teb_at::TLS_VECTOR) as *mut threads::Block;
+        for i in 0..STATE.get().count {
+            let m = module(i);
+            if m.tls != 0 {
+                let index = (at::<usize>(m.base, m.tls + 16) as *const u32).read();
+                (*block).tls[index as usize] = copy_tls(i)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dá ao módulo, se ele tiver dados locais, um índice e uma cópia para cada thread.
 unsafe fn prepare_tls(i: usize) -> Result<(), u32> {
     // SAFETY: estruturas do formato PE dentro da imagem.
     unsafe {
         let base = module(i).base;
         let Some((dir, _)) = directory(base, 9) else { return Ok(()) };
-        let (start, end) = (at::<usize>(base, dir), at::<usize>(base, dir + 8));
-        let zeros = at::<u32>(base, dir + 32) as usize;
-        let len = end.checked_sub(start).ok_or(status::INVALID_IMAGE_FORMAT)?;
-        let block = heap::RtlAllocateHeap(0, 8, len + zeros);
-        if block.is_null() {
-            return Err(status::NO_MEMORY);
-        }
-        block.copy_from_nonoverlapping(start as *const u8, len);
         let s = STATE.get();
-        s.tls_vector[s.tls_count] = block;
+        let index = s.tls_count;
         s.modules[i].tls = dir;
-        (at::<usize>(base, dir + 16) as *mut u32).write(s.tls_count as u32);
+        (at::<usize>(base, dir + 16) as *mut u32).write(index as u32);
         s.tls_count += 1;
+        for b in threads::blocks() {
+            (*b).tls[index] = copy_tls(i)?;
+        }
         Ok(())
     }
 }
@@ -338,6 +371,20 @@ unsafe fn notify(i: usize, reason: u32) {
     }
 }
 
+/// Avisa os módulos já iniciados de que uma thread começou ou vai terminar.
+pub fn notify_thread(reason: u32) {
+    // SAFETY: idem; trava presa por quem chama.
+    unsafe {
+        let n = STATE.get().ordered;
+        for k in 0..n {
+            let i = STATE.get().order[if reason == THREAD_ATTACH { k } else { n - 1 - k }];
+            if module(i).started {
+                notify(i, reason);
+            }
+        }
+    }
+}
+
 /// Inicia os módulos ligados que ainda não foram iniciados.
 fn start_modules() {
     // SAFETY: cada referência ao estado é usada só na própria linha.
@@ -352,6 +399,8 @@ fn start_modules() {
 }
 
 pub fn shutdown() {
+    LOADER.acquire(); // e não solta mais: depois daqui nada começa
+    threads::finish_fls();
     // SAFETY: idem. Desmarcar antes evita repetição se um aviso chamar `ExitProcess`.
     unsafe {
         for k in (0..STATE.get().ordered).rev() {
@@ -363,15 +412,23 @@ pub fn shutdown() {
     }
 }
 
-/// Primeira instrução de todo processo Windows.
+/// Primeira instrução de toda thread Windows. Na primeira de um processo, `start` é zero.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn LdrInitializeThunk() -> ! {
+pub unsafe extern "system" fn LdrInitializeThunk(start: usize, argument: usize) -> ! {
     // SAFETY: o kernel preparou TEB, PEB e a imagem.
     unsafe {
+        if start != 0 {
+            threads::run(start, argument);
+        }
+        // A primeira chamada faz o kernel anotar no TEB o número desta thread, de que as
+        // travas dependem.
+        NtYieldExecution();
+        let guard = LOADER.lock();
         let base = peb().add(peb_at::IMAGE_BASE).cast::<*mut u8>().read();
         peb().add(peb_at::HEAP).cast::<usize>().write(1);
-        let vector = &raw mut STATE.get().tls_vector;
-        (teb(teb_at::SELF) as *mut u8).add(teb_at::TLS_VECTOR).cast::<usize>().write(vector as usize);
+        if threads::create_block().is_null() {
+            NtTerminateProcess(CURRENT_PROCESS, status::NO_MEMORY);
+        }
         register(base, b"programa.exe");
         register((&raw const __ImageBase).cast_mut(), b"ntdll.dll");
         if let Err(s) = link(0) {
@@ -379,6 +436,7 @@ pub unsafe extern "system" fn LdrInitializeThunk() -> ! {
             NtTerminateProcess(CURRENT_PROCESS, s);
         }
         start_modules();
+        drop(guard);
         let main: unsafe extern "system" fn(*mut u8) -> u32 = core::mem::transmute(base.add(entry_point(base)));
         RtlExitUserProcess(main(peb()))
     }
@@ -387,6 +445,7 @@ pub unsafe extern "system" fn LdrInitializeThunk() -> ! {
 /// Interface simples para a `kernel32`. Base zero significa "não encontrado".
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FusaoLoadDll(name: *const u8, len: usize, base: *mut usize) -> u32 {
+    let _guard = LOADER.lock();
     // SAFETY: contrato entre as nossas DLLs.
     unsafe {
         match load(core::slice::from_raw_parts(name, len)) {
@@ -402,12 +461,14 @@ pub unsafe extern "system" fn FusaoLoadDll(name: *const u8, len: usize, base: *m
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FusaoFindDll(name: *const u8, len: usize) -> usize {
+    let _guard = LOADER.lock();
     // SAFETY: idem.
     find(unsafe { core::slice::from_raw_parts(name, len) }).map_or(0, |i| module(i).base as usize)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FusaoFindExport(base: usize, name: *const u8, len: usize, ordinal: u16) -> usize {
+    let _guard = LOADER.lock();
     // SAFETY: idem.
     unsafe {
         let s = STATE.get();

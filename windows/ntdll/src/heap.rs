@@ -3,6 +3,7 @@
 
 use crate::{NtAllocateVirtualMemory, status};
 use apoio::Global;
+use apoio::lock::Section;
 use base::heap::Heap;
 use core::alloc::Layout;
 use core::ptr::null_mut;
@@ -14,6 +15,7 @@ const GROWTH: usize = 1 << 20;
 const ZERO: u32 = 8;
 
 static HEAP: Global<Heap> = Global::new(Heap::new());
+static LOCK: Section = Section::new();
 
 fn layout(size: usize) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(HEADER)?, 16).ok()
@@ -33,7 +35,8 @@ unsafe fn header(p: *mut u8) -> Option<*mut [usize; 2]> {
 
 fn allocate(size: usize) -> *mut u8 {
     let Some(l) = layout(size) else { return null_mut() };
-    // SAFETY: processo de uma só thread; a referência não sai daqui.
+    let guard = LOCK.lock();
+    // SAFETY: trava presa; a referência não sai daqui.
     let heap = unsafe { HEAP.get() };
     let block = heap.alloc(l).or_else(|| {
         let (mut base, mut len) = (0usize, l.size().checked_add(GROWTH)?.next_multiple_of(GROWTH));
@@ -49,6 +52,7 @@ fn allocate(size: usize) -> *mut u8 {
         unsafe { heap.add(base as *mut u8, len) };
         heap.alloc(l)
     });
+    drop(guard);
     let Some(block) = block else { return null_mut() };
     // SAFETY: o bloco tem espaço para o cabeçalho.
     unsafe {
@@ -58,7 +62,7 @@ fn allocate(size: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn RtlAllocateHeap(_heap: usize, flags: u32, size: usize) -> *mut u8 {
+pub extern "system" fn RtlAllocateHeap(_heap: usize, flags: u32, size: usize) -> *mut u8 {
     let p = allocate(size);
     if flags & ZERO != 0 && !p.is_null() {
         // SAFETY: bloco recém-criado com `size` bytes.
@@ -73,6 +77,7 @@ pub unsafe extern "system" fn RtlFreeHeap(_heap: usize, _flags: u32, p: *mut u8)
         return 1;
     }
     // SAFETY: `header` confirma a origem; apagar a marca barra a liberação dupla.
+    let _guard = LOCK.lock();
     unsafe {
         let Some(h) = header(p) else { return 0 };
         let size = (*h)[0];

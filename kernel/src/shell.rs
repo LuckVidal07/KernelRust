@@ -18,11 +18,8 @@ pub fn run() -> ! {
             dir => print!("fusao {dir}> "),
         }
         console::set_color(console::TEXT);
-        let line = tty::read_line(|| {
-            cpu::wait();
-            true
-        });
-        execute(line.unwrap_or_default().trim(), &mut cwd);
+        let line = tty::read_line(cpu::wait);
+        execute(line.trim(), &mut cwd);
         // Tudo já foi escrito; isto só garante que o disco não guardou nada na memória.
         let _ = Shared.sync();
     }
@@ -55,7 +52,7 @@ fn execute(line: &str, cwd: &mut String) {
             println!("limpar     limpa a tela");
             println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
             println!();
-            println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Lucas");
+            println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Maria");
             println!("Também valem programas guardados no disco de dados: /pasta/programa");
             println!("Com \"&\", rodam ao mesmo tempo: contador A & contador B");
             println!("Ctrl+C encerra os programas em execução.");
