@@ -54,6 +54,13 @@ pub fn wait() {
     unsafe { asm!("hlt") }
 }
 
+/// Liga interrupções e dorme, sem janela entre os dois passos em que uma
+/// interrupção pudesse passar despercebida.
+pub fn enable_and_wait() {
+    // SAFETY: a IDT já está carregada.
+    unsafe { asm!("sti", "hlt") }
+}
+
 pub fn halt_forever() -> ! {
     disable_interrupts();
     loop {
@@ -126,6 +133,84 @@ pub fn protections_active() -> bool {
     cr0() & CR0_WP != 0 && cr4_features().all(|(bit, _)| cr4() & bit != 0)
 }
 
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
+/// Recursos que exporiam estado que o kernel não salva por processo:
+/// contadores (PCE), escrita direta de FS/GS (FSGSBASE) e AVX (OSXSAVE).
+const CR4_REFUSED: u64 = 1 << 8 | 1 << 16 | 1 << 18;
+
+const EFER: u32 = 0xc000_0080;
+const STAR: u32 = 0xc000_0081;
+const LSTAR: u32 = 0xc000_0082;
+const SFMASK: u32 = 0xc000_0084;
+const FS_BASE: u32 = 0xc000_0100;
+
+/// Liga a instrução `syscall`, com entrada em `entry`.
+pub fn enable_syscall(entry: u64) {
+    // SAFETY: todo processador x86_64 tem estes registradores. A máscara desliga,
+    // na entrada, interrupções, passo a passo, direção, NT e AC.
+    unsafe {
+        wrmsr(STAR, u64::from(super::gdt::KERNEL_CODE) << 32 | u64::from(super::gdt::KERNEL_DATA) << 48);
+        wrmsr(LSTAR, entry);
+        wrmsr(SFMASK, 0x4_7700);
+        wrmsr(EFER, rdmsr(EFER) | 1);
+    }
+}
+
+/// `base` deve ser um endereço de usuário.
+pub fn set_fs_base(base: u64) {
+    assert!(base < base::layout::USER_TOP);
+    // SAFETY: endereço canônico; o kernel não usa FS.
+    unsafe { wrmsr(FS_BASE, base) }
+}
+
+/// # Safety
+/// `root` deve mapear o kernel de forma idêntica à tabela atual.
+pub unsafe fn set_page_table_root(root: u64) {
+    // SAFETY: responsabilidade de quem chama.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) }
+}
+
+/// Estado de ponto flutuante e SSE de um processo. O kernel não usa esses
+/// registradores, então basta trocá-los junto com o processo.
+#[repr(C, align(16))]
+pub struct FpuState([u8; 512]);
+
+impl FpuState {
+    pub fn new() -> Self {
+        let mut s = [0; 512];
+        s[..2].copy_from_slice(&0x037fu16.to_le_bytes()); // controle x87 padrão
+        s[24..28].copy_from_slice(&0x1f80u32.to_le_bytes()); // MXCSR padrão
+        Self(s)
+    }
+    pub fn save(&mut self) {
+        // SAFETY: área alinhada de 512 bytes.
+        unsafe { asm!("fxsave64 [{}]", in(reg) &mut self.0, options(nostack, preserves_flags)) }
+    }
+    pub fn restore(&self) {
+        // SAFETY: conteúdo criado por `new` ou `save`, portanto válido.
+        unsafe { asm!("fxrstor64 [{}]", in(reg) &self.0, options(nostack, preserves_flags)) }
+    }
+}
+
+/// Preenche `buf` com RDRAND; `false` se não existir ou falhar.
+pub fn random(buf: &mut [u8]) -> bool {
+    if __cpuid(1).ecx & 1 << 30 == 0 {
+        return false;
+    }
+    buf.chunks_mut(8).all(|chunk| {
+        (0..10).any(|_| {
+            let (v, ok): (u64, u8);
+            // SAFETY: RDRAND existe, conforme CPUID.
+            unsafe { asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+            if ok != 0 {
+                chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+            }
+            ok != 0
+        })
+    })
+}
+
 static HAS_SMAP: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_protections() {
@@ -133,8 +218,9 @@ pub fn enable_protections() {
     // SAFETY: só liga bits anunciados por CPUID; nenhum mapeamento de usuário
     // existe, então SMEP e SMAP não afetam o código atual.
     unsafe {
-        asm!("mov cr0, {}", in(reg) cr0() | CR0_WP, options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) cr4() | bits, options(nostack, preserves_flags));
+        // MP e NE ligados, EM e TS desligados: habilita SSE e erros de x87.
+        asm!("mov cr0, {}", in(reg) (cr0() | CR0_WP | 0x22) & !0xc, options(nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) (cr4() | bits | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_REFUSED, options(nostack, preserves_flags));
     }
     if bits & CR4_SMAP != 0 {
         HAS_SMAP.store(true, Ordering::Relaxed);

@@ -5,6 +5,8 @@
 pub enum ElfError {
     Truncated,
     NotElf64X86,
+    /// Nem programa fixo nem de posição independente (ex.: arquivo objeto).
+    NotExecutable,
     BadSegment,
     /// Segmento gravável e executável ao mesmo tempo.
     WritableCode,
@@ -14,6 +16,7 @@ pub enum ElfError {
 pub struct Segment<'a> {
     pub vaddr: u64,
     pub mem_size: u64,
+    pub offset: u64,
     pub data: &'a [u8],
     pub write: bool,
     pub exec: bool,
@@ -23,12 +26,15 @@ pub struct Segment<'a> {
 pub struct Elf<'a> {
     bytes: &'a [u8],
     pub entry: u64,
+    /// Posição independente (`ET_DYN`): pode ser carregado em qualquer base.
+    pub relocatable: bool,
     ph_off: u64,
-    ph_count: u16,
+    pub ph_count: u16,
 }
 
-const PH_SIZE: u64 = 56;
+pub const PH_SIZE: u64 = 56;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 
 fn get<const N: usize>(b: &[u8], off: u64) -> Result<[u8; N], ElfError> {
     let off = usize::try_from(off).map_err(|_| ElfError::Truncated)?;
@@ -54,12 +60,38 @@ impl<'a> Elf<'a> {
         if u64::from(u16_at(bytes, 54)?) != PH_SIZE {
             return Err(ElfError::BadSegment);
         }
-        Ok(Self { bytes, entry: u64_at(bytes, 24)?, ph_off: u64_at(bytes, 32)?, ph_count: u16_at(bytes, 56)? })
+        let relocatable = match u16_at(bytes, 16)? {
+            2 => false,
+            3 => true,
+            _ => return Err(ElfError::NotExecutable),
+        };
+        Ok(Self {
+            bytes,
+            relocatable,
+            entry: u64_at(bytes, 24)?,
+            ph_off: u64_at(bytes, 32)?,
+            ph_count: u16_at(bytes, 56)?,
+        })
     }
 
     /// Segmentos carregáveis e não vazios.
     pub fn segments(&self) -> impl Iterator<Item = Result<Segment<'a>, ElfError>> + '_ {
         (0..u64::from(self.ph_count)).filter_map(|i| self.segment(i).transpose())
+    }
+
+    /// Precisa de um carregador dinâmico (`ld.so`)?
+    pub fn is_dynamic(&self) -> bool {
+        (0..u64::from(self.ph_count))
+            .any(|i| self.ph_off.checked_add(i * PH_SIZE).is_some_and(|p| u32_at(self.bytes, p) == Ok(PT_INTERP)))
+    }
+
+    /// Endereço virtual em que a tabela de segmentos fica depois de carregada.
+    pub fn headers_vaddr(&self) -> Option<u64> {
+        let end = self.ph_off.checked_add(u64::from(self.ph_count) * PH_SIZE)?;
+        self.segments().flatten().find_map(|s| {
+            let file_end = s.offset + s.data.len() as u64;
+            (s.offset <= self.ph_off && end <= file_end).then(|| s.vaddr + (self.ph_off - s.offset))
+        })
     }
 
     fn segment(&self, i: u64) -> Result<Option<Segment<'a>>, ElfError> {
@@ -85,7 +117,7 @@ impl<'a> Elf<'a> {
         if exec && write {
             return Err(ElfError::WritableCode);
         }
-        Ok(Some(Segment { vaddr, mem_size, data: &b[off as usize..end as usize], write, exec }))
+        Ok(Some(Segment { vaddr, mem_size, offset: off, data: &b[off as usize..end as usize], write, exec }))
     }
 }
 
@@ -96,6 +128,7 @@ mod tests {
     fn sample(flags: u32, off: u64, file: u64, mem: u64) -> Vec<u8> {
         let mut v = vec![0u8; 64 + 56 + 16];
         v[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        v[16] = 2;
         v[18] = 62;
         v[24..32].copy_from_slice(&0x1234u64.to_le_bytes());
         v[32..40].copy_from_slice(&64u64.to_le_bytes());

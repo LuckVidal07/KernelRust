@@ -1,15 +1,26 @@
 //! Memória do kernel: quadros físicos, tabelas de páginas e heap.
 
+pub mod space;
+pub mod stack;
+
 use crate::arch::cpu;
 use crate::sync::Lock;
 use base::bootinfo::BootInfo;
 use base::frames::Frames;
 use base::heap::Heap;
 use base::layout::{HEAP, PAGE, PHYS_MAP};
-use base::paging::{MapError, Mapper, NO_EXEC, Phys, Table, WRITE};
+use base::paging::{MapError, Mapper, NO_EXEC, PRESENT, Phys, Table, WRITE};
 use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const HEAP_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Tabela de nível 4 do próprio kernel, sem nenhum programa.
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}
 
 static FRAMES: Lock<Option<Frames<'static>>> = Lock::new(None);
 /// Protege as tabelas de páginas do kernel.
@@ -47,7 +58,8 @@ pub fn free_frame(phys: u64) {
     FRAMES.lock().as_mut().expect("memória não iniciada").free(phys);
 }
 
-struct Window;
+#[derive(Clone, Copy)]
+pub struct Window;
 impl Phys for Window {
     fn alloc_table(&mut self) -> Option<u64> {
         alloc_frame()
@@ -95,7 +107,14 @@ pub fn init(info: &BootInfo) {
 
     with_tables(|m| {
         // SAFETY: a metade baixa só continha o carregador, que já terminou.
-        unsafe { (&mut *m.phys.table(m.root))[..256].fill(0) }
+        let top = unsafe { &mut *m.phys.table(m.root) };
+        top[..256].fill(0);
+        // Cria já todas as tabelas de nível 3 do kernel. Cada processo copia estas
+        // 256 entradas, e assim mapeamentos feitos depois valem em todos.
+        for e in top[256..].iter_mut().filter(|e| **e == 0) {
+            *e = alloc_frame().expect("memória para as tabelas") | PRESENT | WRITE;
+        }
+        KERNEL_ROOT.store(m.root, Ordering::Relaxed);
     });
     cpu::flush_all();
 

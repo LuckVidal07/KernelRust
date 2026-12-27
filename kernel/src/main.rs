@@ -8,9 +8,11 @@ mod arch;
 mod console;
 mod mm;
 mod panic;
+mod process;
 mod selftest;
 mod shell;
 mod sync;
+mod tty;
 
 use base::bootinfo::{BootInfo, MAGIC};
 
@@ -39,6 +41,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
         _ => println!("Vídeo      {}x{} (firmware UEFI)", info.framebuffer.width, info.framebuffer.height),
     }
     println!("ACPI       {}", if info.rsdp != 0 { "tabela encontrada" } else { "ausente" });
+
+    process::init(info);
+    println!("Programas  {} no disco", process::programs().count());
 
     arch::start_interrupts();
     println!("Relógio    {} Hz, interrupções ligadas", arch::timer::HZ);

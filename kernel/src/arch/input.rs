@@ -7,11 +7,12 @@ use alloc::collections::VecDeque;
 
 const LIMIT: usize = 256;
 static QUEUE: Lock<VecDeque<char>> = Lock::new(VecDeque::new());
-static KEYS: Lock<Keys> = Lock::new(Keys { shift: false, caps: false, extended: false });
+static KEYS: Lock<Keys> = Lock::new(Keys { shift: false, caps: false, ctrl: false, extended: false });
 
 struct Keys {
     shift: bool,
     caps: bool,
+    ctrl: bool,
     extended: bool,
 }
 
@@ -29,16 +30,29 @@ impl Keys {
             return match code {
                 0x1c => Some('\n'),
                 0x35 => Some('/'),
+                0x1d => {
+                    self.ctrl = true;
+                    None
+                }
+                0x9d => {
+                    self.ctrl = false;
+                    None
+                }
                 _ => None,
             };
         }
         match code {
             0x2a | 0x36 => self.shift = true,
             0xaa | 0xb6 => self.shift = false,
+            0x1d => self.ctrl = true,
+            0x9d => self.ctrl = false,
             0x3a => self.caps = !self.caps,
             _ => {
                 let i = usize::from(code);
                 let plain = *PLAIN.get(i)?;
+                if self.ctrl {
+                    return plain.is_ascii_lowercase().then(|| char::from(plain & 0x1f));
+                }
                 let upper = self.shift != (self.caps && plain.is_ascii_lowercase());
                 let c = if upper { SHIFTED[i] } else { plain };
                 return (c != 0).then_some(char::from(c));
@@ -48,7 +62,13 @@ impl Keys {
     }
 }
 
+const CTRL_C: char = '\u{3}';
+
 fn push(c: char) {
+    if c == CTRL_C {
+        crate::process::interrupt_all();
+        return;
+    }
     let mut q = QUEUE.lock();
     if q.len() < LIMIT {
         q.push_back(c);
@@ -91,4 +111,8 @@ pub fn serial_irq() {
 
 pub fn read() -> Option<char> {
     QUEUE.lock().pop_front()
+}
+
+pub fn pending() -> bool {
+    !QUEUE.lock().is_empty()
 }

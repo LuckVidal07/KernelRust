@@ -1,7 +1,7 @@
 //! Verificações feitas a cada boot, na máquina de verdade.
 
 use crate::arch::{cpu, timer, trap};
-use crate::{console, mm, print, println};
+use crate::{console, mm, print, println, process};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -23,6 +23,11 @@ const TESTS: &[Test] = &[
     ("ponteiro nulo e estouro de pilha são barrados", guards),
     ("proteções do processador ligadas", || cpu::protections_active()),
     ("reconhece executáveis de Windows e de Linux", executables),
+    ("programa Linux roda e confere o próprio ambiente", linux_program),
+    ("programa que viola o isolamento é encerrado", isolation),
+    ("programa em laço infinito não trava os outros", preemption),
+    ("registradores SSE não se misturam entre programas", fpu),
+    ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
 pub fn run() -> bool {
@@ -144,4 +149,69 @@ fn executables() -> bool {
     identify(&elf) == Some((Personality::Linux, Machine::X86_64))
         && identify(&pe) == Some((Personality::Nt, Machine::X86_64))
         && identify(b"texto").is_none()
+}
+
+/// Roda um programa com limite de 20 segundos.
+fn run_program(line: &str) -> Option<i32> {
+    let pid = process::spawn(line).ok()?;
+    let code = process::wait_until(pid, timer::ticks() + 20 * timer::HZ);
+    if code.is_none() {
+        process::kill(pid);
+        process::wait(pid);
+    }
+    code
+}
+
+fn linux_program() -> bool {
+    run_program("teste um dois") == Some(0)
+}
+
+fn isolation() -> bool {
+    // Cada um tenta algo proibido. Se conseguir, sai com 0.
+    [
+        "nulo",
+        "kernel",
+        "escrever-kernel",
+        "privilegio",
+        "porta",
+        "codigo",
+        "executar-dados",
+        "pilha",
+        "int80",
+        "divisao",
+    ]
+    .into_iter()
+    .zip([139, 139, 139, 139, 139, 139, 139, 139, 139, 136])
+    .all(|(what, code)| {
+        let mut line = "violar ".to_string();
+        line.push_str(what);
+        let got = run_program(&line);
+        if got != Some(code) {
+            println!("         {what}: {got:?}");
+        }
+        got == Some(code)
+    })
+}
+
+fn preemption() -> bool {
+    let Ok(stuck) = process::spawn("violar laco") else { return false };
+    let ok = run_program("teste um dois") == Some(0);
+    let still_running = process::wait_until(stuck, 0).is_none();
+    process::kill(stuck);
+    ok && still_running && process::wait(stuck) == 130
+}
+
+fn fpu() -> bool {
+    let pids: Vec<_> = (1..=3).filter_map(|i| process::spawn(["", "sse 1", "sse 2", "sse 3"][i]).ok()).collect();
+    pids.len() == 3 && pids.into_iter().all(|p| process::wait(p) == 0)
+}
+
+fn process_leaks() -> bool {
+    run_program("teste um dois");
+    let before = (mm::stats().free_frames, mm::stats().heap_free);
+    for _ in 0..5 {
+        run_program("teste um dois");
+        run_program("violar pilha");
+    }
+    before == (mm::stats().free_frames, mm::stats().heap_free)
 }

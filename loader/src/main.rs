@@ -5,7 +5,9 @@
 
 extern crate alloc;
 
-use base::bootinfo::{BootInfo, Framebuffer, MAGIC, PixelOrder, Region};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use base::bootinfo::{BootInfo, Framebuffer, MAGIC, MAX_NAME, PixelOrder, Program, Region, unix_time};
 use base::elf::{Elf, Segment};
 use base::layout::*;
 use base::paging::{Mapper, NO_EXEC, Phys, Table, WRITE};
@@ -18,6 +20,7 @@ use uefi::proto::loaded_image::LoadedImage;
 use uefi::table::cfg::ConfigTableEntry;
 
 const KERNEL_PATH: &uefi::CStr16 = cstr16!("\\fusao\\kernel.elf");
+const PROGRAMS_PATH: &uefi::CStr16 = cstr16!("\\fusao\\programas");
 const CMDLINE_PATH: &uefi::CStr16 = cstr16!("\\fusao\\cmdline.txt");
 
 /// O firmware mantém memória física e virtual iguais.
@@ -94,15 +97,42 @@ fn framebuffer(m: &mut Mapper<Identity>) -> Framebuffer {
     fb
 }
 
+/// Lê todos os arquivos de `fusao/programas`.
+fn read_programs(fs: &mut uefi::fs::FileSystem) -> Vec<(String, Vec<u8>)> {
+    let Ok(dir) = fs.read_dir(PROGRAMS_PATH) else { return Vec::new() };
+    let names: Vec<_> =
+        dir.flatten().filter(|f| f.is_regular_file()).map(|f| uefi::CString16::from(f.file_name())).collect();
+    let mut out = Vec::new();
+    for name in names {
+        let mut path = uefi::CString16::from(PROGRAMS_PATH);
+        path.push_str(cstr16!("\\"));
+        path.push_str(&name);
+        let text = name.to_string();
+        match fs.read(path.as_ref()) {
+            Ok(data) if text.len() <= MAX_NAME && !data.is_empty() => out.push((text, data)),
+            _ => uefi::println!("Fusao: programa ignorado: {text}"),
+        }
+    }
+    out
+}
+
+fn boot_time() -> Option<u64> {
+    let t = uefi::runtime::get_time().ok()?;
+    let utc = unix_time(t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second())?;
+    // O fuso do UEFI é o que se soma à hora local para chegar a UTC, em minutos.
+    utc.checked_add_signed(i64::from(t.time_zone().unwrap_or(0)) * 60)
+}
+
 #[entry]
 fn main() -> Status {
     uefi::println!("Fusao: carregando o kernel...");
 
-    let (file, cmdline) = {
+    let (file, cmdline, programs) = {
         let mut fs = uefi::fs::FileSystem::new(
             boot::get_image_file_system(boot::image_handle()).expect("abrir o disco de boot"),
         );
-        (fs.read(KERNEL_PATH).expect("ler kernel.elf"), fs.read(CMDLINE_PATH).unwrap_or_default())
+        let file = fs.read(KERNEL_PATH).expect("ler kernel.elf");
+        (file, fs.read(CMDLINE_PATH).unwrap_or_default(), read_programs(&mut fs))
     };
     let elf = Elf::parse(&file).expect("kernel.elf inválido");
 
@@ -186,6 +216,18 @@ fn main() -> Status {
     let cmdline = cmdline.trim_ascii();
     info.cmdline_len = cmdline.len().min(info.cmdline.len());
     info.cmdline[..info.cmdline_len].copy_from_slice(&cmdline[..info.cmdline_len]);
+
+    for (name, data) in programs {
+        let Some(slot) = info.programs.get_mut(info.program_count) else { break };
+        let phys = alloc_zeroed((data.len() as u64).div_ceil(PAGE)).expect("memória para os programas");
+        // SAFETY: bloco recém-alocado, com espaço para `data`.
+        unsafe { (phys as *mut u8).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        let mut buf = [0; MAX_NAME];
+        buf[..name.len()].copy_from_slice(name.as_bytes());
+        *slot = Program { phys, size: data.len() as u64, name_len: name.len(), name: buf };
+        info.program_count += 1;
+    }
+    info.boot_time = boot_time().unwrap_or(0);
 
     let entry = elf.entry;
     let exec_entry = elf.segments().flatten().any(|s| s.exec && (s.vaddr..s.vaddr + s.mem_size).contains(&entry));

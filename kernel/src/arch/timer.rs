@@ -22,3 +22,7 @@ pub fn tick() {
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
+
+pub fn uptime_ns() -> u64 {
+    ticks() * (1_000_000_000 / HZ)
+}

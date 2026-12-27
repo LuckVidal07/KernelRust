@@ -16,6 +16,9 @@ const TRACK: u64 = 63;
 /// Cerca de 64 MiB, em cilindros inteiros: parte dos programas calcula o tamanho
 /// de um VHD pela geometria e cortaria o fim de um disco com outro tamanho.
 const DISK_SIZE: u64 = 130 * HEADS * TRACK * SECTOR;
+const UEFI: &str = "x86_64-unknown-uefi";
+const BARE: &str = "x86_64-unknown-none";
+const LINUX: &str = "x86_64-unknown-linux-musl";
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;
@@ -31,8 +34,9 @@ fn main() -> Res<()> {
     }
 }
 
-fn build() -> Res<(PathBuf, PathBuf)> {
-    for (package, target) in [("loader", "x86_64-unknown-uefi"), ("kernel", "x86_64-unknown-none")] {
+/// Compila tudo e devolve os arquivos do disco, com seus caminhos.
+fn build() -> Res<Vec<(String, Vec<u8>)>> {
+    for (package, target) in [("loader", UEFI), ("kernel", BARE), ("programas", LINUX)] {
         let ok = Command::new(env::var("CARGO").unwrap_or("cargo".into()))
             .args(["build", "--release", "-p", package, "--target", target])
             .status()?
@@ -41,14 +45,30 @@ fn build() -> Res<(PathBuf, PathBuf)> {
             return Err(format!("falha ao compilar {package}").into());
         }
     }
-    Ok(("target/x86_64-unknown-uefi/release/loader.efi".into(), "target/x86_64-unknown-none/release/kernel".into()))
+    let mut files = vec![
+        ("EFI/BOOT/BOOTX64.EFI".into(), fs::read(format!("target/{UEFI}/release/loader.efi"))?),
+        ("fusao/kernel.elf".into(), fs::read(format!("target/{BARE}/release/kernel"))?),
+    ];
+    for source in fs::read_dir("programas/src/bin")? {
+        let name = source?.path().file_stem().unwrap().to_string_lossy().into_owned();
+        files.push((format!("fusao/programas/{name}"), fs::read(format!("target/{LINUX}/release/{name}"))?));
+    }
+    // Programas Linux estáticos adicionais, à escolha de quem compila.
+    if let Ok(extra) = fs::read_dir("extras") {
+        for f in extra {
+            let f = f?;
+            files.push((format!("fusao/programas/{}", f.file_name().to_string_lossy()), fs::read(f.path())?));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 fn image() -> Res<()> {
-    let (loader, kernel) = build()?;
+    let files = build()?;
     fs::create_dir_all("dist")?;
     let img = Path::new("dist/fusao.img");
-    write_disk(img, &loader, &kernel, "")?;
+    write_disk(img, &files, "")?;
     let mut vhd = fs::read(img)?;
     let footer = vhd_footer(vhd.len() as u64);
     vhd.extend(footer);
@@ -99,7 +119,7 @@ impl Seek for Partition {
 }
 
 /// Disco GPT com uma partição de sistema EFI em FAT.
-fn write_disk(path: &Path, loader: &Path, kernel: &Path, cmdline: &str) -> Res<()> {
+fn write_disk(path: &Path, files: &[(String, Vec<u8>)], cmdline: &str) -> Res<()> {
     let mut disk = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
     disk.set_len(DISK_SIZE)?;
     let sectors = u32::try_from(DISK_SIZE / SECTOR - 1)?;
@@ -125,8 +145,10 @@ fn write_disk(path: &Path, loader: &Path, kernel: &Path, cmdline: &str) -> Res<(
         dir.create_dir("EFI")?;
         dir.create_dir("EFI/BOOT")?;
         dir.create_dir("fusao")?;
-        dir.create_file("EFI/BOOT/BOOTX64.EFI")?.write_all(&fs::read(loader)?)?;
-        dir.create_file("fusao/kernel.elf")?.write_all(&fs::read(kernel)?)?;
+        dir.create_dir("fusao/programas")?;
+        for (name, data) in files {
+            dir.create_file(name)?.write_all(data)?;
+        }
         dir.create_file("fusao/cmdline.txt")?.write_all(cmdline.as_bytes())?;
     }
     fat.unmount()?;
@@ -208,13 +230,13 @@ fn run() -> Res<()> {
 /// Inicia o kernel em máquinas virtuais diferentes, ao mesmo tempo, e confere o
 /// resultado do autoteste de cada uma.
 fn test() -> Res<()> {
-    let (loader, kernel) = build()?;
+    let files = build()?;
     let configs = [("basica", "qemu64", "128"), ("completa", "max", "512"), ("6gib", "max", "6144")];
     let mut running = vec![];
     for (name, cpu, mem) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
         let log = PathBuf::from(format!("target/teste-{name}.log"));
-        write_disk(&disk, &loader, &kernel, "selftest-exit")?;
+        write_disk(&disk, &files, "selftest-exit")?;
         let child = qemu(&disk)?
             .args(["-cpu", cpu, "-m", mem, "-display", "none", "-no-reboot"])
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])

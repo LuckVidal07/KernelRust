@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "android_system_properties"
@@ -23,7 +23,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bit_field"
@@ -208,10 +208,12 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "base",
+ "linux",
+ "nt",
  "spleen-font",
 ]
 
@@ -222,8 +224,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "linux"
+version = "0.2.0"
+dependencies = [
+ "abi",
+ "base",
+]
+
+[[package]]
 name = "loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base",
  "uefi",
@@ -234,6 +244,13 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "nt"
+version = "0.2.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "num-traits"
@@ -258,6 +275,10 @@ checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "programas"
+version = "0.2.0"
 
 [[package]]
 name = "ptr_meta"
@@ -528,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fatfs",
  "gpt",

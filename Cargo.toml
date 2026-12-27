@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/base", "crates/abi", "loader", "kernel", "xtask"]
+members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "loader", "kernel", "programas", "xtask"]
 # Só o que roda no computador de desenvolvimento entra no `cargo test`/`cargo build` padrão.
-default-members = ["crates/base", "crates/abi", "xtask"]
+default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 

@@ -1,6 +1,7 @@
 //! Saída de texto na tela e na porta serial.
 
 use crate::arch::serial;
+use crate::print;
 use crate::sync::Lock;
 use alloc::vec::Vec;
 use base::bootinfo::{Framebuffer, PixelOrder};
@@ -106,12 +107,19 @@ impl Screen {
     fn put(&mut self, ch: char) {
         match ch {
             '\n' => self.newline(),
+            '\r' => self.x = 0,
+            '\t' => {
+                for _ in 0..8 - self.x % 8 {
+                    self.put(' ');
+                }
+            }
             '\u{8}' => {
                 if self.x > 0 {
                     self.x -= 1;
                     self.draw(self.x, self.y, BLANK);
                 }
             }
+            c if c.is_control() => {}
             _ => {
                 if self.x == self.cols {
                     self.newline();
@@ -131,6 +139,18 @@ pub fn init(fb: &Framebuffer) {
 pub fn set_color(color: u32) {
     if let Some(s) = SCREEN.lock().as_mut() {
         s.color = color;
+    }
+}
+
+/// (linhas, colunas)
+pub fn size() -> (u16, u16) {
+    SCREEN.lock().as_ref().map_or((25, 80), |s| (s.rows as u16, s.cols as u16))
+}
+
+/// Escreve bytes de um programa, trocando o que não for UTF-8 válido.
+pub fn write_bytes(data: &[u8]) {
+    for part in data.utf8_chunks() {
+        print!("{}{}", part.valid(), if part.invalid().is_empty() { "" } else { "\u{fffd}" });
     }
 }
 
@@ -170,6 +190,15 @@ pub fn print(args: fmt::Arguments) {
     let _ = Out.write_fmt(args);
 }
 
+/// Só na porta serial: detalhes para diagnóstico.
+pub fn log(args: fmt::Arguments) {
+    let _ = serial::PORT.lock().write_fmt(args);
+}
+
+#[macro_export]
+macro_rules! log {
+    ($($t:tt)*) => { $crate::console::log(format_args!("[kernel] {}\n", format_args!($($t)*))) };
+}
 #[macro_export]
 macro_rules! print {
     ($($t:tt)*) => { $crate::console::print(format_args!($($t)*)) };

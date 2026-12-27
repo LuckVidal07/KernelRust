@@ -2,7 +2,7 @@
 
 use super::gdt::{self, TablePointer};
 use super::{cpu, input, pic, timer};
-use crate::println;
+use crate::{println, process};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +72,8 @@ trap_common:
     cld
     movq %rsp, %rdi
     call {handler}
+.global trap_return
+trap_return:
     popq %r15
     popq %r14
     popq %r13
@@ -89,13 +91,153 @@ trap_common:
     popq %rax
     addq $16, %rsp
     iretq
+
+// Entrada de `syscall`: o processador não troca a pilha nem empilha nada. Montamos
+// o mesmo quadro de uma interrupção e saímos por `iretq`. É mais lento que `sysretq`,
+// que tem uma falha conhecida com endereços de retorno não canônicos.
+// As duas variáveis são globais porque há um só núcleo.
+.balign 16
+.global syscall_entry
+syscall_entry:
+    movq %rsp, {user_rsp}(%rip)
+    movq {kernel_rsp}(%rip), %rsp
+    pushq ${user_data}
+    pushq {user_rsp}(%rip)
+    pushq %r11
+    pushq ${user_code}
+    pushq %rcx
+    pushq $0
+    pushq $256
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rdi
+    call {syscall}
+    jmp trap_return
+
+// switch_stacks(salvar_em: *mut u64, nova: u64)
+.balign 16
+.global switch_stacks
+switch_stacks:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
 "#,
     handler = sym handle,
+    syscall = sym crate::process::syscall,
+    user_rsp = sym USER_RSP,
+    kernel_rsp = sym KERNEL_RSP,
+    user_data = const gdt::USER_DATA,
+    user_code = const gdt::USER_CODE,
     options(att_syntax)
 );
 
 unsafe extern "C" {
     static trap_stubs: [[u8; 16]; 256];
+    fn trap_return();
+    fn syscall_entry();
+    fn switch_stacks(save: *mut u64, next: u64);
+}
+
+static USER_RSP: AtomicU64 = AtomicU64::new(0);
+static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
+
+impl Frame {
+    pub fn user_mode(&self) -> bool {
+        self.cs & 3 == 3
+    }
+    pub fn syscall_regs(&self) -> abi::SyscallRegs {
+        abi::SyscallRegs {
+            rax: self.rax,
+            rdi: self.rdi,
+            rsi: self.rsi,
+            rdx: self.rdx,
+            r10: self.r10,
+            r8: self.r8,
+            r9: self.r9,
+            rsp: self.rsp,
+        }
+    }
+    pub fn set_result(&mut self, v: u64) {
+        self.rax = v;
+    }
+}
+
+/// Prepara uma pilha de kernel nova para que a primeira troca para ela entre no
+/// programa em `entry`. Devolve o valor inicial de RSP.
+///
+/// # Safety
+/// `top` deve ser o topo de uma pilha gravável e sem uso.
+pub unsafe fn prepare_stack(top: u64, entry: u64, stack: u64) -> u64 {
+    let frame = Frame {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rbp: 0,
+        rdi: 0,
+        rsi: 0,
+        rdx: 0,
+        rcx: 0,
+        rbx: 0,
+        rax: 0,
+        vector: 0,
+        error: 0,
+        rip: entry,
+        cs: gdt::USER_CODE.into(),
+        rflags: 0x202, // só interrupções ligadas
+        rsp: stack,
+        ss: gdt::USER_DATA.into(),
+    };
+    let at = top - size_of::<Frame>() as u64;
+    // Seis registradores zerados e o endereço de retorno de `switch_stacks`.
+    let rsp = at - 7 * 8;
+    // SAFETY: garantido por quem chama.
+    unsafe {
+        (at as *mut Frame).write(frame);
+        (rsp as *mut [u64; 7]).write([0, 0, 0, 0, 0, 0, trap_return as *const () as u64]);
+    }
+    rsp
+}
+
+/// Troca de pilha de kernel. Volta quando alguém trocar de novo para esta.
+///
+/// # Safety
+/// Interrupções desligadas; `next` salvo por esta função ou por `prepare_stack`;
+/// `top` é o topo da pilha de `next`.
+pub unsafe fn switch(save: *mut u64, next: u64, top: u64) {
+    KERNEL_RSP.store(top, Ordering::Relaxed);
+    gdt::set_kernel_stack(top);
+    // SAFETY: garantido por quem chama.
+    unsafe { switch_stacks(save, next) }
 }
 
 struct Idt(UnsafeCell<[[u64; 2]; 256]>);
@@ -126,6 +268,7 @@ pub fn init() {
         let ptr = TablePointer { limit: size_of_val(idt) as u16 - 1, base: idt.as_ptr() as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }
+    cpu::enable_syscall(syscall_entry as *const () as u64);
 }
 
 /// Onde retomar se um acesso feito de propósito falhar; zero = nenhum.
@@ -138,6 +281,11 @@ pub fn breakpoints() -> u64 {
 
 extern "sysv64" fn handle(f: &mut Frame) {
     cpu::clear_ac();
+    // Falhas de um programa encerram só o programa. NMI, falha dupla e erro de
+    // hardware nunca são culpa dele.
+    if f.user_mode() && f.vector < 32 && !matches!(f.vector, 2 | 8 | 18) {
+        process::fault(f.vector, f.error, f.rip, cpu::cr2());
+    }
     match f.vector {
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
@@ -162,6 +310,12 @@ extern "sysv64" fn handle(f: &mut Frame) {
                 _ => {}
             }
             pic::acknowledge(irq);
+            if f.user_mode() {
+                if irq == 0 {
+                    process::yield_now();
+                }
+                process::exit_if_killed();
+            }
         }
         // Vetor espúrio do APIC local (0xff): não pede confirmação.
         _ => {}

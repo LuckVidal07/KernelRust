@@ -1,9 +1,13 @@
-//! Ponto de encaixe das duas camadas de compatibilidade.
+//! Contrato entre o kernel e as duas camadas de compatibilidade.
 //!
-//! Nada aqui executa programas ainda. Este crate fixa apenas o contrato: o
-//! kernel oferece serviços neutros, e cada camada traduz a sua interface para
-//! eles. Nenhuma das duas é construída sobre a outra.
+//! O kernel oferece serviços neutros (`Memory` e `Services`), e cada camada traduz
+//! a sua interface para eles. Nenhuma das duas é construída sobre a outra, e
+//! nenhuma toca o hardware, o que permite testá-las fora do kernel.
 #![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
 
 /// A quem um processo pertence. Definida ao carregar o executável e imutável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +24,6 @@ pub enum Machine {
 }
 
 /// Registradores no momento da instrução `syscall`.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyscallRegs {
     pub rax: u64,
@@ -34,47 +37,109 @@ pub struct SyscallRegs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyscallResult {
+pub struct Prot {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+impl Prot {
+    pub const NONE: Self = Self { read: false, write: false, exec: false };
+    pub const RW: Self = Self { read: true, write: true, exec: false };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemError {
+    /// Endereço fora da área de usuário, desalinhado ou sem mapeamento.
+    BadAddress,
+    Overlap,
+    OutOfMemory,
+    /// Gravável e executável ao mesmo tempo.
+    WritableCode,
+}
+
+/// Espaço de endereços de um processo. Endereços e tamanhos vêm do programa e
+/// não são confiáveis: a implementação confere todos.
+pub trait Memory {
+    /// Mapeia páginas zeradas em um endereço exato, sem substituir nada.
+    fn map(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError>;
+    /// Mapeia páginas zeradas onde houver espaço.
+    fn map_anywhere(&mut self, len: u64, prot: Prot) -> Result<u64, MemError>;
+    fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError>;
+    fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError>;
+    /// Lê com as permissões do programa.
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemError>;
+    /// Grava com as permissões do programa.
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemError>;
+}
+
+/// O que o kernel oferece a um processo durante uma chamada de sistema.
+pub trait Services {
+    fn memory(&mut self) -> &mut dyn Memory;
+    fn pid(&self) -> u32;
+    fn console_write(&mut self, data: &[u8]);
+    /// Espera uma linha digitada. Zero bytes se o processo foi interrompido.
+    fn console_read(&mut self, buf: &mut [u8]) -> usize;
+    /// (linhas, colunas)
+    fn console_size(&self) -> (u16, u16);
+    /// Tempo desde o início do kernel.
+    fn uptime_ns(&self) -> u64;
+    /// Segundos desde 1970 no início do kernel.
+    fn boot_time(&self) -> u64;
+    fn sleep_ns(&mut self, ns: u64);
+    fn yield_now(&mut self);
+    /// Bytes imprevisíveis; `false` se o processador não tiver fonte adequada.
+    fn random(&mut self, buf: &mut [u8]) -> bool;
+    /// Base do segmento FS, usada para dados locais de thread.
+    fn set_tls(&mut self, addr: u64) -> bool;
+    fn log_unknown(&mut self, number: u64);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
     /// Valor a devolver em RAX, já no formato da camada (NTSTATUS ou -errno).
     Return(u64),
-    NotImplemented,
+    Exit(i32),
 }
+
+/// Estado que a camada guarda para cada processo.
+pub trait Process: Send {
+    fn syscall(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
+}
+
+pub struct Program {
+    pub entry: u64,
+    pub stack: u64,
+    pub process: Box<dyn Process>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    Unsupported,
+    /// Precisa de bibliotecas compartilhadas.
+    Dynamic,
+    Malformed,
+    Memory(MemError),
+}
+
+impl From<MemError> for LoadError {
+    fn from(e: MemError) -> Self {
+        Self::Memory(e)
+    }
+}
+
+/// Fonte de aleatoriedade, com o mesmo contrato de `Services::random`.
+pub type Random<'a> = &'a mut dyn FnMut(&mut [u8]) -> bool;
 
 /// Implementado por cada camada.
 pub trait Subsystem: Sync {
     fn personality(&self) -> Personality;
     fn name(&self) -> &'static str;
-    fn syscall(&self, regs: &mut SyscallRegs) -> SyscallResult;
+    /// Já consegue executar programas?
+    fn ready(&self) -> bool;
+    /// Prepara `memory`, um espaço vazio, para executar `image`.
+    fn load(&self, image: &[u8], args: &[&str], memory: &mut dyn Memory, random: Random) -> Result<Program, LoadError>;
 }
-
-struct NtStub;
-struct LinuxStub;
-
-impl Subsystem for NtStub {
-    fn personality(&self) -> Personality {
-        Personality::Nt
-    }
-    fn name(&self) -> &'static str {
-        "NT/Win32"
-    }
-    fn syscall(&self, _: &mut SyscallRegs) -> SyscallResult {
-        SyscallResult::NotImplemented
-    }
-}
-
-impl Subsystem for LinuxStub {
-    fn personality(&self) -> Personality {
-        Personality::Linux
-    }
-    fn name(&self) -> &'static str {
-        "Linux"
-    }
-    fn syscall(&self, _: &mut SyscallRegs) -> SyscallResult {
-        SyscallResult::NotImplemented
-    }
-}
-
-pub static SUBSYSTEMS: [&dyn Subsystem; 2] = [&NtStub, &LinuxStub];
 
 /// Descobre, pelo cabeçalho, qual camada deve receber um executável.
 pub fn identify(image: &[u8]) -> Option<(Personality, Machine)> {

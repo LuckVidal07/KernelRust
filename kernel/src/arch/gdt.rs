@@ -7,7 +7,9 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 
 pub const KERNEL_CODE: u16 = 0x08;
-const KERNEL_DATA: u16 = 0x10;
+pub const KERNEL_DATA: u16 = 0x10;
+pub const USER_DATA: u16 = 0x18 | 3;
+pub const USER_CODE: u16 = 0x20 | 3;
 const TSS: u16 = 0x28;
 
 /// Pilhas separadas (IST) para falhas em que a pilha atual pode estar ruim.
@@ -61,6 +63,13 @@ static GDT: Global<[u64; 7]> = Global(UnsafeCell::new([
 pub struct TablePointer {
     pub limit: u16,
     pub base: u64,
+}
+
+/// Pilha que o processador usa ao entrar no kernel vindo de um programa.
+pub fn set_kernel_stack(top: u64) {
+    // SAFETY: chamado com interrupções desligadas; o processador só lê este campo
+    // na próxima entrada.
+    unsafe { (&raw mut (*TSS_DATA.0.get()).rsp[0]).write_unaligned(top) }
 }
 
 pub fn init() {

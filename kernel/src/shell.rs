@@ -1,58 +1,45 @@
-//! Console interativo mínimo, para explorar o kernel enquanto não há programas.
+//! Console interativo mínimo.
 
-use crate::arch::{cpu, input, timer};
-use crate::{console, mm, print, println, selftest};
+use crate::arch::{cpu, timer};
+use crate::process::{self, SpawnError};
+use crate::{console, mm, print, println, selftest, tty};
 use alloc::string::String;
-
-const MAX_LINE: usize = 80;
+use alloc::vec::Vec;
 
 pub fn run() -> ! {
     println!("Digite \"ajuda\" para ver os comandos.");
-    let mut line = String::new();
-    prompt();
     loop {
-        let Some(c) = input::read() else {
+        console::set_color(console::ACCENT);
+        print!("fusao> ");
+        console::set_color(console::TEXT);
+        let line = tty::read_line(|| {
             cpu::wait();
-            continue;
-        };
-        match c {
-            '\n' => {
-                println!();
-                execute(line.trim());
-                line.clear();
-                prompt();
-            }
-            '\u{8}' => {
-                if line.pop().is_some() {
-                    print!("\u{8} \u{8}");
-                }
-            }
-            c if (c.is_ascii_graphic() || c == ' ') && line.len() < MAX_LINE => {
-                line.push(c);
-                print!("{c}");
-            }
-            _ => {}
-        }
+            true
+        });
+        execute(line.unwrap_or_default().trim());
     }
 }
 
-fn prompt() {
-    console::set_color(console::ACCENT);
-    print!("fusao> ");
-    console::set_color(console::TEXT);
-}
-
-fn execute(cmd: &str) {
-    match cmd {
+fn execute(line: &str) {
+    match line {
         "" => {}
         "ajuda" => {
-            println!("ajuda    esta lista");
-            println!("memoria  uso de memória");
-            println!("tempo    há quanto tempo o sistema está ligado");
-            println!("camadas  situação das camadas de compatibilidade");
-            println!("testes   repete o autoteste");
-            println!("limpar   limpa a tela");
-            println!("pane     provoca uma falha, para ver o diagnóstico");
+            println!("programas  lista os programas do disco");
+            println!("memoria    uso de memória");
+            println!("tempo      há quanto tempo o sistema está ligado");
+            println!("camadas    situação das camadas de compatibilidade");
+            println!("testes     repete o autoteste");
+            println!("limpar     limpa a tela");
+            println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
+            println!();
+            println!("Para rodar um programa, digite o nome e os argumentos: ola Lucas");
+            println!("Com \"&\", rodam ao mesmo tempo: contador A & contador B");
+            println!("Ctrl+C encerra os programas em execução.");
+        }
+        "programas" => {
+            for (name, data) in process::programs() {
+                println!("{name:12} {} KiB", data.len().div_ceil(1024));
+            }
         }
         "memoria" => {
             let s = mm::stats();
@@ -64,8 +51,13 @@ fn execute(cmd: &str) {
             println!("{}.{:02} s", t / timer::HZ, t % timer::HZ);
         }
         "camadas" => {
-            for s in abi::SUBSYSTEMS {
-                println!("{:10} prevista, ainda não executa programas", s.name());
+            for s in process::SUBSYSTEMS {
+                let state = if s.ready() {
+                    "executa programas estáticos simples"
+                } else {
+                    "prevista, ainda não executa programas"
+                };
+                println!("{:10} {state}", s.name());
             }
         }
         "testes" => {
@@ -74,6 +66,45 @@ fn execute(cmd: &str) {
         "limpar" => console::clear(),
         // SAFETY: a falha é o objetivo; o tratador para o kernel com segurança.
         "pane" => unsafe { core::ptr::without_provenance_mut::<u8>(0xdead_0000).write_volatile(1) },
-        _ => println!("Comando desconhecido: {cmd}"),
+        _ => launch(line),
+    }
+}
+
+fn launch(line: &str) {
+    let mut started: Vec<(u32, &str)> = Vec::new();
+    for cmd in line.split('&').map(str::trim).filter(|c| !c.is_empty()) {
+        match process::spawn(cmd) {
+            Ok(pid) => started.push((pid, cmd)),
+            Err(e) => println!("{cmd}: {}", describe(&e)),
+        }
+    }
+    for (pid, cmd) in started {
+        let code = process::wait(pid);
+        if code != 0 {
+            println!("{cmd}: saiu com código {code}{}", meaning(code));
+        }
+    }
+}
+
+fn describe(e: &SpawnError) -> String {
+    use abi::LoadError::*;
+    String::from(match e {
+        SpawnError::NotFound => "comando ou programa desconhecido",
+        SpawnError::UnknownFormat => "não é um programa de Windows nem de Linux",
+        SpawnError::NoMemory | SpawnError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
+        SpawnError::Load(Unsupported) => "programas de Windows ainda não são executados",
+        SpawnError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",
+        SpawnError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
+    })
+}
+
+fn meaning(code: i32) -> &'static str {
+    match code {
+        130 => " (interrompido)",
+        132 => " (instrução inválida)",
+        134 => " (abortou)",
+        136 => " (erro aritmético)",
+        139 => " (acesso inválido à memória)",
+        _ => "",
     }
 }

@@ -102,6 +102,71 @@ impl<P: Phys> Mapper<P> {
         (e & PRESENT != 0).then_some(e & ADDR)
     }
 
+    /// Troca os bits de permissão de uma página de 4 KiB já mapeada.
+    pub fn protect(&mut self, virt: u64, flags: u64) -> bool {
+        let mut table = self.root;
+        for level in (1..4).rev() {
+            let e = *self.entry(table, index(virt, level));
+            if e & PRESENT == 0 || e & HUGE != 0 {
+                return false;
+            }
+            table = e & ADDR;
+        }
+        let e = self.entry(table, index(virt, 0));
+        if *e & PRESENT == 0 {
+            return false;
+        }
+        *e = *e & ADDR | flags | PRESENT;
+        true
+    }
+
+    /// Primeira página mapeada em `from..end`, pulando de uma vez as regiões vazias.
+    pub fn next_mapped(&mut self, from: u64, end: u64) -> Option<u64> {
+        let mut virt = from & !(PAGE - 1);
+        'search: while virt < end {
+            let mut table = self.root;
+            for level in (0..4).rev() {
+                let e = *self.entry(table, index(virt, level));
+                if e & PRESENT == 0 {
+                    let size = PAGE << (9 * level);
+                    virt = (virt & !(size - 1)).checked_add(size)?;
+                    continue 'search;
+                }
+                if level == 0 || e & HUGE != 0 {
+                    return Some(virt);
+                }
+                table = e & ADDR;
+            }
+        }
+        None
+    }
+
+    /// Desfaz a metade baixa inteira, entregando a `free` cada quadro de dados e
+    /// de tabela. Só vale para espaços de processo, que não usam páginas de 2 MiB.
+    pub fn clear_low_half(&mut self, free: &mut impl FnMut(u64)) {
+        for i in 0..256 {
+            let e = core::mem::take(self.entry(self.root, i));
+            if e & PRESENT != 0 {
+                self.clear_table(e & ADDR, 2, free);
+            }
+        }
+    }
+
+    fn clear_table(&mut self, table: u64, level: u32, free: &mut impl FnMut(u64)) {
+        for i in 0..512 {
+            let e = *self.entry(table, i);
+            if e & PRESENT == 0 {
+                continue;
+            }
+            if level == 0 {
+                free(e & ADDR);
+            } else {
+                self.clear_table(e & ADDR, level - 1, free);
+            }
+        }
+        free(table);
+    }
+
     /// Endereço físico e bits da entrada final que cobre `virt`.
     pub fn lookup(&mut self, virt: u64) -> Option<(u64, u64)> {
         let mut table = self.root;
@@ -163,6 +228,29 @@ mod tests {
         assert_eq!(m.map(0x1001, 0x6000, PAGE, 0, false), Err(MapError::Misaligned));
         assert_eq!(m.unmap(0x1000), Some(0x5000));
         assert_eq!((m.unmap(0x1000), m.lookup(0x1000)), (None, None));
+    }
+
+    #[test]
+    fn walks_protects_and_clears() {
+        let mut m = mapper(20);
+        let pages = [0x1000, 0x20_0000, 0x7fff_ffff_e000];
+        for (i, v) in pages.into_iter().enumerate() {
+            m.map(v, (i as u64 + 1) << 12, PAGE, USER | WRITE, false).unwrap();
+        }
+        let (mut found, mut at) = (vec![], 0);
+        while let Some(v) = m.next_mapped(at, 0x7fff_ffff_f000) {
+            found.push(v);
+            at = v + PAGE;
+        }
+        assert_eq!(found, pages);
+        assert_eq!(m.next_mapped(0x2000, 0x20_0000), None);
+        assert!(m.protect(0x1000, USER) && !m.protect(0x3000, USER));
+        assert_eq!(m.lookup(0x1000), Some((0x1000, USER | PRESENT)));
+        let mut freed = vec![];
+        m.clear_low_half(&mut |f| freed.push(f));
+        // 3 de dados; tabelas: nível 1 (3), nível 2 (2), nível 3 (2).
+        assert_eq!(freed.len(), 10);
+        assert_eq!(m.next_mapped(0, 0x7fff_ffff_f000), None);
     }
 
     #[test]

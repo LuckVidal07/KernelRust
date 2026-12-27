@@ -3,3 +3,8 @@ xtask = "run --quiet --package xtask --"
 
 [target.x86_64-unknown-none]
 rustflags = ["-Crelocation-model=static", "-Ccode-model=kernel"]
+
+# Programas Linux estáticos, gerados sem precisar de um compilador C.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-Clink-self-contained=yes", "-Cstrip=symbols"]
