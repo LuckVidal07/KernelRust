@@ -10,7 +10,7 @@ use crate::mm::space::AddressSpace;
 use crate::mm::stack::KernelStack;
 use crate::sync::Lock;
 use crate::{console, log, mm, tty};
-use abi::{LoadError, Memory, Outcome, Process, Services, Subsystem};
+use abi::{Fault, Host, LoadError, Memory, Outcome, Process, Services, Subsystem};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,6 +46,7 @@ struct Task {
     rsp: u64,
     root: u64,
     fs_base: u64,
+    gs_base: u64,
     fpu: Box<cpu::FpuState>,
     user: Option<User>,
     /// `None` só na tarefa 0, que usa a pilha de boot.
@@ -85,6 +86,7 @@ pub fn init(info: &'static BootInfo) {
         rsp: 0,
         root: mm::kernel_root(),
         fs_base: 0,
+        gs_base: 0,
         fpu: Box::new(cpu::FpuState::new()),
         user: None,
         stack: None,
@@ -97,6 +99,11 @@ pub fn programs() -> impl Iterator<Item = (&'static str, &'static [u8])> {
         let data = unsafe { core::slice::from_raw_parts(mm::phys_to_virt(p.phys), p.size as usize) };
         (p.name(), data)
     })
+}
+
+/// Programas que o usuário pode chamar: tudo, menos as bibliotecas.
+pub fn commands() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    programs().filter(|p| !p.0.ends_with(".dll"))
 }
 
 /// Executa `f` com a tarefa atual. `f` não pode ceder a vez.
@@ -123,6 +130,7 @@ pub fn yield_now() -> bool {
             }
             new.fpu.restore();
             cpu::set_fs_base(new.fs_base);
+            cpu::set_gs_base(new.gs_base);
             // SAFETY: toda tabela copia a metade alta do kernel.
             unsafe { cpu::set_page_table_root(new.root) };
             // A tarefa 0 nunca volta ao modo usuário, então não usa este valor.
@@ -172,17 +180,21 @@ pub fn interrupt_all() {
 /// Exceção causada por um programa: encerra-o com o código que o Linux usaria.
 pub fn fault(vector: u64, error: u64, rip: u64, addr: u64) -> ! {
     let (pid, name) = current(|t| (t.pid, t.name.clone()));
-    let signal = match vector {
-        0 | 16 | 19 => 8, // SIGFPE
-        1 | 3 => 5,       // SIGTRAP
-        6 => 4,           // SIGILL
-        17 => 7,          // SIGBUS
-        _ => 11,          // SIGSEGV
+    let fault = match (vector, error) {
+        (0, _) => Fault::Divide,
+        (1 | 3, _) => Fault::Breakpoint,
+        (6, _) => Fault::IllegalInstruction,
+        (16 | 19, _) => Fault::Float,
+        (17, _) => Fault::Alignment,
+        // `int 0x29` sem permissão: o erro traz o número do vetor.
+        (13, 0x14a) => Fault::FailFast,
+        _ => Fault::Access,
     };
+    let code = current(|t| t.user.as_ref().map_or(-1, |u| u.process.fault_code(fault)));
     let addr = if vector == 14 { addr } else { 0 };
     log!("processo {pid} ({name}) encerrado: exceção {vector}, erro {error:#x}, rip {rip:#x}, endereço {addr:#x}");
     drop(name);
-    exit(128 + signal)
+    exit(code)
 }
 
 #[derive(Debug, PartialEq)]
@@ -197,13 +209,13 @@ pub enum SpawnError {
 pub fn spawn(line: &str) -> Result<u32, SpawnError> {
     let args: Vec<&str> = line.split_whitespace().collect();
     let name = *args.first().ok_or(SpawnError::NotFound)?;
-    let image = programs().find(|p| p.0 == name).ok_or(SpawnError::NotFound)?.1;
+    let image = programs().find(|p| p.0.eq_ignore_ascii_case(name)).ok_or(SpawnError::NotFound)?.1;
     let (personality, _) = abi::identify(image).ok_or(SpawnError::UnknownFormat)?;
     let subsystem = SUBSYSTEMS.iter().find(|s| s.personality() == personality).ok_or(SpawnError::UnknownFormat)?;
 
     let mut space = AddressSpace::new().ok_or(SpawnError::NoMemory)?;
-    let program = subsystem.load(image, &args, &mut space, &mut cpu::random).map_err(SpawnError::Load)?;
-    assert!(program.entry < USER_TOP && program.stack < USER_TOP);
+    let program = subsystem.load(image, &args, &mut space, &mut Boot).map_err(SpawnError::Load)?;
+    assert!(program.entry < USER_TOP && program.stack < USER_TOP && program.gs_base < USER_TOP);
     let stack = KernelStack::new().ok_or(SpawnError::NoMemory)?;
     // SAFETY: pilha recém-criada.
     let rsp = unsafe { trap::prepare_stack(stack.top(), program.entry, program.stack) };
@@ -219,6 +231,7 @@ pub fn spawn(line: &str) -> Result<u32, SpawnError> {
         rsp,
         root: space.root(),
         fs_base: 0,
+        gs_base: program.gs_base,
         fpu: Box::new(cpu::FpuState::new()),
         user: Some(User { space, process: program.process }),
         stack: Some(stack),
@@ -286,6 +299,27 @@ pub extern "sysv64" fn syscall(f: &mut trap::Frame) {
     exit_if_killed();
 }
 
+/// Serviços disponíveis também antes de o processo existir.
+struct Boot;
+
+impl Host for Boot {
+    fn random(&mut self, buf: &mut [u8]) -> bool {
+        cpu::random(buf)
+    }
+    fn file(&self, name: &str) -> Option<&'static [u8]> {
+        programs().find(|p| p.0.eq_ignore_ascii_case(name)).map(|p| p.1)
+    }
+}
+
+impl Host for Sys<'_> {
+    fn random(&mut self, buf: &mut [u8]) -> bool {
+        Boot.random(buf)
+    }
+    fn file(&self, name: &str) -> Option<&'static [u8]> {
+        Boot.file(name)
+    }
+}
+
 struct Sys<'a> {
     space: &'a mut AddressSpace,
 }
@@ -320,9 +354,6 @@ impl Services for Sys<'_> {
     }
     fn yield_now(&mut self) {
         yield_now();
-    }
-    fn random(&mut self, buf: &mut [u8]) -> bool {
-        cpu::random(buf)
     }
     fn set_tls(&mut self, addr: u64) -> bool {
         let ok = addr < USER_TOP;

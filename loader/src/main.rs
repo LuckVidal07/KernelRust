@@ -20,7 +20,7 @@ use uefi::proto::loaded_image::LoadedImage;
 use uefi::table::cfg::ConfigTableEntry;
 
 const KERNEL_PATH: &uefi::CStr16 = cstr16!("\\fusao\\kernel.elf");
-const PROGRAMS_PATH: &uefi::CStr16 = cstr16!("\\fusao\\programas");
+const PROGRAM_PATHS: [&uefi::CStr16; 2] = [cstr16!("\\fusao\\sistema"), cstr16!("\\fusao\\programas")];
 const CMDLINE_PATH: &uefi::CStr16 = cstr16!("\\fusao\\cmdline.txt");
 
 /// O firmware mantém memória física e virtual iguais.
@@ -97,20 +97,22 @@ fn framebuffer(m: &mut Mapper<Identity>) -> Framebuffer {
     fb
 }
 
-/// Lê todos os arquivos de `fusao/programas`.
+/// Lê as DLLs do sistema e os programas.
 fn read_programs(fs: &mut uefi::fs::FileSystem) -> Vec<(String, Vec<u8>)> {
-    let Ok(dir) = fs.read_dir(PROGRAMS_PATH) else { return Vec::new() };
-    let names: Vec<_> =
-        dir.flatten().filter(|f| f.is_regular_file()).map(|f| uefi::CString16::from(f.file_name())).collect();
     let mut out = Vec::new();
-    for name in names {
-        let mut path = uefi::CString16::from(PROGRAMS_PATH);
-        path.push_str(cstr16!("\\"));
-        path.push_str(&name);
-        let text = name.to_string();
-        match fs.read(path.as_ref()) {
-            Ok(data) if text.len() <= MAX_NAME && !data.is_empty() => out.push((text, data)),
-            _ => uefi::println!("Fusao: programa ignorado: {text}"),
+    for folder in PROGRAM_PATHS {
+        let Ok(dir) = fs.read_dir(folder) else { continue };
+        let names: Vec<_> =
+            dir.flatten().filter(|f| f.is_regular_file()).map(|f| uefi::CString16::from(f.file_name())).collect();
+        for name in names {
+            let mut path = uefi::CString16::from(folder);
+            path.push_str(cstr16!("\\"));
+            path.push_str(&name);
+            let text = name.to_string();
+            match fs.read(path.as_ref()) {
+                Ok(data) if text.len() <= MAX_NAME && !data.is_empty() => out.push((text, data)),
+                _ => uefi::println!("Fusao: programa ignorado: {text}"),
+            }
         }
     }
     out

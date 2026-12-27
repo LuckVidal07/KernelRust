@@ -1,12 +1,14 @@
-//! Kernel de mentira para testar a camada no computador de desenvolvimento.
+//! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
-use abi::{MemError, Memory, Prot, Services};
+use crate::{Host, MemError, Memory, Prot, Services};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct Fake {
     pages: BTreeMap<u64, (Prot, Vec<u8>)>,
+    next: u64,
+    pub files: Vec<(&'static str, &'static [u8])>,
     pub output: Vec<u8>,
     pub unknown: Vec<u64>,
 }
@@ -29,12 +31,19 @@ impl Memory for Fake {
         self.pages.extend(r.map(|p| (p, (prot, vec![0; PAGE as usize]))));
         Ok(())
     }
-    fn map_anywhere(&mut self, len: u64, prot: Prot) -> Result<u64, MemError> {
+    fn reserve(&mut self, len: u64) -> Result<u64, MemError> {
         if len > 1 << 30 {
             return Err(MemError::OutOfMemory);
         }
-        let at = self.pages.keys().last().map_or(USER_MIN, |p| (p + 2) * PAGE);
-        self.map(at, len, prot).map(|()| at)
+        let at = self.next.max(1 << 32);
+        self.next = at + len + PAGE;
+        Ok(at)
+    }
+    fn is_free(&mut self, addr: u64, len: u64) -> bool {
+        self.pages.range(addr / PAGE..(addr + len).div_ceil(PAGE)).next().is_none()
+    }
+    fn query(&mut self, addr: u64) -> Option<Prot> {
+        self.pages.get(&(addr / PAGE)).map(|p| p.0)
     }
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
         let r = range(addr, len)?;
@@ -42,6 +51,9 @@ impl Memory for Fake {
         Ok(())
     }
     fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError> {
+        if prot.write && prot.exec {
+            return Err(MemError::WritableCode);
+        }
         for p in range(addr, len)? {
             self.pages.get_mut(&p).ok_or(MemError::BadAddress)?.0 = prot;
         }
@@ -71,6 +83,15 @@ impl Memory for Fake {
     }
 }
 
+impl Host for Fake {
+    fn random(&mut self, _: &mut [u8]) -> bool {
+        false
+    }
+    fn file(&self, name: &str) -> Option<&'static [u8]> {
+        self.files.iter().find(|f| f.0.eq_ignore_ascii_case(name)).map(|f| f.1)
+    }
+}
+
 impl Services for Fake {
     fn memory(&mut self) -> &mut dyn Memory {
         self
@@ -95,9 +116,6 @@ impl Services for Fake {
     }
     fn sleep_ns(&mut self, _: u64) {}
     fn yield_now(&mut self) {}
-    fn random(&mut self, _: &mut [u8]) -> bool {
-        false
-    }
     fn set_tls(&mut self, _: u64) -> bool {
         true
     }

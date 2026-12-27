@@ -4,7 +4,10 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.2.0"
+version = "0.3.0"
+dependencies = [
+ "base",
+]
 
 [[package]]
 name = "android_system_properties"
@@ -16,6 +19,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apoio"
+version = "0.3.0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23,7 +30,14 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "bcryptprimitives"
+version = "0.3.0"
+dependencies = [
+ "apoio",
+]
 
 [[package]]
 name = "bit_field"
@@ -208,13 +222,21 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
  "base",
  "linux",
  "nt",
  "spleen-font",
+]
+
+[[package]]
+name = "kernel32"
+version = "0.3.0"
+dependencies = [
+ "apoio",
+ "ntabi",
 ]
 
 [[package]]
@@ -225,7 +247,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
  "base",
@@ -233,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "loader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base",
  "uefi",
@@ -246,10 +268,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "msvcrt"
+version = "0.3.0"
+dependencies = [
+ "apoio",
+]
+
+[[package]]
 name = "nt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
+ "base",
+ "ntabi",
+]
+
+[[package]]
+name = "ntabi"
+version = "0.3.0"
+
+[[package]]
+name = "ntdll"
+version = "0.3.0"
+dependencies = [
+ "apoio",
+ "base",
+ "ntabi",
 ]
 
 [[package]]
@@ -278,7 +322,14 @@ dependencies = [
 
 [[package]]
 name = "programas"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "programas-windows"
+version = "0.3.0"
+dependencies = [
+ "apoio",
+]
 
 [[package]]
 name = "ptr_meta"
@@ -549,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fatfs",
  "gpt",

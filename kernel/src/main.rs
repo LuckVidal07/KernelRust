@@ -43,7 +43,7 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     println!("ACPI       {}", if info.rsdp != 0 { "tabela encontrada" } else { "ausente" });
 
     process::init(info);
-    println!("Programas  {} no disco", process::programs().count());
+    println!("Programas  {} no disco", process::commands().count());
 
     arch::start_interrupts();
     println!("Relógio    {} Hz, interrupções ligadas", arch::timer::HZ);

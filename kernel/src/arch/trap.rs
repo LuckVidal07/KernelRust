@@ -257,11 +257,12 @@ pub fn init() {
                 18 => gdt::IST_MACHINE_CHECK,
                 _ => 0,
             };
-            // Porta de interrupção presente, acessível só pelo anel 0.
+            // Porta de interrupção presente. Só `int3` pode ser usada por programas.
+            let gate = if v == 3 { 0xee } else { 0x8e };
             e[0] = (h & 0xffff)
                 | u64::from(gdt::KERNEL_CODE) << 16
                 | u64::from(ist) << 32
-                | 0x8e << 40
+                | gate << 40
                 | (h >> 16 & 0xffff) << 48;
             e[1] = h >> 32;
         }

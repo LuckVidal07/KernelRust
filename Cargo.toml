@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "loader", "kernel", "programas", "xtask"]
+members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "loader", "kernel", "programas", "windows/apoio", "windows/ntdll", "windows/kernel32", "windows/msvcrt", "windows/bcryptprimitives", "windows/programas", "xtask"]
 # Só o que roda no computador de desenvolvimento entra no `cargo test`/`cargo build` padrão.
-default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "xtask"]
+default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "xtask"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 

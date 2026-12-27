@@ -1,7 +1,7 @@
 //! Chamadas de sistema. Os números e formatos são os do Linux x86_64.
 
 use crate::load::STACK_SIZE;
-use abi::{MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
+use abi::{Fault as Trap, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
 use base::layout::{PAGE, USER_TOP, align_up};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +312,16 @@ impl LinuxProcess {
 }
 
 impl Process for LinuxProcess {
+    fn fault_code(&self, fault: Trap) -> i32 {
+        128 + match fault {
+            Trap::IllegalInstruction => 4,
+            Trap::Breakpoint => 5,
+            Trap::Alignment => 7,
+            Trap::Divide | Trap::Float => 8,
+            Trap::Access | Trap::FailFast => 11,
+        }
+    }
+
     fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
         match r.rax {
             60 | 231 => return Outcome::Exit((r.rdi & 0xff) as i32),
@@ -453,7 +463,7 @@ fn getrandom(addr: u64, len: u64, sys: &mut dyn Services) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Fake;
+    use abi::testing::Fake;
 
     fn call(p: &mut LinuxProcess, sys: &mut Fake, n: u64, a: [u64; 4]) -> i64 {
         let r = SyscallRegs { rax: n, rdi: a[0], rsi: a[1], rdx: a[2], r10: a[3], ..Default::default() };

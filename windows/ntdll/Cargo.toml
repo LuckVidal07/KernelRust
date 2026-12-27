@@ -1,0 +1,18 @@
+[package]
+name = "ntdll"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doc = false
+
+[dependencies]
+apoio = { path = "../apoio" }
+base = { path = "../../crates/base" }
+ntabi = { path = "../../crates/ntabi" }

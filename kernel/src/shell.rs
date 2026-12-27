@@ -32,12 +32,12 @@ fn execute(line: &str) {
             println!("limpar     limpa a tela");
             println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
             println!();
-            println!("Para rodar um programa, digite o nome e os argumentos: ola Lucas");
+            println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Lucas");
             println!("Com \"&\", rodam ao mesmo tempo: contador A & contador B");
             println!("Ctrl+C encerra os programas em execução.");
         }
         "programas" => {
-            for (name, data) in process::programs() {
+            for (name, data) in process::commands() {
                 println!("{name:12} {} KiB", data.len().div_ceil(1024));
             }
         }
@@ -53,7 +53,7 @@ fn execute(line: &str) {
         "camadas" => {
             for s in process::SUBSYSTEMS {
                 let state = if s.ready() {
-                    "executa programas estáticos simples"
+                    "executa programas simples de console"
                 } else {
                     "prevista, ainda não executa programas"
                 };
@@ -81,7 +81,12 @@ fn launch(line: &str) {
     for (pid, cmd) in started {
         let code = process::wait(pid);
         if code != 0 {
-            println!("{cmd}: saiu com código {code}{}", meaning(code));
+            // Códigos de erro do Windows são tradicionalmente escritos em hexadecimal.
+            if code < 0 {
+                println!("{cmd}: saiu com código {code:#x}{}", meaning(code));
+            } else {
+                println!("{cmd}: saiu com código {code}{}", meaning(code));
+            }
         }
     }
 }
@@ -92,14 +97,21 @@ fn describe(e: &SpawnError) -> String {
         SpawnError::NotFound => "comando ou programa desconhecido",
         SpawnError::UnknownFormat => "não é um programa de Windows nem de Linux",
         SpawnError::NoMemory | SpawnError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
-        SpawnError::Load(Unsupported) => "programas de Windows ainda não são executados",
+        SpawnError::Load(Unsupported) => "só há suporte a programas de 64 bits",
         SpawnError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",
+        SpawnError::Load(Graphical) => "programa com janelas, ainda sem suporte",
+        SpawnError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
         SpawnError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
     })
 }
 
 fn meaning(code: i32) -> &'static str {
-    match code {
+    match code as u32 {
+        0xc000_0005 => " (acesso inválido à memória)",
+        0xc000_001d => " (instrução inválida)",
+        0xc000_0094 => " (divisão por zero)",
+        0xc000_0139 => " (função ausente)",
+        0xc000_0409 => " (abortou)",
         130 => " (interrompido)",
         132 => " (instrução inválida)",
         134 => " (abortou)",

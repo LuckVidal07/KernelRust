@@ -1,0 +1,11 @@
+[package]
+name = "programas-windows"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apoio = { path = "../apoio" }

@@ -1,5 +1,5 @@
 use crate::syscall::LinuxProcess;
-use abi::{LoadError, MemError, Memory, Program, Prot, Random};
+use abi::{Host, LoadError, MemError, Memory, Program, Prot};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use base::elf::{Elf, PH_SIZE};
@@ -14,14 +14,14 @@ const SHUFFLE_PAGES: u64 = 1 << 16;
 
 const ENV: &[&str] = &["PATH=/", "HOME=/", "TERM=dumb", "LANG=C.UTF-8"];
 
-pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, random: Random) -> Result<Program, LoadError> {
+pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, host: &mut dyn Host) -> Result<Program, LoadError> {
     let elf = Elf::parse(image).map_err(|_| LoadError::Malformed)?;
     if elf.is_dynamic() {
         return Err(LoadError::Dynamic);
     }
     let mut shuffle = || {
         let mut b = [0; 8];
-        if random(&mut b) { u64::from_le_bytes(b) % SHUFFLE_PAGES * PAGE } else { 0 }
+        if host.random(&mut b) { u64::from_le_bytes(b) % SHUFFLE_PAGES * PAGE } else { 0 }
     };
     let base = if elf.relocatable { PIE_BASE + shuffle() } else { 0 };
     let (heap_gap, stack_gap) = (shuffle(), shuffle());
@@ -46,7 +46,7 @@ pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, random: Random) -
     let top = STACK_TOP - stack_gap;
     mem.map(top - STACK_SIZE, STACK_SIZE, Prot::RW)?;
     let mut seed = [0; 16];
-    random(&mut seed);
+    host.random(&mut seed);
     let auxv = [
         (3, elf.headers_vaddr().map_or(0, |v| base + v)), // AT_PHDR
         (4, PH_SIZE),                                     // AT_PHENT
@@ -62,7 +62,7 @@ pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, random: Random) -
     ];
     let (stack, block) = initial_stack(top, args, ENV, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
     mem.write(stack, &block)?;
-    Ok(Program { entry, stack, process: Box::new(LinuxProcess::new(end + PAGE + heap_gap)) })
+    Ok(Program { entry, stack, gs_base: 0, process: Box::new(LinuxProcess::new(end + PAGE + heap_gap)) })
 }
 
 /// Monta o conteúdo inicial da pilha definido pela ABI System V: argc, argv,

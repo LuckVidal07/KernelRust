@@ -144,6 +144,7 @@ const STAR: u32 = 0xc000_0081;
 const LSTAR: u32 = 0xc000_0082;
 const SFMASK: u32 = 0xc000_0084;
 const FS_BASE: u32 = 0xc000_0100;
+const GS_BASE: u32 = 0xc000_0101;
 
 /// Liga a instrução `syscall`, com entrada em `entry`.
 pub fn enable_syscall(entry: u64) {
@@ -162,6 +163,13 @@ pub fn set_fs_base(base: u64) {
     assert!(base < base::layout::USER_TOP);
     // SAFETY: endereço canônico; o kernel não usa FS.
     unsafe { wrmsr(FS_BASE, base) }
+}
+
+/// Como `set_fs_base`, para GS.
+pub fn set_gs_base(base: u64) {
+    assert!(base < base::layout::USER_TOP);
+    // SAFETY: endereço canônico; o kernel não usa GS.
+    unsafe { wrmsr(GS_BASE, base) }
 }
 
 /// # Safety

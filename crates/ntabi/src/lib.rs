@@ -1,0 +1,135 @@
+//! Fronteira entre a nossa `ntdll.dll` e o kernel: números de chamada, códigos e
+//! estruturas. Os nomes, códigos NTSTATUS e deslocamentos do TEB e do PEB são os
+//! publicados pela Microsoft e pelo projeto Wine. Os números de chamada são nossos:
+//! no Windows eles mudam entre versões, e os programas usam as DLLs, não os números.
+#![no_std]
+
+/// Convenção: número em RAX; argumentos em R10, RDX, R8, R9 e depois na pilha, a
+/// partir de RSP+0x28 no momento de `syscall`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    TerminateProcess = 0,
+    WriteFile,
+    ReadFile,
+    AllocateVirtualMemory,
+    FreeVirtualMemory,
+    ProtectVirtualMemory,
+    QueryVirtualMemory,
+    DelayExecution,
+    YieldExecution,
+    QuerySystemTime,
+    QueryPerformanceCounter,
+    /// Próprias do Fusao, sem equivalente no Windows.
+    MapImage,
+    Random,
+    ConsoleSize,
+}
+
+impl Call {
+    pub const ALL: [Self; 14] = [
+        Self::TerminateProcess,
+        Self::WriteFile,
+        Self::ReadFile,
+        Self::AllocateVirtualMemory,
+        Self::FreeVirtualMemory,
+        Self::ProtectVirtualMemory,
+        Self::QueryVirtualMemory,
+        Self::DelayExecution,
+        Self::YieldExecution,
+        Self::QuerySystemTime,
+        Self::QueryPerformanceCounter,
+        Self::MapImage,
+        Self::Random,
+        Self::ConsoleSize,
+    ];
+}
+
+pub mod status {
+    pub const SUCCESS: u32 = 0;
+    pub const BREAKPOINT: u32 = 0x8000_0003;
+    pub const DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+    pub const NOT_IMPLEMENTED: u32 = 0xc000_0002;
+    pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
+    pub const INVALID_HANDLE: u32 = 0xc000_0008;
+    pub const INVALID_PARAMETER: u32 = 0xc000_000d;
+    pub const NO_MEMORY: u32 = 0xc000_0017;
+    pub const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+    pub const ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+    pub const ACCESS_DENIED: u32 = 0xc000_0022;
+    pub const OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    pub const INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+    pub const FLOAT_INVALID_OPERATION: u32 = 0xc000_0090;
+    pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
+    pub const NOT_SUPPORTED: u32 = 0xc000_00bb;
+    pub const DLL_NOT_FOUND: u32 = 0xc000_0135;
+    pub const ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
+    pub const STACK_BUFFER_OVERRUN: u32 = 0xc000_0409;
+}
+
+pub mod mem {
+    pub const COMMIT: u32 = 0x1000;
+    pub const RESERVE: u32 = 0x2000;
+    pub const DECOMMIT: u32 = 0x4000;
+    pub const RELEASE: u32 = 0x8000;
+    pub const FREE: u32 = 0x1_0000;
+    pub const PRIVATE: u32 = 0x2_0000;
+    /// Endereços de reserva são múltiplos deste valor.
+    pub const GRANULARITY: u64 = 0x1_0000;
+
+    pub const NOACCESS: u32 = 0x01;
+    pub const READONLY: u32 = 0x02;
+    pub const READWRITE: u32 = 0x04;
+    pub const WRITECOPY: u32 = 0x08;
+    pub const EXECUTE: u32 = 0x10;
+    pub const EXECUTE_READ: u32 = 0x20;
+    pub const EXECUTE_READWRITE: u32 = 0x40;
+    pub const EXECUTE_WRITECOPY: u32 = 0x80;
+}
+
+pub const CURRENT_PROCESS: u64 = u64::MAX;
+pub const STDIN: u64 = 4;
+pub const STDOUT: u64 = 8;
+pub const STDERR: u64 = 12;
+
+/// Deslocamentos no bloco da thread (TEB), apontado por GS.
+pub mod teb {
+    pub const STACK_BASE: usize = 0x08;
+    pub const STACK_LIMIT: usize = 0x10;
+    pub const SELF: usize = 0x30;
+    pub const PROCESS_ID: usize = 0x40;
+    pub const THREAD_ID: usize = 0x48;
+    pub const TLS_VECTOR: usize = 0x58;
+    pub const PEB: usize = 0x60;
+    pub const LAST_ERROR: usize = 0x68;
+    pub const TLS_SLOTS: usize = 0x1480;
+    pub const SIZE: usize = 0x2000;
+}
+
+/// Deslocamentos no bloco do processo (PEB).
+pub mod peb {
+    pub const IMAGE_BASE: usize = 0x10;
+    pub const PARAMETERS: usize = 0x20;
+    pub const HEAP: usize = 0x30;
+    pub const PROCESSORS: usize = 0xb8;
+    pub const OS_MAJOR: usize = 0x118;
+    pub const OS_MINOR: usize = 0x11c;
+    pub const OS_BUILD: usize = 0x120;
+    pub const OS_PLATFORM: usize = 0x124;
+}
+
+/// Deslocamentos nos parâmetros do processo. Textos são `UNICODE_STRING`: tamanho e
+/// capacidade em bytes (u16 cada) e, oito bytes depois, o ponteiro.
+pub mod params {
+    pub const STDIN: usize = 0x20;
+    pub const STDOUT: usize = 0x28;
+    pub const STDERR: usize = 0x30;
+    pub const CURRENT_DIR: usize = 0x38;
+    pub const IMAGE_PATH: usize = 0x60;
+    pub const COMMAND_LINE: usize = 0x70;
+    pub const ENVIRONMENT: usize = 0x80;
+    pub const HEADER: usize = 0x400;
+}
+
+/// Versão do Windows informada aos programas.
+pub const VERSION: (u32, u32, u16) = (10, 0, 19045);

@@ -1,7 +1,15 @@
-//! Camada NT/Win32. Ainda não carrega programas.
-#![no_std]
+//! Camada NT/Win32 x86_64, do lado do kernel: carrega executáveis PE e atende às
+//! chamadas da nossa `ntdll.dll`. O resto do Windows (`kernel32`, `msvcrt`, ligação
+//! de importações) roda como programa comum, na pasta `windows`.
+#![cfg_attr(not(test), no_std)]
 
-use abi::{LoadError, Memory, Personality, Program, Random, Subsystem};
+extern crate alloc;
+
+mod load;
+pub mod pe;
+mod syscall;
+
+use abi::{Host, LoadError, Memory, Personality, Program, Subsystem};
 
 pub struct Nt;
 
@@ -13,9 +21,15 @@ impl Subsystem for Nt {
         "NT/Win32"
     }
     fn ready(&self) -> bool {
-        false
+        true
     }
-    fn load(&self, _: &[u8], _: &[&str], _: &mut dyn Memory, _: Random) -> Result<Program, LoadError> {
-        Err(LoadError::Unsupported)
+    fn load(
+        &self,
+        image: &[u8],
+        args: &[&str],
+        memory: &mut dyn Memory,
+        host: &mut dyn Host,
+    ) -> Result<Program, LoadError> {
+        load::load(image, args, memory, host)
     }
 }

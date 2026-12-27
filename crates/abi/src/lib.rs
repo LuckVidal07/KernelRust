@@ -3,9 +3,12 @@
 //! O kernel oferece serviços neutros (`Memory` e `Services`), e cada camada traduz
 //! a sua interface para eles. Nenhuma das duas é construída sobre a outra, e
 //! nenhuma toca o hardware, o que permite testá-las fora do kernel.
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "testing")), no_std)]
 
 extern crate alloc;
+
+#[cfg(feature = "testing")]
+pub mod testing;
 
 use alloc::boxed::Box;
 
@@ -58,13 +61,35 @@ pub enum MemError {
     WritableCode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    IllegalInstruction,
+    Divide,
+    Float,
+    Breakpoint,
+    Alignment,
+    /// O próprio programa detectou corrupção e pediu para parar (`int 0x29`).
+    FailFast,
+    Access,
+}
+
 /// Espaço de endereços de um processo. Endereços e tamanhos vêm do programa e
 /// não são confiáveis: a implementação confere todos.
 pub trait Memory {
     /// Mapeia páginas zeradas em um endereço exato, sem substituir nada.
     fn map(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError>;
+    /// Escolhe uma faixa livre, que não será oferecida de novo, sem mapeá-la.
+    fn reserve(&mut self, len: u64) -> Result<u64, MemError>;
     /// Mapeia páginas zeradas onde houver espaço.
-    fn map_anywhere(&mut self, len: u64, prot: Prot) -> Result<u64, MemError>;
+    fn map_anywhere(&mut self, len: u64, prot: Prot) -> Result<u64, MemError> {
+        let at = self.reserve(len)?;
+        self.map(at, len, prot)?;
+        Ok(at)
+    }
+    /// Nenhuma página da faixa está mapeada?
+    fn is_free(&mut self, addr: u64, len: u64) -> bool;
+    /// Permissões da página que contém `addr`, se estiver mapeada.
+    fn query(&mut self, addr: u64) -> Option<Prot>;
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError>;
     fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError>;
     /// Lê com as permissões do programa.
@@ -73,8 +98,16 @@ pub trait Memory {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemError>;
 }
 
+/// O que o kernel oferece tanto ao carregar um programa quanto depois.
+pub trait Host {
+    /// Bytes imprevisíveis; `false` se o processador não tiver fonte adequada.
+    fn random(&mut self, buf: &mut [u8]) -> bool;
+    /// Arquivo do disco de boot, pelo nome, sem diferenciar maiúsculas.
+    fn file(&self, name: &str) -> Option<&'static [u8]>;
+}
+
 /// O que o kernel oferece a um processo durante uma chamada de sistema.
-pub trait Services {
+pub trait Services: Host {
     fn memory(&mut self) -> &mut dyn Memory;
     fn pid(&self) -> u32;
     fn console_write(&mut self, data: &[u8]);
@@ -88,8 +121,6 @@ pub trait Services {
     fn boot_time(&self) -> u64;
     fn sleep_ns(&mut self, ns: u64);
     fn yield_now(&mut self);
-    /// Bytes imprevisíveis; `false` se o processador não tiver fonte adequada.
-    fn random(&mut self, buf: &mut [u8]) -> bool;
     /// Base do segmento FS, usada para dados locais de thread.
     fn set_tls(&mut self, addr: u64) -> bool;
     fn log_unknown(&mut self, number: u64);
@@ -105,11 +136,15 @@ pub enum Outcome {
 /// Estado que a camada guarda para cada processo.
 pub trait Process: Send {
     fn syscall(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
+    /// Código de saída de um programa encerrado por uma falha.
+    fn fault_code(&self, fault: Fault) -> i32;
 }
 
 pub struct Program {
     pub entry: u64,
     pub stack: u64,
+    /// Base inicial do segmento GS (bloco da thread, no Windows).
+    pub gs_base: u64,
     pub process: Box<dyn Process>,
 }
 
@@ -119,6 +154,10 @@ pub enum LoadError {
     /// Precisa de bibliotecas compartilhadas.
     Dynamic,
     Malformed,
+    /// Programa com janelas.
+    Graphical,
+    /// Falta um arquivo do sistema no disco de boot.
+    MissingSystemFile,
     Memory(MemError),
 }
 
@@ -128,9 +167,6 @@ impl From<MemError> for LoadError {
     }
 }
 
-/// Fonte de aleatoriedade, com o mesmo contrato de `Services::random`.
-pub type Random<'a> = &'a mut dyn FnMut(&mut [u8]) -> bool;
-
 /// Implementado por cada camada.
 pub trait Subsystem: Sync {
     fn personality(&self) -> Personality;
@@ -138,7 +174,13 @@ pub trait Subsystem: Sync {
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
     /// Prepara `memory`, um espaço vazio, para executar `image`.
-    fn load(&self, image: &[u8], args: &[&str], memory: &mut dyn Memory, random: Random) -> Result<Program, LoadError>;
+    fn load(
+        &self,
+        image: &[u8],
+        args: &[&str],
+        memory: &mut dyn Memory,
+        host: &mut dyn Host,
+    ) -> Result<Program, LoadError>;
 }
 
 /// Descobre, pelo cabeçalho, qual camada deve receber um executável.

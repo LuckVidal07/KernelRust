@@ -6,10 +6,8 @@ extern crate alloc;
 
 mod load;
 mod syscall;
-#[cfg(test)]
-mod testing;
 
-use abi::{LoadError, Memory, Personality, Program, Random, Subsystem};
+use abi::{Host, LoadError, Memory, Personality, Program, Subsystem};
 
 pub struct Linux;
 
@@ -23,7 +21,13 @@ impl Subsystem for Linux {
     fn ready(&self) -> bool {
         true
     }
-    fn load(&self, image: &[u8], args: &[&str], memory: &mut dyn Memory, random: Random) -> Result<Program, LoadError> {
-        load::load(image, args, memory, random)
+    fn load(
+        &self,
+        image: &[u8],
+        args: &[&str],
+        memory: &mut dyn Memory,
+        host: &mut dyn Host,
+    ) -> Result<Program, LoadError> {
+        load::load(image, args, memory, host)
     }
 }

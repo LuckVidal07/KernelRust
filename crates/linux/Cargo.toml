@@ -10,3 +10,6 @@ workspace = true
 [dependencies]
 abi = { path = "../abi" }
 base = { path = "../base" }
+
+[dev-dependencies]
+abi = { path = "../abi", features = ["testing"] }

@@ -19,6 +19,8 @@ const DISK_SIZE: u64 = 130 * HEADS * TRACK * SECTOR;
 const UEFI: &str = "x86_64-unknown-uefi";
 const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
+const WINDOWS: &str = "x86_64-pc-windows-msvc";
+const DLLS: [&str; 4] = ["ntdll", "kernel32", "msvcrt", "bcryptprimitives"];
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;
@@ -45,6 +47,23 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
             return Err(format!("falha ao compilar {package}").into());
         }
     }
+    // Alvo Windows à parte: no próprio Windows ele coincide com o do computador de
+    // desenvolvimento, e estas opções não podem valer para as ferramentas.
+    let mut windows = Command::new(env::var("CARGO").unwrap_or("cargo".into()));
+    windows.args(["build", "--release", "--target", WINDOWS, "--target-dir", "target/windows"]);
+    windows.args(["-p", "programas-windows"]);
+    for dll in DLLS {
+        windows.args(["-p", dll]);
+    }
+    let ok = windows
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "rust-lld")
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", "-Clink-arg=/NODEFAULTLIB -Cstrip=symbols")
+        .status()?
+        .success();
+    if !ok {
+        return Err("falha ao compilar a camada Windows".into());
+    }
+
     let mut files = vec![
         ("EFI/BOOT/BOOTX64.EFI".into(), fs::read(format!("target/{UEFI}/release/loader.efi"))?),
         ("fusao/kernel.elf".into(), fs::read(format!("target/{BARE}/release/kernel"))?),
@@ -53,7 +72,15 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
         let name = source?.path().file_stem().unwrap().to_string_lossy().into_owned();
         files.push((format!("fusao/programas/{name}"), fs::read(format!("target/{LINUX}/release/{name}"))?));
     }
-    // Programas Linux estáticos adicionais, à escolha de quem compila.
+    let windows = format!("target/windows/{WINDOWS}/release");
+    for dll in DLLS {
+        files.push((format!("fusao/sistema/{dll}.dll"), fs::read(format!("{windows}/{dll}.dll"))?));
+    }
+    for source in fs::read_dir("windows/programas/src/bin")? {
+        let name = source?.path().with_extension("exe").file_name().unwrap().to_string_lossy().into_owned();
+        files.push((format!("fusao/programas/{name}"), fs::read(format!("{windows}/{name}"))?));
+    }
+    // Programas adicionais, à escolha de quem compila.
     if let Ok(extra) = fs::read_dir("extras") {
         for f in extra {
             let f = f?;
@@ -146,6 +173,7 @@ fn write_disk(path: &Path, files: &[(String, Vec<u8>)], cmdline: &str) -> Res<()
         dir.create_dir("EFI/BOOT")?;
         dir.create_dir("fusao")?;
         dir.create_dir("fusao/programas")?;
+        dir.create_dir("fusao/sistema")?;
         for (name, data) in files {
             dir.create_file(name)?.write_all(data)?;
         }

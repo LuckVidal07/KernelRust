@@ -1,0 +1,85 @@
+//! Apoio aos programas Windows de exemplo: só a `kernel32`, sem biblioteca padrão.
+#![no_std]
+
+pub use core::arch::asm;
+use core::fmt::Write;
+
+pub const STD_INPUT: u32 = -10i32 as u32;
+pub const STD_OUTPUT: u32 = -11i32 as u32;
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn GetStdHandle(which: u32) -> usize;
+    pub fn WriteConsoleW(h: usize, text: *const u16, len: u32, done: *mut u32, r: usize) -> i32;
+    pub fn GetCommandLineW() -> *const u16;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn GetLastError() -> u32;
+    pub fn GetProcessHeap() -> usize;
+    pub fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
+    pub fn HeapReAlloc(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;
+    pub fn HeapFree(heap: usize, flags: u32, p: *mut u8) -> i32;
+    pub fn VirtualAlloc(at: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    pub fn VirtualProtect(at: *mut u8, size: usize, protect: u32, old: *mut u32) -> i32;
+    pub fn VirtualFree(at: *mut u8, size: usize, kind: u32) -> i32;
+    pub fn GetModuleHandleW(name: *const u16) -> usize;
+    pub fn LoadLibraryA(name: *const u8) -> usize;
+    pub fn GetProcAddress(module: usize, name: *const u8) -> usize;
+    pub fn GetTickCount64() -> u64;
+    pub fn GetSystemTimeAsFileTime(out: *mut u64);
+    pub fn Sleep(ms: u32);
+    pub fn TlsAlloc() -> u32;
+    pub fn TlsSetValue(i: u32, v: usize) -> i32;
+    pub fn TlsGetValue(i: u32) -> usize;
+    pub fn CreateFileW(p: *const u16, a: u32, s: u32, sec: usize, d: u32, f: u32, t: usize) -> usize;
+}
+
+pub struct Console;
+impl Write for Console {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let mut buf = [0u16; 128];
+        let mut n = 0;
+        let flush = |b: &[u16]| {
+            let mut done = 0;
+            // SAFETY: área válida.
+            unsafe { WriteConsoleW(GetStdHandle(STD_OUTPUT), b.as_ptr(), b.len() as u32, &mut done, 0) };
+        };
+        for u in s.encode_utf16() {
+            if n == buf.len() {
+                flush(&buf);
+                n = 0;
+            }
+            buf[n] = u;
+            n += 1;
+        }
+        flush(&buf[..n]);
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use core::fmt::Write;
+        let _ = write!($crate::Console, "{}\r\n", format_args!($($t)*));
+    }};
+}
+
+/// Tudo que vem depois do nome do programa na linha de comando.
+pub fn arguments() -> &'static [u16] {
+    // SAFETY: texto terminado em zero, válido até o fim do processo.
+    let line = unsafe { apoio::wstr(GetCommandLineW()) };
+    // Um nome com espaços vem entre aspas.
+    let end = if line.first() == Some(&34) { &line[1..] } else { line };
+    let stop = if end.len() < line.len() { 34 } else { 32 };
+    let at = end.iter().position(|&c| c == stop).map_or(line.len(), |p| p + 1 + (line.len() - end.len()));
+    let rest = &line[at.min(line.len())..];
+    &rest[rest.iter().take_while(|&&c| c == 32).count()..]
+}
+
+/// Mostra UTF-16 sem alocar.
+pub struct Wide(pub &'static [u16]);
+impl core::fmt::Display for Wide {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        char::decode_utf16(self.0.iter().copied()).try_for_each(|c| f.write_char(c.unwrap_or('?')))
+    }
+}

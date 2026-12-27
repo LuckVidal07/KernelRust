@@ -24,6 +24,7 @@ const TESTS: &[Test] = &[
     ("proteções do processador ligadas", || cpu::protections_active()),
     ("reconhece executáveis de Windows e de Linux", executables),
     ("programa Linux roda e confere o próprio ambiente", linux_program),
+    ("programa Windows roda e confere o próprio ambiente", windows_program),
     ("programa que viola o isolamento é encerrado", isolation),
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
@@ -166,28 +167,34 @@ fn linux_program() -> bool {
     run_program("teste um dois") == Some(0)
 }
 
+fn windows_program() -> bool {
+    run_program("teste.exe um dois") == Some(0)
+}
+
 fn isolation() -> bool {
+    const ACCESS: i32 = 139;
     // Cada um tenta algo proibido. Se conseguir, sai com 0.
-    [
-        "nulo",
-        "kernel",
-        "escrever-kernel",
-        "privilegio",
-        "porta",
-        "codigo",
-        "executar-dados",
-        "pilha",
-        "int80",
-        "divisao",
-    ]
-    .into_iter()
-    .zip([139, 139, 139, 139, 139, 139, 139, 139, 139, 136])
-    .all(|(what, code)| {
-        let mut line = "violar ".to_string();
-        line.push_str(what);
-        let got = run_program(&line);
+    let attempts = [
+        ("violar nulo", ACCESS),
+        ("violar kernel", ACCESS),
+        ("violar escrever-kernel", ACCESS),
+        ("violar privilegio", ACCESS),
+        ("violar porta", ACCESS),
+        ("violar codigo", ACCESS),
+        ("violar executar-dados", ACCESS),
+        ("violar pilha", ACCESS),
+        ("violar int80", ACCESS),
+        ("violar divisao", 136),
+        ("violar.exe nulo", 0xc000_0005u32 as i32),
+        ("violar.exe kernel", 0xc000_0005u32 as i32),
+        ("violar.exe codigo", 0xc000_0005u32 as i32),
+        ("violar.exe divisao", 0xc000_0094u32 as i32),
+        ("violar.exe chamada", 5),
+    ];
+    attempts.into_iter().all(|(line, code)| {
+        let got = run_program(line);
         if got != Some(code) {
-            println!("         {what}: {got:?}");
+            println!("         {line}: {got:?}");
         }
         got == Some(code)
     })
@@ -212,6 +219,7 @@ fn process_leaks() -> bool {
     for _ in 0..5 {
         run_program("teste um dois");
         run_program("violar pilha");
+        run_program("teste.exe um dois");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
 }

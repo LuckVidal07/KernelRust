@@ -50,13 +50,26 @@ PE vai para NT, ELF vai para Linux.
   publicamente. A camada as implementa direto. Hoje atende memória, console, tempo
   e identificação. Faltam arquivos, `fork`, `exec`, threads e entrega de sinais.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
-  mudam entre versões do Windows. O plano é ter `ntdll`, `kernel32` etc. próprias
-  e escolher nossos números. O Wine (LGPL) serve de referência de comportamento.
+  mudam entre versões do Windows. Temos `ntdll`, `kernel32`, `msvcrt` e
+  `bcryptprimitives` próprias, em Rust, e números de chamada nossos. O kernel mapeia
+  o programa e a `ntdll`; ela, já com as permissões do programa, liga as outras DLLs.
+
+### Limites da camada Windows
+
+- Exceções não são entregues ao programa: uma falha o encerra com o código que o
+  Windows usaria. C++ sem exceções funciona; `throw` e `__try` não.
+- Uma thread por processo, sem arquivos nem janelas.
+- A única página de código é UTF-8.
+- Memória gravável e executável ao mesmo tempo é recusada.
+- Programas que fazem chamadas de sistema diretas, sem passar pela `ntdll`, não rodam.
+- O sistema se apresenta como Windows 10 (10.0.19045).
 
 ## Suposições a confirmar
 
 - O nome "Fusao" veio do nome do projeto.
 - Só x86_64 com UEFI. PCs que só têm BIOS antigo não iniciam.
+- O sistema se apresenta aos programas Windows como Windows 10, porque ferramentas
+  atuais recusam versões antigas.
 - Programas de 32 bits ficam para depois. Isso pesa para o Windows XP, cujos
   programas são quase todos de 32 bits.
 - As dependências externas em Rust são `uefi` (carregador), `spleen-font` (fonte
@@ -71,9 +84,9 @@ programas que controlam o próprio eco mostram o texto duas vezes.
 
 ## Próximos passos sugeridos
 
-1. Primeiro programa Windows de console, de 64 bits, com `ntdll` e `kernel32` próprias.
-2. Sistema de arquivos e disco.
-3. `fork`, `exec` e threads, para um shell Linux completo.
+1. Sistema de arquivos e disco, comuns às duas camadas.
+2. Threads nas duas camadas, `fork` e `exec` no Linux.
+3. Exceções estruturadas no Windows e sinais no Linux.
 4. Programas de 32 bits, necessários para a maior parte dos programas do Windows XP.
 5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.

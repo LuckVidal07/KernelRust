@@ -115,13 +115,23 @@ impl Memory for AddressSpace {
         Ok(())
     }
 
-    fn map_anywhere(&mut self, len: u64, prot: Prot) -> Result<u64, MemError> {
+    fn reserve(&mut self, len: u64) -> Result<u64, MemError> {
         // Só desce, deixando uma página de guarda entre os blocos. São 47 bits de
-        // endereços: um programa teria de mapear terabytes para esgotá-los.
-        let at = self.next_map.checked_sub(len.saturating_add(PAGE)).ok_or(MemError::OutOfMemory)?;
-        self.map(at, len, prot)?;
+        // endereços: um programa teria de pedir terabytes para esgotá-los.
+        let len = base::layout::align_up(len.min(USER_TOP), PAGE);
+        let at = self.next_map.checked_sub(len + PAGE).filter(|&a| a >= USER_MIN).ok_or(MemError::OutOfMemory)?;
         self.next_map = at;
         Ok(at)
+    }
+
+    fn is_free(&mut self, addr: u64, len: u64) -> bool {
+        self.tables.next_mapped(addr, addr.saturating_add(len).min(USER_TOP)).is_none()
+    }
+
+    fn query(&mut self, addr: u64) -> Option<Prot> {
+        let (_, bits) = self.tables.lookup(addr).filter(|_| addr < USER_TOP)?;
+        let read = bits & USER != 0;
+        Some(Prot { read, write: read && bits & WRITE != 0, exec: read && bits & NO_EXEC == 0 })
     }
 
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
