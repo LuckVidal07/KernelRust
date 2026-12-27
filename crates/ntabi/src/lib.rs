@@ -24,10 +24,20 @@ pub enum Call {
     MapImage,
     Random,
     ConsoleSize,
+    Close,
+    CreateFile,
+    OpenFile,
+    QueryInformationFile,
+    SetInformationFile,
+    QueryDirectoryFile,
+    QueryFullAttributesFile,
+    QueryVolumeInformationFile,
+    FlushBuffersFile,
+    DuplicateObject,
 }
 
 impl Call {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 24] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -42,6 +52,16 @@ impl Call {
         Self::MapImage,
         Self::Random,
         Self::ConsoleSize,
+        Self::Close,
+        Self::CreateFile,
+        Self::OpenFile,
+        Self::QueryInformationFile,
+        Self::SetInformationFile,
+        Self::QueryDirectoryFile,
+        Self::QueryFullAttributesFile,
+        Self::QueryVolumeInformationFile,
+        Self::FlushBuffersFile,
+        Self::DuplicateObject,
     ];
 }
 
@@ -49,22 +69,62 @@ pub mod status {
     pub const SUCCESS: u32 = 0;
     pub const BREAKPOINT: u32 = 0x8000_0003;
     pub const DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+    pub const BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    pub const NO_MORE_FILES: u32 = 0x8000_0006;
     pub const NOT_IMPLEMENTED: u32 = 0xc000_0002;
+    pub const INVALID_INFO_CLASS: u32 = 0xc000_0003;
+    pub const INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
     pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
     pub const INVALID_HANDLE: u32 = 0xc000_0008;
     pub const INVALID_PARAMETER: u32 = 0xc000_000d;
+    pub const NO_SUCH_DEVICE: u32 = 0xc000_000e;
+    pub const NO_SUCH_FILE: u32 = 0xc000_000f;
+    pub const INVALID_DEVICE_REQUEST: u32 = 0xc000_0010;
+    pub const END_OF_FILE: u32 = 0xc000_0011;
     pub const NO_MEMORY: u32 = 0xc000_0017;
     pub const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
     pub const ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
     pub const ACCESS_DENIED: u32 = 0xc000_0022;
+    pub const DISK_CORRUPT_ERROR: u32 = 0xc000_0032;
+    pub const OBJECT_NAME_INVALID: u32 = 0xc000_0033;
     pub const OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    pub const OBJECT_NAME_COLLISION: u32 = 0xc000_0035;
+    pub const OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
+    pub const SHARING_VIOLATION: u32 = 0xc000_0043;
     pub const INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+    pub const DISK_FULL: u32 = 0xc000_007f;
     pub const FLOAT_INVALID_OPERATION: u32 = 0xc000_0090;
     pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
+    pub const FILE_IS_A_DIRECTORY: u32 = 0xc000_00ba;
     pub const NOT_SUPPORTED: u32 = 0xc000_00bb;
+    pub const DIRECTORY_NOT_EMPTY: u32 = 0xc000_0101;
+    pub const NOT_A_DIRECTORY: u32 = 0xc000_0103;
+    pub const TOO_MANY_OPENED_FILES: u32 = 0xc000_011f;
     pub const DLL_NOT_FOUND: u32 = 0xc000_0135;
     pub const ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
+    pub const IO_DEVICE_ERROR: u32 = 0xc000_0185;
     pub const STACK_BUFFER_OVERRUN: u32 = 0xc000_0409;
+    pub const FILE_TOO_LARGE: u32 = 0xc000_0904;
+}
+
+/// Classes de informação de arquivos e volumes.
+pub mod info {
+    pub const BASIC: u32 = 4;
+    pub const STANDARD: u32 = 5;
+    pub const INTERNAL: u32 = 6;
+    pub const NAME: u32 = 9;
+    pub const RENAME: u32 = 10;
+    pub const DISPOSITION: u32 = 13;
+    pub const POSITION: u32 = 14;
+    pub const ALLOCATION: u32 = 19;
+    pub const END_OF_FILE: u32 = 20;
+    pub const NETWORK_OPEN: u32 = 34;
+    pub const ATTRIBUTE_TAG: u32 = 35;
+    pub const DISPOSITION_EX: u32 = 64;
+    pub const RENAME_EX: u32 = 65;
+
+    pub const FS_SIZE: u32 = 3;
+    pub const FS_DEVICE: u32 = 4;
 }
 
 pub mod mem {

@@ -29,12 +29,17 @@ fn main() {
             "pilha" => drop(black_box(estourar(0))),
             "int80" => asm!("int 0x80"),
             "divisao" => asm!("div {z}", z = in(reg) 0u64, inout("rax") 1u64 => _, inout("rdx") 0u64 => _),
+            "arquivo" => {
+                // Morre com um arquivo aberto.
+                let _aberto = std::fs::File::create(std::env::args().nth(2).unwrap()).unwrap();
+                black_box(black_box(std::ptr::null::<u8>()).read_volatile());
+            }
             "laco" => loop {
                 std::hint::spin_loop();
             },
             _ => {
                 eprintln!(
-                    "uso: violar <nulo|kernel|escrever-kernel|privilegio|porta|codigo|executar-dados|pilha|divisao|laco>"
+                    "uso: violar <nulo|kernel|escrever-kernel|privilegio|porta|codigo|executar-dados|pilha|divisao|arquivo NOME|laco>"
                 );
                 std::process::exit(2);
             }

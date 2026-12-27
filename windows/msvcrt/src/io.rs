@@ -1,132 +1,567 @@
-//! Entrada e saída padrão.
+//! Descritores (`_open`, `_read`...) e, sobre eles, os fluxos `FILE`.
+//!
+//! O fluxo de número N usa o descritor N. O que está em memória é sempre o conteúdo
+//! real do arquivo; a troca entre `\n` e `\r\n` do modo texto é feita byte a byte na
+//! entrada e na saída da memória, e assim as posições são exatas nos dois modos.
 
 use crate::*;
-use apoio::cstr;
+use apoio::{cstr, wstr};
 use core::arch::naked_asm;
 
 /// Mesmo tamanho da `FILE` pública do MinGW, que indexa a tabela por conta própria.
 #[repr(C)]
 pub struct File([u64; 6]);
 const EOF: i32 = -1;
-const BUFFER: usize = 1024;
+const BUFFER: usize = 4096;
+const MAX: usize = 512;
 
-static FILES: Global<[File; 20]> = Global::new([const { File([0; 6]) }; 20]);
+static FILES: Global<[File; MAX]> = Global::new([const { File([0; 6]) }; MAX]);
 
-struct Output {
-    data: [u8; BUFFER],
-    len: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Doing {
+    Nothing,
+    Reading,
+    Writing,
 }
-static OUT: Global<Output> = Global::new(Output { data: [0; BUFFER], len: 0 });
 
-struct Input {
-    data: [u8; 256],
+#[derive(Clone, Copy)]
+struct Stream {
+    /// Descritor: 0 = livre (nenhum handle vale 0).
+    handle: u64,
+    text: bool,
+    console: bool,
+    /// Fluxo.
+    open: bool,
+    read: bool,
+    write: bool,
+    unbuffered: bool,
+    eof: bool,
+    error: bool,
+    doing: Doing,
+    pushed: Option<u8>,
+    data: *mut u8,
     at: usize,
     len: usize,
-    pushed: Option<u8>,
-    ended: bool,
 }
-static IN: Global<Input> = Global::new(Input { data: [0; 256], at: 0, len: 0, pushed: None, ended: false });
+const FREE: Stream = Stream {
+    handle: 0,
+    text: false,
+    console: false,
+    open: false,
+    read: false,
+    write: false,
+    unbuffered: false,
+    eof: false,
+    error: false,
+    doing: Doing::Nothing,
+    pushed: None,
+    data: null_mut(),
+    at: 0,
+    len: 0,
+};
+struct Table([Stream; MAX]);
+static TABLE: Global<Table> = Global::new(Table([FREE; MAX]));
+
+/// Prepara os três fluxos padrão. Chamado antes de qualquer uso da tabela.
+fn table() -> &'static mut Table {
+    // SAFETY: uma só thread; as funções deste módulo não guardam a referência
+    // enquanto chamam outra que também a peça.
+    let t = unsafe { TABLE.get() };
+    if t.0[0].handle == 0 && t.0[1].handle == 0 {
+        for (i, which) in [-10i32, -11, -12].into_iter().enumerate() {
+            // SAFETY: chamadas simples.
+            let (handle, console) = unsafe {
+                let h = k32::GetStdHandle(which as u32);
+                (h, k32::GetFileType(h) == 2)
+            };
+            t.0[i] = Stream {
+                handle,
+                console,
+                text: true,
+                open: true,
+                read: i == 0,
+                write: i != 0,
+                unbuffered: i == 2,
+                ..FREE
+            };
+        }
+    }
+    t
+}
+
+fn descriptor(fd: i32) -> Option<&'static mut Stream> {
+    let s = usize::try_from(fd).ok().and_then(|i| table().0.get_mut(i)).filter(|s| s.handle != 0);
+    if s.is_none() {
+        set_errno(EBADF);
+    }
+    s
+}
+
+fn number(f: *mut File) -> Option<usize> {
+    let offset = f.addr().wrapping_sub(FILES.ptr().addr());
+    (offset.is_multiple_of(size_of::<File>()) && offset < MAX * size_of::<File>()).then(|| offset / size_of::<File>())
+}
+fn stream(f: *mut File) -> Option<&'static mut Stream> {
+    descriptor(number(f).map_or(-1, |n| n as i32)).filter(|s| s.open)
+}
+fn file(fd: i32) -> *mut File {
+    FILES.ptr().cast::<File>().wrapping_add(fd as usize)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __iob_func() -> *mut File {
     FILES.ptr().cast()
 }
-
-/// 0 = entrada, 1 = saída, 2 = erro.
-fn number(f: *mut File) -> Option<usize> {
-    let offset = f.addr().wrapping_sub(FILES.ptr().addr());
-    (offset.is_multiple_of(size_of::<File>()) && offset < 3 * size_of::<File>()).then(|| offset / size_of::<File>())
+fn stdout() -> *mut File {
+    file(1)
 }
 
-fn write_raw(which: u32, data: &[u8]) -> bool {
+/// Traduz o erro do Windows para `errno` e devolve `false`.
+pub fn failed() -> bool {
+    // SAFETY: sem argumentos.
+    set_errno(match unsafe { k32::GetLastError() } {
+        2 | 3 | 15 | 18 | 53 | 123 => ENOENT,
+        4 => 24,                // EMFILE
+        5 | 19 | 32 | 33 => 13, // EACCES
+        6 => EBADF,
+        8 => ENOMEM,
+        80 | 183 => 17,   // EEXIST
+        112 => 28,        // ENOSPC
+        145 => 41,        // ENOTEMPTY
+        223 => 27,        // EFBIG
+        267 => 20,        // ENOTDIR
+        1117 | 1393 => 5, // EIO
+        _ => EINVAL,
+    });
+    false
+}
+
+fn write_all(handle: u64, data: &[u8]) -> bool {
     let mut done = 0;
     // SAFETY: dados válidos.
-    unsafe { k32::WriteFile(k32::GetStdHandle(which), data.as_ptr(), data.len() as u32, &mut done, 0) != 0 }
+    data.is_empty()
+        || unsafe { k32::WriteFile(handle, data.as_ptr(), data.len() as u32, &mut done, null_mut()) != 0 }
+        || failed()
+}
+fn read_some(handle: u64, p: *mut u8, len: usize) -> Option<usize> {
+    let mut done = 0;
+    // SAFETY: quem chama garante a área.
+    if unsafe { k32::ReadFile(handle, p, len as u32, &mut done, null_mut()) } == 0 {
+        failed();
+        return None;
+    }
+    Some(done as usize)
+}
+fn seek_handle(handle: u64, distance: i64, method: u32) -> Option<i64> {
+    let mut to = 0;
+    // SAFETY: variável local.
+    if unsafe { k32::SetFilePointerEx(handle, distance, &mut to, method) } == 0 {
+        failed();
+        return None;
+    }
+    Some(to as i64)
 }
 
 pub fn raw_error(text: &[u8]) {
-    write_raw(-12i32 as u32, text);
+    write_all(table().0[2].handle, text);
+}
+
+impl Stream {
+    /// Entrega ao arquivo o que falta gravar.
+    fn flush(&mut self) -> bool {
+        if self.doing != Doing::Writing {
+            return true;
+        }
+        let n = core::mem::take(&mut self.len);
+        self.doing = Doing::Nothing;
+        // SAFETY: área de `BUFFER` bytes deste fluxo.
+        let ok = n == 0 || write_all(self.handle, unsafe { core::slice::from_raw_parts(self.data, n) });
+        self.error |= !ok;
+        ok
+    }
+
+    /// Descarta o que foi lido adiantado, voltando a posição do arquivo.
+    fn settle(&mut self) -> bool {
+        let ahead = self.len - self.at + usize::from(self.pushed.is_some());
+        let reading = self.doing == Doing::Reading;
+        if !reading {
+            return self.flush();
+        }
+        (self.at, self.len, self.pushed, self.doing) = (0, 0, None, Doing::Nothing);
+        ahead == 0 || self.console || seek_handle(self.handle, -(ahead as i64), 1).is_some()
+    }
+
+    fn prepare(&mut self, doing: Doing) -> bool {
+        let allowed = if doing == Doing::Reading { self.read } else { self.write };
+        if !allowed {
+            set_errno(EBADF);
+            self.error = true;
+            return false;
+        }
+        if self.data.is_null() {
+            self.data = malloc(BUFFER);
+            if self.data.is_null() {
+                return false;
+            }
+        }
+        if self.doing != doing && self.doing != Doing::Nothing && !self.settle() {
+            return false;
+        }
+        self.doing = doing;
+        true
+    }
+
+    fn put(&mut self, b: u8) -> bool {
+        if self.len == BUFFER && !(self.flush() && self.prepare(Doing::Writing)) {
+            return false;
+        }
+        // SAFETY: `len < BUFFER`.
+        unsafe { self.data.add(self.len).write(b) };
+        self.len += 1;
+        true
+    }
+
+    fn write(&mut self, data: &[u8]) -> bool {
+        if !self.prepare(Doing::Writing) {
+            return false;
+        }
+        for &b in data {
+            if b == b'\n' && self.text && !self.put(b'\r') || !self.put(b) {
+                return false;
+            }
+            // No console, entrega por linha.
+            if b == b'\n' && self.console && !(self.flush() && self.prepare(Doing::Writing)) {
+                return false;
+            }
+        }
+        !self.unbuffered || self.flush()
+    }
+
+    /// Próximo byte real do arquivo, sem consumi-lo.
+    fn peek(&mut self) -> Option<u8> {
+        if self.at == self.len {
+            (self.at, self.len) = (0, 0);
+            let limit = if self.console { 256 } else { BUFFER };
+            match read_some(self.handle, self.data, limit) {
+                Some(0) => self.eof = true,
+                Some(n) => self.len = n,
+                None => self.error = true,
+            }
+            if self.len == 0 {
+                return None;
+            }
+        }
+        // SAFETY: `at < len <= BUFFER`.
+        Some(unsafe { self.data.add(self.at).read() })
+    }
+
+    fn read(&mut self) -> Option<u8> {
+        if !self.prepare(Doing::Reading) {
+            return None;
+        }
+        if let Some(b) = self.pushed.take() {
+            return Some(b);
+        }
+        if self.console && self.at == self.len {
+            // Perguntas escritas sem fim de linha aparecem antes da espera.
+            // SAFETY: outro item da tabela, já preparada; este fluxo é de leitura.
+            unsafe { (*(&raw mut (*TABLE.ptr()).0[1])).flush() };
+        }
+        let b = self.peek()?;
+        self.at += 1;
+        if b == b'\r' && self.text {
+            if self.peek() == Some(b'\n') {
+                self.at += 1;
+                return Some(b'\n');
+            }
+            // Um `\r` no fim do arquivo ainda é entregue antes do fim.
+            self.eof = false;
+        }
+        Some(b)
+    }
+
+    /// Posição lógica: a do arquivo, menos o lido adiantado ou mais o não gravado.
+    fn tell(&self) -> Option<i64> {
+        let at = seek_handle(self.handle, 0, 1)?;
+        Some(match self.doing {
+            Doing::Writing => at + self.len as i64,
+            Doing::Reading => at - (self.len - self.at) as i64 - i64::from(self.pushed.is_some()),
+            Doing::Nothing => at,
+        })
+    }
 }
 
 pub fn flush_all() -> bool {
-    // SAFETY: uma só thread.
-    let out = unsafe { OUT.get() };
-    let n = core::mem::take(&mut out.len);
-    n == 0 || write_raw(-11i32 as u32, &out.data[..n])
+    let mut ok = true;
+    for s in table().0.iter_mut().filter(|s| s.open) {
+        ok &= s.flush();
+    }
+    ok
 }
 
-/// Escreve em modo texto: `\n` vira `\r\n`. A saída padrão é entregue por linha, e a
-/// de erro imediatamente.
+/// Usada pela família `printf`.
 pub fn write(f: *mut File, data: &[u8]) -> bool {
-    match number(f) {
-        Some(1) => {
-            let mut ok = true;
-            for &b in data {
-                // SAFETY: a referência acaba antes de `flush_all`.
-                let full = unsafe {
-                    let out = OUT.get();
-                    if b == b'\n' {
-                        out.data[out.len] = b'\r';
-                        out.len += 1;
-                    }
-                    out.data[out.len] = b;
-                    out.len += 1;
-                    b == b'\n' || out.len + 2 > BUFFER
-                };
-                if full {
-                    ok &= flush_all();
-                }
-            }
-            ok
-        }
-        Some(2) => {
-            flush_all();
-            data.split_inclusive(|&b| b == b'\n').all(|line| match line.strip_suffix(b"\n") {
-                Some(text) => (text.is_empty() || write_raw(-12i32 as u32, text)) && write_raw(-12i32 as u32, b"\r\n"),
-                None => write_raw(-12i32 as u32, line),
-            })
-        }
-        _ => {
-            set_errno(9); // EBADF
-            false
-        }
-    }
-}
-
-fn read_byte(f: *mut File) -> Option<u8> {
-    if number(f) != Some(0) {
-        set_errno(9);
-        return None;
-    }
-    // SAFETY: uma só thread.
-    let input = unsafe { IN.get() };
-    if let Some(b) = input.pushed.take() {
-        return Some(b);
-    }
-    loop {
-        if input.at == input.len {
-            flush_all();
-            let mut done = 0;
-            // SAFETY: área válida.
-            let ok =
-                unsafe { k32::ReadFile(k32::GetStdHandle(-10i32 as u32), input.data.as_mut_ptr(), 256, &mut done, 0) };
-            if ok == 0 || done == 0 {
-                input.ended = true;
-                return None;
-            }
-            (input.at, input.len) = (0, done as usize);
-        }
-        input.at += 1;
-        match input.data[input.at - 1] {
-            b'\r' => {} // modo texto: `\r\n` vira `\n`
-            b => return Some(b),
-        }
-    }
+    stream(f).is_some_and(|s| s.write(data))
 }
 
 fn status(ok: bool, value: i32) -> i32 {
     if ok { value } else { EOF }
 }
+
+// ---- abrir e fechar ----
+
+const O_WRONLY: i32 = 1;
+const O_RDWR: i32 = 2;
+const O_APPEND: i32 = 8;
+const O_TEMPORARY: i32 = 0x40;
+const O_CREAT: i32 = 0x100;
+const O_TRUNC: i32 = 0x200;
+const O_EXCL: i32 = 0x400;
+const O_BINARY: i32 = 0x8000;
+
+fn open_descriptor(flags: i32, create: impl FnOnce(u32, u32, u32) -> u64) -> i32 {
+    let t = table();
+    let Some(i) = (3..MAX).find(|&i| t.0[i].handle == 0) else {
+        set_errno(24); // EMFILE
+        return -1;
+    };
+    let mut access = match flags & 3 {
+        O_WRONLY => 0x4000_0000,
+        O_RDWR => 0xc000_0000,
+        _ => 0x8000_0000u32,
+    };
+    if flags & O_APPEND != 0 {
+        // Só FILE_APPEND_DATA: o kernel põe cada escrita no fim.
+        access = access & 0x8000_0000 | 4;
+    }
+    let disposition = match (flags & O_CREAT != 0, flags & O_TRUNC != 0) {
+        (true, _) if flags & O_EXCL != 0 => 1,
+        (true, true) => 2,
+        (true, false) => 4,
+        (false, true) => 5,
+        (false, false) => 3,
+    };
+    let attributes = if flags & O_TEMPORARY != 0 { 0x0400_0080 } else { 0x80 };
+    let handle = create(access, disposition, attributes);
+    if handle == u64::MAX {
+        failed();
+        return -1;
+    }
+    // SAFETY: chamada simples.
+    let console = unsafe { k32::GetFileType(handle) == 2 };
+    t.0[i] = Stream { handle, console, text: flags & O_BINARY == 0, ..FREE };
+    i as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _open(path: *const u8, flags: i32) -> i32 {
+    // SAFETY: contrato da função.
+    open_descriptor(flags, |access, how, attributes| unsafe {
+        k32::CreateFileA(path, access, 3, 0, how, attributes, 0)
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32) -> i32 {
+    // SAFETY: idem.
+    open_descriptor(flags, |access, how, attributes| unsafe {
+        k32::CreateFileW(path, access, 3, 0, how, attributes, 0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _close(fd: i32) -> i32 {
+    let Some(s) = descriptor(fd) else { return -1 };
+    let s = core::mem::replace(s, FREE);
+    // SAFETY: a área veio de `malloc`, e o descritor já saiu da tabela.
+    unsafe {
+        free(s.data);
+        status(k32::CloseHandle(s.handle) != 0 || failed(), 0)
+    }
+}
+
+/// Interpreta `r`, `w+b`, `a`... Devolve as opções de `_open`.
+fn mode(text: impl Iterator<Item = u8> + Clone) -> Option<i32> {
+    let mut flags = match text.clone().next()? {
+        b'r' => 0,
+        b'w' => O_WRONLY | O_CREAT | O_TRUNC,
+        b'a' => O_WRONLY | O_CREAT | O_APPEND,
+        _ => return None,
+    };
+    for c in text.skip(1) {
+        match c {
+            b'+' => flags = flags & !3 | O_RDWR,
+            b'b' => flags |= O_BINARY,
+            b'x' => flags |= O_EXCL,
+            b',' => break,
+            _ => {}
+        }
+    }
+    // SAFETY: variável exportada; uma só thread.
+    Some(flags | unsafe { (&raw const start::_fmode).read() } & O_BINARY)
+}
+
+fn attach(fd: i32, flags: i32) -> *mut File {
+    let Some(s) = descriptor(fd) else { return null_mut() };
+    (s.open, s.read, s.write) = (true, flags & 3 != O_WRONLY, flags & 3 != 0);
+    file(fd)
+}
+
+unsafe fn open_stream(m: Option<i32>, open: impl FnOnce(i32) -> i32) -> *mut File {
+    let Some(flags) = m else {
+        set_errno(EINVAL);
+        return null_mut();
+    };
+    match open(flags) {
+        -1 => null_mut(),
+        fd => attach(fd, flags),
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen(path: *const u8, m: *const u8) -> *mut File {
+    // SAFETY: contrato da função.
+    unsafe { open_stream(mode(cstr(m).iter().copied()), |flags| _open(path, flags)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen64(path: *const u8, m: *const u8) -> *mut File {
+    // SAFETY: idem.
+    unsafe { fopen(path, m) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wfopen(path: *const u16, m: *const u16) -> *mut File {
+    // SAFETY: idem.
+    unsafe { open_stream(mode(wstr(m).iter().map(|&c| c as u8)), |flags| _wopen(path, flags)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _fdopen(fd: i32, m: *const u8) -> *mut File {
+    // SAFETY: idem.
+    match mode(unsafe { cstr(m) }.iter().copied()) {
+        Some(flags) => {
+            if flags & O_BINARY != 0 {
+                _setmode(fd, O_BINARY);
+            }
+            attach(fd, flags)
+        }
+        None => null_mut(),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn fclose(f: *mut File) -> i32 {
+    let Some(s) = stream(f) else { return EOF };
+    let ok = s.flush();
+    status(_close(_fileno(f)) == 0 && ok, 0)
+}
+
+// ---- descritores ----
+
+/// Leitura e escrita pelo descritor não passam pela memória do fluxo.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
+    let Some(s) = descriptor(fd) else { return -1 };
+    let Some(n) = read_some(s.handle, out, len as usize) else { return -1 };
+    if !s.text || n == 0 {
+        return n as i32;
+    }
+    // SAFETY: contrato da função: `len` bytes, dos quais `n` foram lidos.
+    let data = unsafe { core::slice::from_raw_parts_mut(out, n) };
+    let mut kept = 0;
+    for i in 0..n {
+        let pair = data[i] == b'\r'
+            && match data.get(i + 1) {
+                Some(&b) => b == b'\n',
+                None => {
+                    // O par pode estar partido entre duas leituras.
+                    let mut b = 0;
+                    let got = read_some(s.handle, &mut b, 1) == Some(1);
+                    if got && !s.console {
+                        seek_handle(s.handle, -1, 1);
+                    }
+                    got && b == b'\n' && !s.console
+                }
+            };
+        if !pair {
+            data[kept] = data[i];
+            kept += 1;
+        }
+    }
+    if kept == 0 {
+        // Só havia um `\r` cujo `\n` ficou para a próxima leitura.
+        // SAFETY: idem.
+        return unsafe { _read(fd, out, len) };
+    }
+    kept as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _write(fd: i32, p: *const u8, len: u32) -> i32 {
+    let Some(s) = descriptor(fd) else { return -1 };
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: contrato da função.
+    let data = unsafe { core::slice::from_raw_parts(p, len as usize) };
+    if !s.text {
+        return status(write_all(s.handle, data), len as i32);
+    }
+    let mut buf = [0u8; 1024];
+    let mut n = 0;
+    for &b in data {
+        if n + 2 > buf.len() {
+            if !write_all(s.handle, &buf[..n]) {
+                return -1;
+            }
+            n = 0;
+        }
+        if b == b'\n' {
+            buf[n] = b'\r';
+            n += 1;
+        }
+        buf[n] = b;
+        n += 1;
+    }
+    status(write_all(s.handle, &buf[..n]), len as i32)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _lseeki64(fd: i32, offset: i64, whence: i32) -> i64 {
+    descriptor(fd).and_then(|s| seek_handle(s.handle, offset, whence as u32)).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _lseek(fd: i32, offset: i32, whence: i32) -> i32 {
+    i32::try_from(_lseeki64(fd, offset.into(), whence)).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _telli64(fd: i32) -> i64 {
+    _lseeki64(fd, 0, 1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _setmode(fd: i32, flags: i32) -> i32 {
+    let Some(s) = descriptor(fd) else { return -1 };
+    let old = if s.text { 0x4000 } else { O_BINARY };
+    s.text = flags & O_BINARY == 0;
+    old
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_osfhandle(fd: i32) -> i64 {
+    descriptor(fd).map_or(-1, |s| s.handle as i64)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _commit(fd: i32) -> i32 {
+    // SAFETY: handle da tabela.
+    descriptor(fd).map_or(-1, |s| status(unsafe { k32::FlushFileBuffers(s.handle) } != 0 || failed(), 0))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _chsize_s(fd: i32, size: i64) -> i32 {
+    let Some(h) = descriptor(fd).map(|s| s.handle) else { return EBADF };
+    let Some(old) = seek_handle(h, 0, 1) else { return EINVAL };
+    // SAFETY: handle da tabela.
+    let ok = seek_handle(h, size, 0).is_some() && (unsafe { k32::SetEndOfFile(h) } != 0 || failed());
+    seek_handle(h, old, 0);
+    // SAFETY: variável desta DLL.
+    if ok { 0 } else { unsafe { _errno().read() } }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _isatty(fd: i32) -> i32 {
+    descriptor(fd).map_or(0, |s| i32::from(s.console) * 0x40)
+}
+
+// ---- fluxos ----
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fputc(c: i32, f: *mut File) -> i32 {
@@ -160,19 +595,38 @@ pub unsafe extern "C" fn fwrite(p: *const u8, size: usize, n: usize, f: *mut Fil
     if write(f, unsafe { core::slice::from_raw_parts(p, total) }) { n } else { 0 }
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn fflush(_f: *mut File) -> i32 {
-    status(flush_all(), 0)
+pub unsafe extern "C" fn fread(p: *mut u8, size: usize, n: usize, f: *mut File) -> usize {
+    let total = size.saturating_mul(n);
+    let Some(s) = stream(f) else { return 0 };
+    let mut done = 0;
+    while done < total {
+        let Some(b) = s.read() else { break };
+        // SAFETY: contrato da função.
+        unsafe { p.add(done).write(b) };
+        done += 1;
+    }
+    done.checked_div(size).unwrap_or(0)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn setvbuf(_f: *mut File, _buf: *mut u8, _mode: i32, _size: usize) -> i32 {
-    0
+pub extern "C" fn fflush(f: *mut File) -> i32 {
+    status(if f.is_null() { flush_all() } else { stream(f).is_some_and(|s| s.flush()) }, 0)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn setbuf(_f: *mut File, _buf: *mut u8) {}
+pub extern "C" fn setvbuf(f: *mut File, _buf: *mut u8, mode: i32, _size: usize) -> i32 {
+    const NONE: i32 = 4;
+    stream(f).map_or(-1, |s| {
+        s.unbuffered = mode == NONE;
+        0
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn setbuf(f: *mut File, buf: *mut u8) {
+    setvbuf(f, buf, if buf.is_null() { 4 } else { 0 }, BUFFER);
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fgetc(f: *mut File) -> i32 {
-    read_byte(f).map_or(EOF, i32::from)
+    stream(f).and_then(Stream::read).map_or(EOF, i32::from)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn getc(f: *mut File) -> i32 {
@@ -184,18 +638,19 @@ pub extern "C" fn getchar() -> i32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ungetc(c: i32, f: *mut File) -> i32 {
-    if c == EOF || number(f) != Some(0) {
+    let Some(s) = stream(f) else { return EOF };
+    if c == EOF || s.pushed.is_some() || !s.prepare(Doing::Reading) {
         return EOF;
     }
-    // SAFETY: uma só thread.
-    unsafe { IN.get().pushed = Some(c as u8) };
+    (s.pushed, s.eof) = (Some(c as u8), false);
     c & 0xff
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgets(out: *mut u8, cap: i32, f: *mut File) -> *mut u8 {
+    let Some(s) = stream(f) else { return null_mut() };
     let mut n = 0;
     while n + 1 < cap {
-        let Some(b) = read_byte(f) else { break };
+        let Some(b) = s.read() else { break };
         // SAFETY: contrato da função.
         unsafe { out.add(n as usize).write(b) };
         n += 1;
@@ -210,35 +665,61 @@ pub unsafe extern "C" fn fgets(out: *mut u8, cap: i32, f: *mut File) -> *mut u8 
     unsafe { out.add(n as usize).write(0) };
     out
 }
+
 #[unsafe(no_mangle)]
-pub extern "C" fn feof(f: *mut File) -> i32 {
-    // SAFETY: uma só thread.
-    i32::from(number(f) == Some(0) && unsafe { IN.get().ended })
+pub extern "C" fn _fseeki64(f: *mut File, offset: i64, whence: i32) -> i32 {
+    let Some(s) = stream(f) else { return -1 };
+    // `settle` põe a posição real no ponto em que o programa pensa estar.
+    let ok = s.settle() && seek_handle(s.handle, offset, whence as u32).is_some();
+    s.eof &= !ok;
+    status(ok, 0)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn ferror(_f: *mut File) -> i32 {
-    0
+pub extern "C" fn fseek(f: *mut File, offset: i32, whence: i32) -> i32 {
+    _fseeki64(f, offset.into(), whence)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rewind(f: *mut File) {
+    _fseeki64(f, 0, 0);
+    clearerr(f);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _ftelli64(f: *mut File) -> i64 {
+    stream(f).and_then(|s| s.tell()).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ftell(f: *mut File) -> i32 {
+    i32::try_from(_ftelli64(f)).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fgetpos(f: *mut File, out: *mut i64) -> i32 {
+    let at = _ftelli64(f);
+    // SAFETY: contrato da função.
+    unsafe { out.write(at) };
+    status(at >= 0, 0)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fsetpos(f: *mut File, at: *const i64) -> i32 {
+    // SAFETY: idem.
+    _fseeki64(f, unsafe { at.read() }, 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn feof(f: *mut File) -> i32 {
+    stream(f).map_or(0, |s| s.eof.into())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ferror(f: *mut File) -> i32 {
+    stream(f).map_or(0, |s| s.error.into())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn clearerr(f: *mut File) {
+    if let Some(s) = stream(f) {
+        (s.eof, s.error) = (false, false);
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _fileno(f: *mut File) -> i32 {
     number(f).map_or(-1, |n| n as i32)
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn _isatty(fd: i32) -> i32 {
-    i32::from((0..3).contains(&fd)) * 0x40
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn fopen(_path: *const u8, _mode: *const u8) -> *mut File {
-    set_errno(ENOENT);
-    null_mut()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn fclose(f: *mut File) -> i32 {
-    status(number(f).is_some() && flush_all(), 0)
-}
-
-fn stdout() -> *mut File {
-    __iob_func().wrapping_add(1)
 }
 
 // Família `printf`. Uma `va_list` do Windows x64 é um ponteiro para palavras de 64

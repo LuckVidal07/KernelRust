@@ -6,13 +6,17 @@
 // Funções exportadas seguem os contratos publicados do Windows.
 #![allow(clippy::missing_safety_doc)]
 
+extern crate alloc;
+
 mod console;
+mod file;
 mod memory;
 mod module;
 mod sync;
 mod text;
 mod time;
 
+use alloc::alloc::{GlobalAlloc, Layout};
 use apoio::teb;
 use ntabi::{CURRENT_PROCESS, params, peb, status, teb as teb_at};
 
@@ -57,6 +61,47 @@ mod nt {
         pub fn NtYieldExecution() -> u32;
         pub fn NtQuerySystemTime(out: *mut u64) -> u32;
         pub fn NtQueryPerformanceCounter(counter: *mut u64, frequency: *mut u64) -> u32;
+        pub fn NtClose(h: u64) -> u32;
+        pub fn NtCreateFile(
+            out: *mut u64,
+            access: u32,
+            object: *const [usize; 6],
+            iosb: *mut [u64; 2],
+            size: *const u64,
+            attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea: usize,
+            ea_len: u32,
+        ) -> u32;
+        pub fn NtQueryInformationFile(h: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32) -> u32;
+        pub fn NtSetInformationFile(h: u64, iosb: *mut [u64; 2], data: *const u8, len: u32, class: u32) -> u32;
+        pub fn NtQueryDirectoryFile(
+            h: u64,
+            event: u64,
+            apc: u64,
+            context: u64,
+            iosb: *mut [u64; 2],
+            out: *mut u8,
+            len: u32,
+            class: u32,
+            single: u8,
+            pattern: *const [usize; 2],
+            restart: u8,
+        ) -> u32;
+        pub fn NtQueryFullAttributesFile(object: *const [usize; 6], out: *mut u8) -> u32;
+        pub fn NtQueryVolumeInformationFile(h: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32) -> u32;
+        pub fn NtFlushBuffersFile(h: u64, iosb: *mut [u64; 2]) -> u32;
+        pub fn NtDuplicateObject(
+            source_process: u64,
+            source: u64,
+            target_process: u64,
+            target: *mut u64,
+            access: u32,
+            attributes: u32,
+            options: u32,
+        ) -> u32;
         pub fn RtlExitUserProcess(code: u32) -> !;
         pub fn RtlNtStatusToDosError(status: u32) -> u32;
         pub fn RtlAllocateHeap(heap: usize, flags: u32, size: usize) -> *mut u8;
@@ -71,15 +116,25 @@ mod nt {
 }
 
 mod error {
+    pub const INVALID_FUNCTION: u32 = 1;
     pub const FILE_NOT_FOUND: u32 = 2;
+    pub const PATH_NOT_FOUND: u32 = 3;
     pub const INVALID_HANDLE: u32 = 6;
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
+    pub const SHARING_VIOLATION: u32 = 32;
     pub const NOT_SUPPORTED: u32 = 50;
+    pub const BAD_NETPATH: u32 = 53;
+    pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const MOD_NOT_FOUND: u32 = 126;
     pub const PROC_NOT_FOUND: u32 = 127;
+    pub const NEGATIVE_SEEK: u32 = 131;
+    pub const ALREADY_EXISTS: u32 = 183;
     pub const ENVVAR_NOT_FOUND: u32 = 203;
+    pub const FILENAME_EXCED_RANGE: u32 = 206;
+    pub const MORE_DATA: u32 = 234;
+    pub const DIRECTORY: u32 = 267;
 }
 
 const TRUE: i32 = 1;
@@ -236,24 +291,22 @@ pub extern "system" fn GetCommandLineW() -> *mut u16 {
     parameter_text(params::COMMAND_LINE)
 }
 
-// Arquivos: ainda não há sistema de arquivos visível aos programas.
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateFileW(_: *const u16, _: u32, _: u32, _: usize, _: u32, _: u32, _: u64) -> u64 {
-    SetLastError(error::FILE_NOT_FOUND);
-    u64::MAX
+/// Memória dinâmica das nossas próprias funções, no heap do processo.
+struct ProcessHeap;
+// SAFETY: o heap devolve blocos exclusivos, alinhados a 16 bytes; pedidos com
+// alinhamento maior são recusados.
+unsafe impl GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: chamada simples.
+        unsafe { nt::RtlAllocateHeap(memory::GetProcessHeap(), 0, layout.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
+        // SAFETY: contrato de GlobalAlloc.
+        unsafe { nt::RtlFreeHeap(memory::GetProcessHeap(), 0, p) };
+    }
 }
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateFileA(_: *const u8, _: u32, _: u32, _: usize, _: u32, _: u32, _: u64) -> u64 {
-    SetLastError(error::FILE_NOT_FOUND);
-    u64::MAX
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetFileAttributesW(_: *const u16) -> u32 {
-    SetLastError(error::FILE_NOT_FOUND);
-    u32::MAX
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn FindFirstFileExW(_: *const u16, _: u32, _: usize, _: u32, _: usize, _: u32) -> u64 {
-    SetLastError(error::FILE_NOT_FOUND);
-    u64::MAX
-}
+#[global_allocator]
+static HEAP: ProcessHeap = ProcessHeap;

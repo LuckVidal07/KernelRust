@@ -1,10 +1,11 @@
 //! `msvcrt.dll` do Fusao: a biblioteca C que programas compilados com MinGW usam.
-//! Cobre console, memória, textos e início do programa. Arquivos ainda não existem.
+//! Cobre console, arquivos, memória, textos e início do programa.
 #![no_std]
 #![allow(non_snake_case, non_upper_case_globals, suspicious_runtime_symbol_definitions)]
 // Funções exportadas seguem os contratos do C.
 #![allow(clippy::missing_safety_doc)]
 
+mod files;
 mod format;
 mod io;
 mod start;
@@ -21,8 +22,37 @@ mod k32 {
         pub fn HeapReAlloc(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;
         pub fn HeapFree(heap: usize, flags: u32, p: *mut u8) -> i32;
         pub fn GetStdHandle(which: u32) -> u64;
-        pub fn WriteFile(h: u64, buf: *const u8, len: u32, done: *mut u32, o: usize) -> i32;
-        pub fn ReadFile(h: u64, buf: *mut u8, len: u32, done: *mut u32, o: usize) -> i32;
+        pub fn WriteFile(h: u64, buf: *const u8, len: u32, done: *mut u32, o: *mut u64) -> i32;
+        pub fn ReadFile(h: u64, buf: *mut u8, len: u32, done: *mut u32, o: *mut u64) -> i32;
+        pub fn GetLastError() -> u32;
+        pub fn GetFileType(h: u64) -> u32;
+        pub fn CloseHandle(h: u64) -> i32;
+        pub fn FlushFileBuffers(h: u64) -> i32;
+        pub fn SetEndOfFile(h: u64) -> i32;
+        pub fn SetFilePointerEx(h: u64, distance: i64, new: *mut u64, method: u32) -> i32;
+        pub fn CreateFileA(p: *const u8, a: u32, s: u32, sec: usize, how: u32, f: u32, t: u64) -> u64;
+        pub fn CreateFileW(p: *const u16, a: u32, s: u32, sec: usize, how: u32, f: u32, t: u64) -> u64;
+        pub fn DeleteFileA(p: *const u8) -> i32;
+        pub fn DeleteFileW(p: *const u16) -> i32;
+        pub fn CreateDirectoryA(p: *const u8, sec: usize) -> i32;
+        pub fn CreateDirectoryW(p: *const u16, sec: usize) -> i32;
+        pub fn RemoveDirectoryA(p: *const u8) -> i32;
+        pub fn RemoveDirectoryW(p: *const u16) -> i32;
+        pub fn SetCurrentDirectoryA(p: *const u8) -> i32;
+        pub fn SetCurrentDirectoryW(p: *const u16) -> i32;
+        pub fn GetFullPathNameA(p: *const u8, cap: u32, out: *mut u8, part: *mut *mut u8) -> u32;
+        pub fn GetFullPathNameW(p: *const u16, cap: u32, out: *mut u16, part: *mut *mut u16) -> u32;
+        pub fn GetCurrentDirectoryA(cap: u32, out: *mut u8) -> u32;
+        pub fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32;
+        pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        pub fn GetFileAttributesA(p: *const u8) -> u32;
+        pub fn GetFileAttributesW(p: *const u16) -> u32;
+        pub fn GetFileAttributesExA(p: *const u8, level: u32, out: *mut u8) -> i32;
+        pub fn GetFileAttributesExW(p: *const u16, level: u32, out: *mut u8) -> i32;
+        pub fn GetFileInformationByHandle(h: u64, out: *mut u8) -> i32;
+        pub fn FindFirstFileA(p: *const u8, out: *mut u8) -> u64;
+        pub fn FindNextFileA(h: u64, out: *mut u8) -> i32;
+        pub fn FindClose(h: u64) -> i32;
         pub fn GetCommandLineA() -> *mut u8;
         pub fn GetTickCount64() -> u64;
         pub fn GetSystemTimeAsFileTime(out: *mut u64);
@@ -30,6 +60,7 @@ mod k32 {
     }
 }
 
+const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;

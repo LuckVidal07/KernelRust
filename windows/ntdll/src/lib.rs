@@ -39,6 +39,16 @@ calls! {
     NtYieldExecution = YieldExecution();
     NtQuerySystemTime = QuerySystemTime(out: *mut u64);
     NtQueryPerformanceCounter = QueryPerformanceCounter(counter: *mut u64, frequency: *mut u64);
+    NtClose = Close(h: u64);
+    NtCreateFile = CreateFile(out: *mut u64, access: u32, object: *const [usize; 6], iosb: *mut [u64; 2], size: *const u64, attributes: u32, share: u32, disposition: u32, options: u32, ea: usize, ea_len: u32);
+    NtOpenFile = OpenFile(out: *mut u64, access: u32, object: *const [usize; 6], iosb: *mut [u64; 2], share: u32, options: u32);
+    NtQueryInformationFile = QueryInformationFile(h: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32);
+    NtSetInformationFile = SetInformationFile(h: u64, iosb: *mut [u64; 2], data: *const u8, len: u32, class: u32);
+    NtQueryDirectoryFile = QueryDirectoryFile(h: u64, event: u64, apc: u64, context: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32, single: u8, pattern: *const [usize; 2], restart: u8);
+    NtQueryFullAttributesFile = QueryFullAttributesFile(object: *const [usize; 6], out: *mut u8);
+    NtQueryVolumeInformationFile = QueryVolumeInformationFile(h: u64, iosb: *mut [u64; 2], out: *mut u8, len: u32, class: u32);
+    NtFlushBuffersFile = FlushBuffersFile(h: u64, iosb: *mut [u64; 2]);
+    NtDuplicateObject = DuplicateObject(source_process: u64, source: u64, target_process: u64, target: *mut u64, access: u32, attributes: u32, options: u32);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
     FusaoConsoleSize = ConsoleSize(out: *mut u32);
@@ -82,6 +92,25 @@ pub extern "system" fn RtlNtStatusToDosError(s: u32) -> u32 {
         status::ENTRYPOINT_NOT_FOUND => 127,
         status::NOT_SUPPORTED => 50,
         status::NOT_IMPLEMENTED => 1,
+        status::OBJECT_PATH_NOT_FOUND => 3,
+        status::NO_SUCH_FILE | status::NO_SUCH_DEVICE => 2,
+        status::OBJECT_NAME_COLLISION => 183,
+        status::OBJECT_NAME_INVALID => 123,
+        status::SHARING_VIOLATION => 32,
+        status::NOT_A_DIRECTORY => 267,
+        status::FILE_IS_A_DIRECTORY => 5,
+        status::DIRECTORY_NOT_EMPTY => 145,
+        status::DISK_FULL => 112,
+        status::END_OF_FILE => 38,
+        status::NO_MORE_FILES => 18,
+        status::TOO_MANY_OPENED_FILES => 4,
+        status::BUFFER_OVERFLOW => 234,
+        status::INFO_LENGTH_MISMATCH => 24,
+        status::INVALID_INFO_CLASS => 87,
+        status::INVALID_DEVICE_REQUEST => 1,
+        status::FILE_TOO_LARGE => 223,
+        status::IO_DEVICE_ERROR => 1117,
+        status::DISK_CORRUPT_ERROR => 1393,
         _ => 317,
     }
 }

@@ -8,12 +8,14 @@ use crate::sync::Lock;
 use base::bootinfo::BootInfo;
 use base::frames::Frames;
 use base::heap::Heap;
-use base::layout::{HEAP, PAGE, PHYS_MAP};
-use base::paging::{MapError, Mapper, NO_EXEC, PRESENT, Phys, Table, WRITE};
+use base::layout::{DEVICES, HEAP, HEAP_MAX, PAGE, PHYS_MAP, align_up};
+use base::paging::{MapError, Mapper, NO_EXEC, PRESENT, Phys, Table, UNCACHED, WRITE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Tamanho inicial do heap e menor aumento quando ele enche.
 const HEAP_SIZE: u64 = 8 * 1024 * 1024;
+const HEAP_STEP: u64 = 1024 * 1024;
 
 /// Tabela de nível 4 do próprio kernel, sem nenhum programa.
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +36,14 @@ static HEAP_ALLOC: KernelHeap = KernelHeap(Lock::new(Heap::new()));
 // SAFETY: `Heap` devolve blocos exclusivos, alinhados e do tamanho pedido.
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if let Some(p) = self.0.lock().alloc(layout) {
+            return p.as_ptr();
+        }
+        // Folga para o alinhamento, que o início da área nova pode não ter.
+        let wanted = layout.size().saturating_add(layout.align()) as u64;
+        if !grow_heap(wanted) {
+            return core::ptr::null_mut();
+        }
         self.0.lock().alloc(layout).map_or(core::ptr::null_mut(), |p| p.as_ptr())
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
@@ -78,6 +88,43 @@ fn with_tables<R>(f: impl FnOnce(&mut Mapper<Window>) -> R) -> R {
 /// Mapeia um quadro como dados do kernel (sem execução).
 pub fn map_page(virt: u64, phys: u64) -> Result<(), MapError> {
     with_tables(|m| m.map(virt, phys, PAGE, WRITE | NO_EXEC, false))
+}
+
+/// Mapeia registradores de um dispositivo e devolve o endereço virtual.
+pub fn map_device(phys: u64, len: u64) -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(DEVICES);
+    let (start, end) = (phys & !(PAGE - 1), align_up(phys.checked_add(len)?, PAGE));
+    let virt = NEXT.fetch_add(end - start, Ordering::Relaxed);
+    with_tables(|m| m.map(virt, start, end - start, WRITE | NO_EXEC | UNCACHED, false)).ok()?;
+    Some(virt + (phys - start))
+}
+
+/// Aumenta o heap em pelo menos `min` bytes. A memória não volta ao sistema, mas é
+/// reutilizada pelo próprio heap.
+fn grow_heap(min: u64) -> bool {
+    static END: AtomicU64 = AtomicU64::new(HEAP + HEAP_SIZE);
+    if min > HEAP_MAX {
+        return false;
+    }
+    let len = align_up(min, HEAP_STEP);
+    // Deixa metade da memória que resta para os programas.
+    if len / PAGE > stats().free_frames as u64 / 2 {
+        return false;
+    }
+    let start = END.fetch_add(len, Ordering::Relaxed);
+    if start + len > HEAP + HEAP_MAX {
+        return false;
+    }
+    for at in (start..start + len).step_by(PAGE as usize) {
+        let Some(f) = alloc_frame() else { return false };
+        if map_page(at, f).is_err() {
+            free_frame(f);
+            return false;
+        }
+    }
+    // SAFETY: área recém-mapeada, usada só pelo heap.
+    unsafe { HEAP_ALLOC.0.lock().add(start as *mut u8, len as usize) };
+    true
 }
 
 pub fn unmap_page(virt: u64) -> Option<u64> {

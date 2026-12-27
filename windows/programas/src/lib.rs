@@ -31,6 +31,21 @@ unsafe extern "system" {
     pub fn TlsSetValue(i: u32, v: usize) -> i32;
     pub fn TlsGetValue(i: u32) -> usize;
     pub fn CreateFileW(p: *const u16, a: u32, s: u32, sec: usize, d: u32, f: u32, t: usize) -> usize;
+    pub fn ReadFile(h: usize, buf: *mut u8, len: u32, done: *mut u32, over: usize) -> i32;
+    pub fn WriteFile(h: usize, buf: *const u8, len: u32, done: *mut u32, over: usize) -> i32;
+    pub fn CloseHandle(h: usize) -> i32;
+    pub fn SetFilePointerEx(h: usize, distance: i64, new: *mut i64, method: u32) -> i32;
+    pub fn SetEndOfFile(h: usize) -> i32;
+    pub fn GetFileSizeEx(h: usize, out: *mut i64) -> i32;
+    pub fn GetFileAttributesW(p: *const u16) -> u32;
+    pub fn CreateDirectoryW(p: *const u16, security: usize) -> i32;
+    pub fn RemoveDirectoryW(p: *const u16) -> i32;
+    pub fn DeleteFileW(p: *const u16) -> i32;
+    pub fn CopyFileW(from: *const u16, to: *const u16, only_new: i32) -> i32;
+    pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    pub fn FindFirstFileW(p: *const u16, out: *mut u8) -> usize;
+    pub fn FindNextFileW(h: usize, out: *mut u8) -> i32;
+    pub fn FindClose(h: usize) -> i32;
 }
 
 pub struct Console;

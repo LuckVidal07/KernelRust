@@ -4,9 +4,10 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base",
+ "fs",
 ]
 
 [[package]]
@@ -20,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "apoio"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "autocfg"
@@ -30,11 +31,11 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "bcryptprimitives"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apoio",
 ]
@@ -138,6 +139,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fs"
+version = "0.4.0"
+dependencies = [
+ "base",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -222,10 +230,11 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abi",
  "base",
+ "fs",
  "linux",
  "nt",
  "spleen-font",
@@ -233,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "kernel32"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -247,7 +256,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abi",
  "base",
@@ -255,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "loader"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base",
  "uefi",
@@ -269,14 +278,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "msvcrt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apoio",
 ]
 
 [[package]]
 name = "nt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abi",
  "base",
@@ -285,11 +294,11 @@ dependencies = [
 
 [[package]]
 name = "ntabi"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "ntdll"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apoio",
  "base",
@@ -322,11 +331,11 @@ dependencies = [
 
 [[package]]
 name = "programas"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "programas-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apoio",
 ]
@@ -600,8 +609,9 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fatfs",
+ "fs",
  "gpt",
 ]

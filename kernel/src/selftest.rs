@@ -1,6 +1,7 @@
 //! Verificações feitas a cada boot, na máquina de verdade.
 
 use crate::arch::{cpu, timer, trap};
+use crate::disk::{self, Shared};
 use crate::{console, mm, print, println, process};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -9,8 +10,22 @@ use alloc::vec::Vec;
 use base::layout::{BOOT_STACK, PAGE, SCRATCH};
 use base::paging::{NO_EXEC, WRITE};
 use core::arch::asm;
+use fs::{Files, FsError};
 
 type Test = (&'static str, fn() -> bool);
+
+/// Deixado no disco quando tudo passa em `cargo xtask testar`.
+pub const PROOF: &[u8] = b"Todos os testes passaram.\n";
+
+/// Só rodam com um disco montado.
+const DISK_TESTS: &[Test] = &[
+    ("disco: grava, relê, apaga e devolve o espaço", disk_round_trip),
+    ("arquivos por programa Linux", || run_program("arquivos conferir /tmp/autoteste-l") == Some(0)),
+    ("arquivos por programa Windows", || run_program(r"arquivos.exe conferir C:\tmp\autoteste-w") == Some(0)),
+    ("um arquivo passa entre Linux e Windows", exchange),
+    ("vários programas usam o disco ao mesmo tempo", disk_sharing),
+    ("programa encerrado não deixa arquivos abertos", disk_leaks),
+];
 
 const TESTS: &[Test] = &[
     ("exceções são tratadas e o kernel continua", exceptions),
@@ -31,9 +46,13 @@ const TESTS: &[Test] = &[
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
-pub fn run() -> bool {
+/// Roda os testes. Sem disco, os que precisam dele são pulados, e com `complete` isso
+/// conta como falha.
+pub fn run(complete: bool) -> bool {
+    let disk = Shared.space().is_ok();
+    let disk_tests = if disk { DISK_TESTS } else { &[] };
     let mut passed = 0;
-    for (name, test) in TESTS {
+    for (name, test) in TESTS.iter().chain(disk_tests) {
         let ok = test();
         passed += usize::from(ok);
         console::set_color(if ok { console::OK } else { console::ERROR });
@@ -41,8 +60,12 @@ pub fn run() -> bool {
         console::set_color(console::TEXT);
         println!("{name}");
     }
-    println!("Autoteste: {passed} de {} passaram", TESTS.len());
-    passed == TESTS.len()
+    let total = TESTS.len() + disk_tests.len();
+    println!("Autoteste: {passed} de {total} passaram");
+    if !disk {
+        println!("Sem disco de dados: {} testes de arquivos foram pulados", DISK_TESTS.len());
+    }
+    passed == total && (disk || !complete)
 }
 
 fn exceptions() -> bool {
@@ -154,7 +177,7 @@ fn executables() -> bool {
 
 /// Roda um programa com limite de 20 segundos.
 fn run_program(line: &str) -> Option<i32> {
-    let pid = process::spawn(line).ok()?;
+    let pid = process::spawn(line, "/").ok()?;
     let code = process::wait_until(pid, timer::ticks() + 20 * timer::HZ);
     if code.is_none() {
         process::kill(pid);
@@ -201,7 +224,7 @@ fn isolation() -> bool {
 }
 
 fn preemption() -> bool {
-    let Ok(stuck) = process::spawn("violar laco") else { return false };
+    let Ok(stuck) = process::spawn("violar laco", "/") else { return false };
     let ok = run_program("teste um dois") == Some(0);
     let still_running = process::wait_until(stuck, 0).is_none();
     process::kill(stuck);
@@ -209,7 +232,7 @@ fn preemption() -> bool {
 }
 
 fn fpu() -> bool {
-    let pids: Vec<_> = (1..=3).filter_map(|i| process::spawn(["", "sse 1", "sse 2", "sse 3"][i]).ok()).collect();
+    let pids: Vec<_> = (1..=3).filter_map(|i| process::spawn(["", "sse 1", "sse 2", "sse 3"][i], "/").ok()).collect();
     pids.len() == 3 && pids.into_iter().all(|p| process::wait(p) == 0)
 }
 
@@ -222,4 +245,58 @@ fn process_leaks() -> bool {
         run_program("teste.exe um dois");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
+}
+
+fn temporary() {
+    // Já existe na imagem, mas pode ter sido apagada.
+    let _ = Shared.create_dir("/tmp");
+}
+
+fn disk_round_trip() -> bool {
+    temporary();
+    let path = "/tmp/autoteste-k";
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i ^ i >> 8) as u8).collect();
+    let _ = Shared.remove_file(path, false);
+    let before = Shared.space();
+    disk::write_file(path, &data).is_ok()
+        && Shared.sync().is_ok()
+        && disk::read_file(path, 1 << 20).is_ok_and(|d| d == data)
+        && Shared.remove_file(path, true).is_ok()
+        && Shared.stat(path) == Err(FsError::NotFound)
+        && Shared.space() == before
+}
+
+fn exchange() -> bool {
+    let ok = run_program("arquivos gravar /tmp/troca1") == Some(0)
+        && run_program(r"arquivos.exe ler C:\tmp\troca1") == Some(0)
+        && run_program(r"arquivos.exe gravar C:\tmp\TROCA2") == Some(0)
+        && run_program("arquivos ler /tmp/troca2") == Some(0);
+    ok && ["/tmp/troca1", "/tmp/troca2"].into_iter().all(|p| Shared.remove_file(p, true).is_ok())
+}
+
+fn disk_sharing() -> bool {
+    let lines = [
+        "arquivos conferir /tmp/autoteste-1",
+        r"arquivos.exe conferir C:\tmp\autoteste-2",
+        "arquivos conferir /tmp/autoteste-3",
+        r"arquivos.exe conferir C:\tmp\autoteste-4",
+    ];
+    let before = Shared.space();
+    let pids: Vec<_> = lines.iter().filter_map(|l| process::spawn(l, "/").ok()).collect();
+    let ok = pids.len() == lines.len() && pids.into_iter().fold(true, |ok, p| process::wait(p) == 0 && ok);
+    ok && Shared.space() == before
+}
+
+fn disk_leaks() -> bool {
+    let path = "/tmp/autoteste-x";
+    let access = 0xc000_0005u32 as i32;
+    for (program, target, code) in [("violar", path, 139), ("violar.exe", r"C:\tmp\autoteste-x", access)] {
+        // Cria o arquivo e morre por acesso inválido com ele aberto. A exclusão que
+        // exige o arquivo fechado mostra se o kernel o fechou.
+        let line = alloc::format!("{program} arquivo {target}");
+        if run_program(&line) != Some(code) || Shared.remove_file(path, true).is_err() {
+            return false;
+        }
+    }
+    true
 }

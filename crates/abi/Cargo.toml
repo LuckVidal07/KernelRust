@@ -12,4 +12,5 @@ workspace = true
 testing = ["dep:base"]
 
 [dependencies]
+fs = { path = "../fs" }
 base = { path = "../base", optional = true }

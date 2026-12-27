@@ -1,26 +1,39 @@
 //! Chamadas de sistema. Os números e formatos são os do Linux x86_64.
 
+use crate::files::{At, Table, read_path};
 use crate::load::STACK_SIZE;
+use abi::fs::Files;
 use abi::{Fault as Trap, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
 use base::layout::{PAGE, USER_TOP, align_up};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Errno {
+    Perm = 1,
     Noent = 2,
     Srch = 3,
+    Io = 5,
     Badf = 9,
     Again = 11,
     Nomem = 12,
     Acces = 13,
     Fault = 14,
+    Busy = 16,
     Exist = 17,
     Nodev = 19,
+    Notdir = 20,
+    Isdir = 21,
     Inval = 22,
+    Mfile = 24,
     Notty = 25,
+    Fbig = 27,
+    Nospc = 28,
     Spipe = 29,
     Range = 34,
+    Nametoolong = 36,
     Nosys = 38,
+    Notempty = 39,
+    Opnotsupp = 95,
 }
 use Errno::*;
 
@@ -35,49 +48,29 @@ impl From<MemError> for Errno {
     }
 }
 
-type Res = Result<u64, Errno>;
+pub type Res = Result<u64, Errno>;
 
-const NS: u64 = 1_000_000_000;
+pub const NS: u64 = 1_000_000_000;
 /// Maior bloco copiado por vez entre o programa e o kernel.
-const CHUNK: usize = 1024;
+pub const CHUNK: usize = 1024;
 
 pub struct LinuxProcess {
     heap_start: u64,
     heap_end: u64,
-    /// Entrada, saída e erro. Ainda não há outros arquivos.
-    open: [bool; 3],
+    files: Table,
 }
 
+/// AT_FDCWD: caminhos relativos partem da pasta atual.
+const CWD: u64 = -100i64 as u64;
+
 impl LinuxProcess {
-    pub fn new(heap_start: u64) -> Self {
-        Self { heap_start, heap_end: heap_start, open: [true; 3] }
+    pub fn new(heap_start: u64, cwd: &str) -> Self {
+        Self { heap_start, heap_end: heap_start, files: Table::new(cwd) }
     }
 
-    fn check_fd(&self, fd: u64) -> Result<(), Errno> {
-        // Descritores são `int`: só os 32 bits baixos contam.
-        let open = self.open.get(fd as u32 as usize).copied().unwrap_or(false);
-        if open { Ok(()) } else { Err(Badf) }
-    }
-
-    fn write(&self, fd: u64, mut addr: u64, len: u64, sys: &mut dyn Services) -> Res {
-        self.check_fd(fd)?;
-        let mut done = 0;
-        let mut buf = [0; CHUNK];
-        while done < len {
-            let n = (len - done).min(CHUNK as u64);
-            let part = &mut buf[..n as usize];
-            if let Err(e) = sys.memory().read(addr, part) {
-                return if done > 0 { Ok(done) } else { Err(e.into()) };
-            }
-            sys.console_write(part);
-            done += n;
-            addr += n;
-        }
-        Ok(done)
-    }
-
-    fn writev(&self, fd: u64, iov: u64, count: u64, sys: &mut dyn Services) -> Res {
-        self.check_fd(fd)?;
+    /// `readv` e `writev`.
+    fn vector(&mut self, fd: u64, iov: u64, count: u64, write: bool, sys: &mut dyn Services) -> Res {
+        self.files.check(fd)?;
         if count > 1024 {
             return Err(Inval);
         }
@@ -87,24 +80,23 @@ impl LinuxProcess {
             if len == 0 {
                 continue;
             }
-            match self.write(fd, base, len, sys) {
-                Ok(n) => done += n,
+            let part = if write {
+                self.files.write(fd, base, len, At::Current, sys)
+            } else {
+                self.files.read(fd, base, len, At::Current, sys)
+            };
+            match part {
+                Ok(n) => {
+                    done += n;
+                    if n < len {
+                        break;
+                    }
+                }
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),
             }
         }
         Ok(done)
-    }
-
-    fn read(&self, fd: u64, addr: u64, len: u64, sys: &mut dyn Services) -> Res {
-        self.check_fd(fd)?;
-        if len == 0 {
-            return Ok(0);
-        }
-        let mut buf = [0; CHUNK];
-        let n = sys.console_read(&mut buf[..len.min(CHUNK as u64) as usize]);
-        sys.memory().write(addr, &buf[..n])?;
-        Ok(n as u64)
     }
 
     fn brk(&mut self, want: u64, mem: &mut dyn Memory) -> u64 {
@@ -123,7 +115,7 @@ impl LinuxProcess {
         self.heap_end
     }
 
-    fn poll(&self, fds: u64, count: u64, timeout: u64, sys: &mut dyn Services) -> Res {
+    fn poll(&mut self, fds: u64, count: u64, timeout: u64, sys: &mut dyn Services) -> Res {
         if count > 64 {
             return Err(Inval);
         }
@@ -136,7 +128,7 @@ impl LinuxProcess {
             let mut fd = [0; 4];
             sys.memory().read(at, &mut fd)?;
             let fd = i32::from_le_bytes(fd);
-            let invalid = fd >= 0 && self.check_fd(fd as u64).is_err();
+            let invalid = fd >= 0 && self.files.check(fd as u64).is_err();
             let revents: u16 = if invalid { 0x20 } else { 0 }; // POLLNVAL
             ready += u64::from(invalid);
             sys.memory().write(at + 6, &revents.to_le_bytes())?;
@@ -144,19 +136,43 @@ impl LinuxProcess {
         Ok(ready)
     }
 
-    fn fstat(&self, fd: u64, buf: u64, mem: &mut dyn Memory) -> Res {
-        self.check_fd(fd)?;
-        let mut st = [0u8; 144];
-        st[16] = 1; // st_nlink
-        st[24..28].copy_from_slice(&0o20620u32.to_le_bytes()); // dispositivo de caracteres
-        st[40..48].copy_from_slice(&0x501u64.to_le_bytes()); // /dev/console
-        st[56..64].copy_from_slice(&(CHUNK as u64).to_le_bytes()); // st_blksize
-        mem.write(buf, &st)?;
-        Ok(0)
+    /// `mmap` de um arquivo: páginas comuns preenchidas com uma cópia do conteúdo.
+    fn map_file(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
+        const SHARED: u64 = 1;
+        let want = prot(r.rdx)?;
+        if !r.r9.is_multiple_of(PAGE) {
+            return Err(Inval);
+        }
+        let (id, offset) = self.files.map(r.r8, r.r9, r.r10 & 3 == SHARED, want.write)?;
+        let size = sys.files().info(id)?.size.saturating_sub(offset).min(r.rsi);
+        let anonymous = SyscallRegs { rdx: 3, r10: r.r10 | 0x20, ..*r };
+        let at = mmap(&anonymous, sys.memory())?;
+        let len = page_len(r.rsi)?;
+        let mut buf = alloc::vec![0; size.min(64 * 1024) as usize];
+        let mut done = 0;
+        let mut fill = || -> Result<(), Errno> {
+            while done < size {
+                let n = (size - done).min(buf.len() as u64) as usize;
+                let n = sys.files().read_at(id, offset + done, &mut buf[..n])?;
+                if n == 0 {
+                    break;
+                }
+                sys.memory().write(at + done, &buf[..n])?;
+                done += n as u64;
+            }
+            Ok(sys.memory().protect(at, len, want)?)
+        };
+        if let Err(e) = fill() {
+            let _ = sys.memory().unmap(at, len);
+            return Err(e);
+        }
+        Ok(at)
     }
 
-    fn ioctl(&self, fd: u64, request: u64, arg: u64, sys: &mut dyn Services) -> Res {
-        self.check_fd(fd)?;
+    fn ioctl(&mut self, fd: u64, request: u64, arg: u64, sys: &mut dyn Services) -> Res {
+        if !self.files.is_console(fd)? {
+            return Err(Notty);
+        }
         match request as u32 {
             // TCGETS: modo linha, com eco.
             0x5401 => {
@@ -182,16 +198,15 @@ impl LinuxProcess {
     fn call(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
         let (a, b, c, d) = (r.rdi, r.rsi, r.rdx, r.r10);
         match r.rax {
-            0 => self.read(a, b, c, sys),
-            1 => self.write(a, b, c, sys),
-            3 => {
-                self.check_fd(a)?;
-                self.open[a as u32 as usize] = false;
-                Ok(0)
-            }
-            5 => self.fstat(a, b, sys.memory()),
+            0 => self.files.read(a, b, c, At::Current, sys),
+            1 => self.files.write(a, b, c, At::Current, sys),
+            2 => self.files.open_at(CWD, a, b, sys),
+            3 => self.files.close(a, sys.files()),
+            4 | 6 => self.files.stat_at(CWD, a, b, sys),
+            5 => self.files.fstat(a, b, sys),
             7 => self.poll(a, b, c, sys),
-            8 => self.check_fd(a).and(Err(Spipe)),
+            8 => self.files.seek(a, b, c, sys),
+            9 if d & 0x20 == 0 => self.map_file(r, sys),
             9 => mmap(r, sys.memory()),
             10 => {
                 let prot = prot(c)?;
@@ -223,29 +238,55 @@ impl LinuxProcess {
             // rt_sigprocmask
             14 => optional(sys.memory(), c, &[0; 8]),
             16 => self.ioctl(a, b, c, sys),
-            20 => self.writev(a, b, c, sys),
+            17 | 18 if d > i64::MAX as u64 => Err(Inval),
+            17 => self.files.read(a, b, c, At::Offset(d), sys),
+            18 => self.files.write(a, b, c, At::Offset(d), sys),
+            19 => self.vector(a, b, c, false, sys),
+            20 => self.vector(a, b, c, true, sys),
+            21 => self.files.exists(CWD, a, sys),
             24 => {
                 sys.yield_now();
                 Ok(0)
             }
             28 => Ok(0), // madvise: apenas sugestão
+            32 => self.files.dup(a, 0, false),
+            33 if a as u32 == b as u32 => self.files.check(a).map(|_| b),
+            33 => self.files.dup_to(a, b, false, sys.files()),
             35 => sleep(a, sys),
             39 | 186 => Ok(sys.pid().into()),
             63 => uname(a, sys.memory()),
-            72 => {
-                self.check_fd(a)?;
-                match b {
-                    1 | 2 => Ok(0), // F_GETFD, F_SETFD
-                    3 => Ok(2),     // F_GETFL: leitura e escrita
-                    _ => Err(Inval),
-                }
+            72 => self.files.fcntl(a, b, c),
+            73 | 221 => self.files.check(a).map(|_| 0), // flock e fadvise
+            74 | 75 | 306 => {
+                self.files.check(a)?;
+                sys.files().sync()?;
+                Ok(0)
             }
-            79 => {
-                if b < 2 {
-                    return Err(Range);
+            76 => self.files.truncate(a, b, sys),
+            77 => self.files.ftruncate(a, b, sys),
+            79 => self.files.getcwd(a, b, sys.memory()),
+            80 => self.files.chdir(a, sys),
+            81 => self.files.fchdir(a),
+            82 => self.files.rename([CWD, a, CWD, b], 0, sys),
+            83 => self.files.mkdir(CWD, a, sys),
+            84 => self.files.unlink(CWD, a, true, sys),
+            85 => self.files.open_at(CWD, a, 0o1101, sys), // creat
+            87 => self.files.unlink(CWD, a, false, sys),
+            86 | 88 | 265 | 266 => Err(Perm), // atalhos: FAT não tem
+            89 => self.files.readlink(CWD, a, sys),
+            // chmod e chown: aceitas sem efeito, porque FAT não guarda donos nem
+            // permissões.
+            90 | 92 | 94 => self.files.exists(CWD, a, sys),
+            91 | 93 => self.files.check(a).map(|_| 0),
+            260 | 268 => self.files.exists(a, b, sys),
+            95 => Ok(0o22),
+            132 | 235 | 261 | 280 => {
+                let (dir, path, times) = if r.rax < 260 { (CWD, a, b) } else { (a, b, c) };
+                match (r.rax, times) {
+                    (132, 1..) => Err(Nosys), // utime usa outro formato
+                    (280, _) => self.files.set_times(dir, path, times, NS, sys),
+                    _ => self.files.set_times(dir, path, times, 1_000_000, sys),
                 }
-                sys.memory().write(a, b"/\0")?;
-                Ok(2)
             }
             96 => {
                 let t = realtime(sys);
@@ -255,6 +296,14 @@ impl LinuxProcess {
             // Sem usuários ainda: tudo é 0. getppid idem.
             102 | 104 | 107 | 108 | 110 => Ok(0),
             131 => optional(sys.memory(), b, &[0; 24]), // sigaltstack
+            // prctl: só PR_SET_NAME, cujo nome não é mostrado em lugar nenhum.
+            157 => {
+                if a == 15 {
+                    Ok(0)
+                } else {
+                    Err(Inval)
+                }
+            }
             158 => match a {
                 0x1002 if sys.set_tls(b) => Ok(0), // ARCH_SET_FS
                 _ => Err(Inval),
@@ -276,6 +325,19 @@ impl LinuxProcess {
                 _ => Err(Nosys),
             },
             218 => Ok(sys.pid().into()), // set_tid_address
+            137 => {
+                self.files.exists(CWD, a, sys)?;
+                self.files.statfs(b, sys)
+            }
+            138 => {
+                self.files.check(a)?;
+                self.files.statfs(b, sys)
+            }
+            162 => {
+                let _ = sys.files().sync();
+                Ok(0)
+            }
+            217 => self.files.list(a, b, c, sys),
             228 => {
                 let t = clock(a, sys)?;
                 sys.memory().write(b, &pair(t / NS, t % NS))?;
@@ -297,12 +359,27 @@ impl LinuxProcess {
                 if d == 0 { Ok(0) } else { rlimit(b, d, sys.memory()) }
             }
             318 => getrandom(a, b, sys),
-            262 if d & 0x1000 != 0 => self.fstat(a, c, sys.memory()), // AT_EMPTY_PATH
-            // Ainda não há sistema de arquivos: nenhum caminho existe.
-            2 | 4 | 6 | 21 | 59 | 89 | 257 | 262 | 267 | 269 => Err(Noent),
-            // Conhecidas e propositalmente ausentes: mremap, statx e rseq. Os
-            // programas têm alternativa para quando faltam.
-            25 | 332 | 334 => Err(Nosys),
+            257 => self.files.open_at(a, b, c, sys),
+            258 => self.files.mkdir(a, b, sys),
+            262 => {
+                // AT_EMPTY_PATH com texto vazio: o próprio descritor.
+                if d & 0x1000 != 0 && read_path(sys.memory(), b)?.is_empty() {
+                    return self.files.fstat(a, c, sys);
+                }
+                self.files.stat_at(a, b, c, sys)
+            }
+            263 => self.files.unlink(a, b, c & 0x200 != 0, sys),
+            264 => self.files.rename([a, b, c, d], 0, sys),
+            316 => self.files.rename([a, b, c, d], r.r8, sys),
+            267 => self.files.readlink(a, b, sys),
+            269 | 439 => self.files.exists(a, b, sys),
+            285 => Err(Opnotsupp), // fallocate
+            292 if a as u32 == b as u32 => Err(Inval),
+            292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys.files()),
+            59 => Err(Noent), // execve: ainda não há como trocar de programa
+            // Conhecidas e propositalmente ausentes: mremap, sendfile,
+            // copy_file_range, statx e rseq. Os programas têm alternativa.
+            25 | 40 | 326 | 332 | 334 => Err(Nosys),
             n => {
                 sys.log_unknown(n);
                 Err(Nosys)
@@ -312,6 +389,10 @@ impl LinuxProcess {
 }
 
 impl Process for LinuxProcess {
+    fn finish(&mut self, files: &mut dyn Files) {
+        self.files.close_all(files);
+    }
+
     fn fault_code(&self, fault: Trap) -> i32 {
         128 + match fault {
             Trap::IllegalInstruction => 4,
@@ -342,7 +423,7 @@ impl Process for LinuxProcess {
     }
 }
 
-fn read_words<const N: usize>(mem: &mut dyn Memory, addr: u64) -> Result<[u64; N], Errno> {
+pub fn read_words<const N: usize>(mem: &mut dyn Memory, addr: u64) -> Result<[u64; N], Errno> {
     let mut out = [0; N];
     for (i, w) in out.iter_mut().enumerate() {
         let mut b = [0; 8];
@@ -350,6 +431,16 @@ fn read_words<const N: usize>(mem: &mut dyn Memory, addr: u64) -> Result<[u64; N
         *w = u64::from_le_bytes(b);
     }
     Ok(out)
+}
+
+/// `stat` do console e dos demais dispositivos.
+pub fn console_stat() -> [u8; 144] {
+    let mut st = [0u8; 144];
+    st[16] = 1; // st_nlink
+    st[24..28].copy_from_slice(&0o20620u32.to_le_bytes()); // dispositivo de caracteres
+    st[40..48].copy_from_slice(&0x501u64.to_le_bytes()); // /dev/console
+    st[56..64].copy_from_slice(&(CHUNK as u64).to_le_bytes()); // st_blksize
+    st
 }
 
 fn pair(a: u64, b: u64) -> [u8; 16] {
@@ -479,7 +570,7 @@ mod tests {
     fn setup() -> (LinuxProcess, Fake) {
         let mut f = Fake::default();
         f.map(BUF, 4 * PAGE, Prot::RW).unwrap();
-        (LinuxProcess::new(0x20_0000), f)
+        (LinuxProcess::new(0x20_0000, "/"), f)
     }
 
     #[test]
@@ -553,7 +644,7 @@ mod tests {
         assert_eq!(call(&mut p, &mut s, 9999, [0; 4]), err(Nosys));
         assert_eq!(s.unknown, [9999]);
         assert_eq!(call(&mut p, &mut s, 318, [BUF, 16, 0, 0]), err(Nosys));
-        assert_eq!(call(&mut p, &mut s, 257, [0; 4]), err(Noent));
+        assert_eq!(call(&mut p, &mut s, 257, [0; 4]), err(Fault));
     }
 
     #[test]
@@ -563,5 +654,115 @@ mod tests {
         assert_eq!(go(231, 0x1ff, 0), Outcome::Exit(255));
         assert_eq!(go(200, 7, 6), Outcome::Exit(134));
         assert_eq!(go(62, 1, 9), Outcome::Return(-3i64 as u64));
+    }
+
+    const NAME: u64 = BUF + 0x800;
+    fn at(p: &mut LinuxProcess, s: &mut Fake, n: u64, name: &str, rest: [u64; 2]) -> i64 {
+        s.write(NAME, name.as_bytes()).unwrap();
+        s.write(NAME + name.len() as u64, &[0]).unwrap();
+        call(p, s, n, [NAME, rest[0], rest[1], 0])
+    }
+
+    #[test]
+    fn files() {
+        let (mut p, mut s) = setup();
+        assert_eq!(at(&mut p, &mut s, 83, "/d", [0o755, 0]), 0);
+        assert_eq!(at(&mut p, &mut s, 80, "d", [0, 0]), 0);
+        assert_eq!(at(&mut p, &mut s, 2, "a.txt", [0, 0]), err(Noent));
+        assert_eq!(at(&mut p, &mut s, 2, "a.txt", [0o302, 0o644]), 3);
+        assert_eq!(at(&mut p, &mut s, 2, "a.txt", [0o302, 0o644]), err(Exist));
+        assert_eq!(at(&mut p, &mut s, 2, "a.txt/", [0, 0]), err(Notdir));
+        s.write(BUF, b"0123456789").unwrap();
+        assert_eq!(call(&mut p, &mut s, 1, [3, BUF, 10, 0]), 10);
+        // `dup` compartilha a posição; `pread` não a muda.
+        assert_eq!(call(&mut p, &mut s, 32, [3, 0, 0, 0]), 4);
+        assert_eq!(call(&mut p, &mut s, 8, [4, 4, 0, 0]), 4);
+        assert_eq!(call(&mut p, &mut s, 17, [3, BUF, 3, 7]), 3);
+        assert_eq!(call(&mut p, &mut s, 0, [3, BUF + 3, 100, 0]), 6);
+        let mut b = [0; 9];
+        s.read(BUF, &mut b).unwrap();
+        assert_eq!(&b, b"789456789");
+        assert_eq!(call(&mut p, &mut s, 8, [3, -11i64 as u64, 2, 0]), err(Inval));
+        // Só leitura; só escrita; fim do arquivo.
+        assert_eq!(at(&mut p, &mut s, 2, "/d/a.txt", [0, 0]), 5);
+        assert_eq!(call(&mut p, &mut s, 1, [5, BUF, 1, 0]), err(Badf));
+        assert_eq!(at(&mut p, &mut s, 2, "/d/a.txt", [0o2001, 0]), 6);
+        assert_eq!(call(&mut p, &mut s, 0, [6, BUF, 1, 0]), err(Badf));
+        assert_eq!(call(&mut p, &mut s, 1, [6, BUF, 2, 0]), 2);
+        assert_eq!(call(&mut p, &mut s, 5, [5, BUF, 0, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + 48).unwrap(), [12]);
+        // `mmap` de arquivo, com o resto da página zerado.
+        let r = SyscallRegs { rax: 9, rsi: 5000, rdx: 1, r10: 2, r8: 3, ..Default::default() };
+        let Outcome::Return(m) = p.syscall(&r, &mut s) else { panic!() };
+        let mut b = [1; 13];
+        s.read(m, &mut b).unwrap();
+        assert_eq!(&b, b"012345678978\0");
+        assert!(s.write(m, &[0]).is_err());
+        // Apagado continua legível por quem o tem aberto.
+        assert_eq!(at(&mut p, &mut s, 87, "a.txt", [0, 0]), 0);
+        assert_eq!(at(&mut p, &mut s, 4, "a.txt", [BUF, 0]), err(Noent));
+        assert_eq!(call(&mut p, &mut s, 5, [5, BUF, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 17, [5, BUF, 100, 0]), 12);
+        assert_eq!(call(&mut p, &mut s, 77, [3, 0, 0, 0]), 0);
+        let (total, free) = s.volume.space().unwrap();
+        p.finish(&mut s.volume);
+        assert_eq!(s.volume.space().unwrap(), (total, free));
+        assert_eq!(call(&mut p, &mut s, 1, [1, BUF, 1, 0]), err(Badf));
+    }
+
+    #[test]
+    fn directories() {
+        let (mut p, mut s) = setup();
+        for n in ["/um", "/um/dois", "/um/três"] {
+            assert_eq!(at(&mut p, &mut s, 83, n, [0o755, 0]), 0);
+        }
+        assert_eq!(at(&mut p, &mut s, 2, "/um", [1, 0]), err(Isdir));
+        assert_eq!(at(&mut p, &mut s, 2, "/um", [0o200000, 0]), 3);
+        // Um espaço pequeno entrega a lista em partes, sem perder nem repetir.
+        let mut names = vec![];
+        loop {
+            let n = call(&mut p, &mut s, 217, [3, BUF, 40, 0]);
+            if n == 0 {
+                break;
+            }
+            let mut b = vec![0; n as usize];
+            s.read(BUF, &mut b).unwrap();
+            let mut rest = &b[..];
+            while !rest.is_empty() {
+                let size = u16::from_le_bytes([rest[16], rest[17]]) as usize;
+                let name = rest[19..size].split(|&c| c == 0).next().unwrap();
+                names.push(String::from_utf8(name.to_vec()).unwrap());
+                rest = &rest[size..];
+            }
+        }
+        assert_eq!(names, [".", "..", "dois", "três"]);
+        assert_eq!(call(&mut p, &mut s, 217, [3, BUF, 8, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 8, [3, 0, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 217, [3, BUF, 8, 0]), err(Inval));
+        // Caminho relativo a um descritor.
+        s.write(NAME, b"dois\0").unwrap();
+        assert_eq!(call(&mut p, &mut s, 263, [3, NAME, 0, 0]), err(Isdir));
+        assert_eq!(call(&mut p, &mut s, 263, [3, NAME, 0x200, 0]), 0);
+        assert_eq!(at(&mut p, &mut s, 84, "/um", [0, 0]), err(Notempty));
+        assert_eq!(at(&mut p, &mut s, 80, "/um/três/../três", [0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 79, [BUF, 9, 0, 0]), err(Range));
+        assert_eq!(call(&mut p, &mut s, 79, [BUF, 10, 0, 0]), 10);
+        assert_eq!(at(&mut p, &mut s, 2, "/dev/null", [2, 0]), 4);
+        assert_eq!(call(&mut p, &mut s, 1, [4, BUF, 50, 0]), 50);
+        assert_eq!(call(&mut p, &mut s, 0, [4, BUF, 50, 0]), 0);
+    }
+
+    #[test]
+    fn descriptors_run_out_cleanly() {
+        let (mut p, mut s) = setup();
+        for fd in 3..256 {
+            assert_eq!(call(&mut p, &mut s, 32, [1, 0, 0, 0]), fd);
+        }
+        assert_eq!(call(&mut p, &mut s, 32, [1, 0, 0, 0]), err(Mfile));
+        // Não pode criar o arquivo e depois falhar.
+        assert_eq!(at(&mut p, &mut s, 2, "/novo", [0o102, 0]), err(Mfile));
+        assert_eq!(at(&mut p, &mut s, 4, "/novo", [BUF, 0]), err(Noent));
+        assert_eq!(call(&mut p, &mut s, 33, [1, 300, 0, 0]), err(Badf));
+        assert_eq!(call(&mut p, &mut s, 33, [1, 10, 0, 0]), 10);
     }
 }

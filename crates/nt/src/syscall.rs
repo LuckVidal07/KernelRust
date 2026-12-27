@@ -1,21 +1,22 @@
 //! Chamadas de sistema feitas pela nossa `ntdll`.
 
+use crate::files::{Handles, read_library};
 use crate::pe::Image;
+use abi::fs::Files;
 use abi::{Fault, LoadError, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use base::layout::{PAGE, USER_MIN, USER_TOP, align_down, align_up};
-use ntabi::{CURRENT_PROCESS, Call, STDERR, STDIN, STDOUT, mem, status, teb};
+use ntabi::{CURRENT_PROCESS, Call, mem, status, teb};
 
-type Res = Result<(), u32>;
+pub type Res = Result<(), u32>;
 
-const CHUNK: usize = 1024;
 /// Limite de reservas por processo, para conter o uso de memória do kernel.
 const MAX_REGIONS: usize = 4096;
 /// Intervalos de 100 ns entre 1601 e 1970.
-const EPOCH_1601: u64 = 116_444_736_000_000_000;
+pub const EPOCH_1601: u64 = 116_444_736_000_000_000;
 
-fn code(e: MemError) -> u32 {
+pub fn code(e: MemError) -> u32 {
     match e {
         MemError::BadAddress => status::ACCESS_VIOLATION,
         MemError::Overlap => status::CONFLICTING_ADDRESSES,
@@ -29,63 +30,14 @@ pub struct NtProcess {
     started: bool,
     /// Reservas de `NtAllocateVirtualMemory`: base e tamanho.
     regions: BTreeMap<u64, u64>,
-    /// Falta entregar o `\n` de um fim de linha já iniciado.
-    pending_lf: bool,
+    files: Handles,
+    /// Pasta do programa, onde também se procuram DLLs.
+    folder: String,
 }
 
 impl NtProcess {
-    pub fn new(teb: u64) -> Self {
-        Self { teb, started: false, regions: BTreeMap::new(), pending_lf: false }
-    }
-
-    fn write_file(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let (iosb, mut addr, len) = (a.stack(0, sys)?, a.stack(1, sys)?, a.stack(2, sys)? as u32);
-        if a.0.r10 != STDOUT && a.0.r10 != STDERR {
-            return Err(status::INVALID_HANDLE);
-        }
-        let mut buf = [0; CHUNK];
-        let mut left = len as usize;
-        while left > 0 {
-            let part = &mut buf[..left.min(CHUNK)];
-            sys.memory().read(addr, part).map_err(code)?;
-            sys.console_write(part);
-            left -= part.len();
-            addr += part.len() as u64;
-        }
-        finish_io(iosb, len, sys)
-    }
-
-    fn read_file(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
-        let (iosb, addr, len) = (a.stack(0, sys)?, a.stack(1, sys)?, a.stack(2, sys)? as u32 as usize);
-        if a.0.r10 != STDIN {
-            return Err(status::INVALID_HANDLE);
-        }
-        let mut buf = [0; CHUNK];
-        let n = self.read_console(&mut buf[..len.min(CHUNK)], sys);
-        sys.memory().write(addr, &buf[..n]).map_err(code)?;
-        finish_io(iosb, n as u32, sys)
-    }
-
-    /// Lê do console trocando o fim de linha por `\r\n`, como no Windows.
-    fn read_console(&mut self, buf: &mut [u8], sys: &mut dyn Services) -> usize {
-        if buf.is_empty() {
-            return 0;
-        }
-        if core::mem::take(&mut self.pending_lf) {
-            buf[0] = b'\n';
-            return 1;
-        }
-        let room = (buf.len() - 1).max(1);
-        let n = sys.console_read(&mut buf[..room]);
-        if n > 0 && buf[n - 1] == b'\n' {
-            buf[n - 1] = b'\r';
-            if n < buf.len() {
-                buf[n] = b'\n';
-                return n + 1;
-            }
-            self.pending_lf = true;
-        }
-        n
+    pub fn new(teb: u64, folder: String) -> Self {
+        Self { teb, started: false, regions: BTreeMap::new(), files: Handles::new(), folder }
     }
 
     /// Reserva que contém `addr`.
@@ -219,8 +171,23 @@ impl NtProcess {
         }
         match call {
             Call::TerminateProcess => Err(status::INVALID_HANDLE), // o próprio é tratado antes
-            Call::WriteFile => self.write_file(a, sys),
-            Call::ReadFile => self.read_file(a, sys),
+            Call::WriteFile => self.files.write(a, sys),
+            Call::ReadFile => self.files.read(a, sys),
+            Call::Close => self.files.close(r.r10, sys.files()),
+            Call::CreateFile => self.files.create(a, false, sys),
+            Call::OpenFile => self.files.create(a, true, sys),
+            Call::QueryInformationFile => self.files.query(a, sys),
+            Call::SetInformationFile => self.files.set(a, sys),
+            Call::QueryDirectoryFile => self.files.list(a, sys),
+            Call::QueryFullAttributesFile => self.files.attributes(a, sys),
+            Call::QueryVolumeInformationFile => self.files.volume(a, sys),
+            Call::FlushBuffersFile => self.files.flush(a, sys),
+            Call::DuplicateObject => {
+                if r.r10 != CURRENT_PROCESS || r.r8 != CURRENT_PROCESS {
+                    return Err(status::INVALID_HANDLE);
+                }
+                self.files.duplicate(a, sys)
+            }
             Call::AllocateVirtualMemory => self.allocate(a, sys),
             Call::FreeVirtualMemory => self.free(a, sys),
             Call::ProtectVirtualMemory => {
@@ -269,7 +236,14 @@ impl NtProcess {
                 let name = name.get_mut(..r.rdx as usize).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
                 sys.memory().read(r.r10, name).map_err(code)?;
                 let name = String::from_utf8_lossy(name);
-                let bytes = sys.file(&name).ok_or(status::DLL_NOT_FOUND)?;
+                let from_disk;
+                let bytes = match sys.file(&name) {
+                    Some(b) => b,
+                    None => {
+                        from_disk = read_library(&self.folder, &name, sys)?;
+                        &from_disk
+                    }
+                };
                 let base = Image::parse(bytes).and_then(|i| i.map(sys.memory())).map_err(|e| match e {
                     LoadError::Memory(e) => code(e),
                     _ => status::INVALID_IMAGE_FORMAT,
@@ -294,6 +268,10 @@ impl NtProcess {
 }
 
 impl Process for NtProcess {
+    fn finish(&mut self, files: &mut dyn Files) {
+        self.files.close_all(files);
+    }
+
     fn syscall(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
         if !core::mem::replace(&mut self.started, true) {
             // O número do processo só existe depois do carregamento.
@@ -325,23 +303,23 @@ impl Process for NtProcess {
     }
 }
 
-struct Args<'a>(&'a SyscallRegs);
+pub struct Args<'a>(pub &'a SyscallRegs);
 
 impl Args<'_> {
     /// Argumentos a partir do quinto, que ficam na pilha.
-    fn stack(&self, i: u64, sys: &mut dyn Services) -> Result<u64, u32> {
+    pub fn stack(&self, i: u64, sys: &mut dyn Services) -> Result<u64, u32> {
         read_u64(sys.memory(), self.0.rsp.wrapping_add(0x28 + i * 8))
     }
 }
 
-fn read_u64(m: &mut dyn Memory, addr: u64) -> Result<u64, u32> {
+pub fn read_u64(m: &mut dyn Memory, addr: u64) -> Result<u64, u32> {
     let mut b = [0; 8];
     m.read(addr, &mut b).map_err(code)?;
     Ok(u64::from_le_bytes(b))
 }
 
 /// Preenche `IO_STATUS_BLOCK`.
-fn finish_io(iosb: u64, done: u32, sys: &mut dyn Services) -> Res {
+pub fn finish_io(iosb: u64, done: u32, sys: &mut dyn Services) -> Res {
     let mut b = [0; 16];
     b[8..12].copy_from_slice(&done.to_le_bytes());
     sys.memory().write(iosb, &b).map_err(code)
@@ -393,12 +371,13 @@ fn commit(m: &mut dyn Memory, base: u64, len: u64, prot: Prot, fresh: bool) -> R
 mod tests {
     use super::*;
     use abi::testing::Fake;
+    use ntabi::{STDIN, STDOUT, info};
 
     const AREA: u64 = 0x10_0000;
     fn setup() -> (NtProcess, Fake) {
         let mut f = Fake::default();
         f.map(AREA, 4 * PAGE, Prot::RW).unwrap();
-        (NtProcess::new(AREA + 2 * PAGE), f)
+        (NtProcess::new(AREA + 2 * PAGE, String::from("/")), f)
     }
     /// Quatro argumentos em registradores e os demais na pilha.
     fn go(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> u32 {
@@ -510,7 +489,7 @@ mod tests {
         assert_eq!(go(&mut p, &mut s, Call::WriteFile, &w(STDOUT, AREA + 100, 2)), 0);
         assert_eq!(s.output, b"oi");
         assert_eq!(val(&mut s, 40), 2);
-        assert_eq!(go(&mut p, &mut s, Call::WriteFile, &w(STDIN, AREA + 100, 2)), status::INVALID_HANDLE);
+        assert_eq!(go(&mut p, &mut s, Call::WriteFile, &w(STDIN, AREA + 100, 2)), status::ACCESS_DENIED);
         assert_eq!(go(&mut p, &mut s, Call::WriteFile, &w(STDOUT, 0xffff_8000_0000_0000, 2)), status::ACCESS_VIOLATION);
         let (b, n) = (put(&mut s, 0, AREA + 3 * PAGE + 5), put(&mut s, 8, 1));
         assert_eq!(go(&mut p, &mut s, Call::ProtectVirtualMemory, &[ME, b, n, 2, AREA + 16]), 0);
@@ -519,5 +498,154 @@ mod tests {
         assert_eq!(go(&mut p, &mut s, Call::QueryVirtualMemory, &[ME, AREA + 3 * PAGE, 0, AREA + 200, 48]), 0);
         assert_eq!(val(&mut s, 200 + 24), PAGE);
         assert_eq!(val(&mut s, 200 + 36) as u32, mem::READONLY);
+    }
+
+    /// Escreve um texto e o UNICODE_STRING dele; devolve o endereço da estrutura.
+    fn text(s: &mut Fake, at: u64, t: &str) -> u64 {
+        let b: Vec<u8> = t.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        put(s, at, b.len() as u64);
+        put(s, at + 8, AREA + at + 16);
+        s.write(AREA + at + 16, &b).unwrap();
+        AREA + at
+    }
+    fn object(s: &mut Fake, root: u64, name: &str) -> u64 {
+        let t = text(s, 0x3000, name);
+        put(s, 0x2f08, root);
+        put(s, 0x2f10, t);
+        AREA + 0x2f00
+    }
+    /// Abre com leitura, escrita e exclusão. Devolve o código e o handle.
+    fn create(p: &mut NtProcess, s: &mut Fake, root: u64, name: &str, disposition: u64, options: u64) -> (u32, u64) {
+        let o = object(s, root, name);
+        let access = 0xc001_0000;
+        let r = go(p, s, Call::CreateFile, &[AREA, access, o, AREA + 32, 0, 0x80, 7, disposition, options, 0, 0]);
+        (r, val(s, 0))
+    }
+    const OPEN: u64 = 1;
+    const CREATE: u64 = 2;
+
+    #[test]
+    fn files() {
+        let (mut p, mut s) = setup();
+        let (r, dir) = create(&mut p, &mut s, 0, r"\??\C:\pasta", CREATE, 1);
+        assert_eq!((r, dir % 4, val(&mut s, 40)), (0, 0, 2));
+        let (r, f) = create(&mut p, &mut s, dir, "Ação.txt", CREATE, 0x40);
+        assert_eq!(r, 0);
+        for (name, disposition, options, want) in [
+            (r"\??\c:\PASTA\AÇÃO.TXT", CREATE, 0, status::OBJECT_NAME_COLLISION),
+            (r"\??\C:\nada", OPEN, 0, status::OBJECT_NAME_NOT_FOUND),
+            (r"\??\C:\nada\x", OPEN, 0, status::OBJECT_PATH_NOT_FOUND),
+            (r"\??\C:\nada\x", CREATE, 0, status::OBJECT_PATH_NOT_FOUND),
+            (r"\??\D:\x", OPEN, 0, status::OBJECT_PATH_NOT_FOUND),
+            (r"C:\x", OPEN, 0, status::OBJECT_PATH_NOT_FOUND),
+            (r"\??\C:\a:b", CREATE, 0, status::OBJECT_NAME_INVALID),
+            (r"\??\C:\pasta", OPEN, 0x40, status::FILE_IS_A_DIRECTORY),
+            (r"\??\C:\pasta\ação.txt", OPEN, 1, status::NOT_A_DIRECTORY),
+            (r"\??\C:\pasta\ação.txt\", OPEN, 0, status::NOT_A_DIRECTORY),
+        ] {
+            assert_eq!(create(&mut p, &mut s, 0, name, disposition, options), (want, 0), "{name}");
+        }
+        s.write(AREA + 100, b"0123456789").unwrap();
+        let io = |h, at: u64, n, offset: u64| [h, 0, 0, 0, AREA + 32, AREA + at, n, offset, 0];
+        assert_eq!(go(&mut p, &mut s, Call::WriteFile, &io(f, 100, 10, 0)), 0);
+        assert_eq!(go(&mut p, &mut s, Call::ReadFile, &io(f, 200, 10, 0)), status::END_OF_FILE);
+        let four = put(&mut s, 64, 4);
+        assert_eq!(go(&mut p, &mut s, Call::ReadFile, &io(f, 200, 100, four)), 0);
+        let mut b = [0; 6];
+        s.read(AREA + 200, &mut b).unwrap();
+        assert_eq!((&b, val(&mut s, 40)), (b"456789", 6));
+        // -1 acrescenta ao fim.
+        let end = put(&mut s, 64, u64::MAX);
+        assert_eq!(go(&mut p, &mut s, Call::WriteFile, &io(f, 100, 2, end)), 0);
+        let class = |h, c: u32, n: u64| [h, AREA + 32, AREA + 300, n, c.into()];
+        assert_eq!(go(&mut p, &mut s, Call::QueryInformationFile, &class(f, info::STANDARD, 24)), 0);
+        assert_eq!(val(&mut s, 308), 12);
+        assert_eq!(
+            go(&mut p, &mut s, Call::QueryInformationFile, &class(f, info::STANDARD, 23)),
+            status::INFO_LENGTH_MISMATCH
+        );
+        put(&mut s, 300, 5);
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &class(f, info::END_OF_FILE, 8)), 0);
+        assert_eq!(s.volume.stat("/pasta/ação.txt").unwrap().size, 5);
+
+        // Pasta ocupada não pode ser apagada; vazia, some ao fechar.
+        put(&mut s, 300, 1);
+        let delete = class(dir, info::DISPOSITION, 1);
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &delete), status::DIRECTORY_NOT_EMPTY);
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &class(f, info::DISPOSITION, 1)), 0);
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[f]), 0);
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[f]), status::INVALID_HANDLE);
+        assert!(s.volume.stat("/pasta/ação.txt").is_err());
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &delete), 0);
+        p.finish(&mut s.volume);
+        assert!(s.volume.stat("/pasta").is_err());
+    }
+
+    #[test]
+    fn delete_never_hits_a_replacement() {
+        let (mut p, mut s) = setup();
+        let (_, f) = create(&mut p, &mut s, 0, r"\??\C:\a", CREATE, 0x1000);
+        // Outro programa tira o arquivo dali e põe outro no lugar.
+        s.volume.rename("/a", "/b", false).unwrap();
+        s.volume.create_dir("/a").unwrap();
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[f]), 0);
+        assert!(s.volume.stat("/a").unwrap().directory && s.volume.stat("/b").is_ok());
+    }
+
+    #[test]
+    fn lists_and_renames() {
+        let (mut p, mut s) = setup();
+        let (_, dir) = create(&mut p, &mut s, 0, r"\??\C:\d", CREATE, 1);
+        for n in ["um.txt", "dois.txt", "três.log"] {
+            let (r, h) = create(&mut p, &mut s, dir, n, CREATE, 0);
+            assert_eq!((r, go(&mut p, &mut s, Call::Close, &[h])), (0, 0));
+        }
+        let filter = text(&mut s, 0x3000, "*.TXT");
+        let list =
+            |single, filter, restart, len| [dir, 0, 0, 0, AREA + 32, AREA + 0x400, len, 1, single, filter, restart];
+        let names = |s: &mut Fake| {
+            let (mut at, mut out) = (0x400, vec![]);
+            loop {
+                let mut b = vec![0; (val(s, at + 56) >> 32) as usize];
+                s.read(AREA + at + 64, &mut b).unwrap();
+                let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                out.push(String::from_utf16(&u).unwrap());
+                match val(s, at) as u32 {
+                    0 => return out,
+                    n => at += u64::from(n),
+                }
+            }
+        };
+        assert_eq!(go(&mut p, &mut s, Call::QueryDirectoryFile, &list(1, filter, 0, 600)), 0);
+        assert_eq!(names(&mut s), ["um.txt"]);
+        // O filtro da primeira chamada continua valendo.
+        assert_eq!(go(&mut p, &mut s, Call::QueryDirectoryFile, &list(0, 0, 0, 600)), 0);
+        assert_eq!(names(&mut s), ["dois.txt"]);
+        assert_eq!(go(&mut p, &mut s, Call::QueryDirectoryFile, &list(0, 0, 0, 600)), status::NO_MORE_FILES);
+        let all = text(&mut s, 0x3000, "*");
+        assert_eq!(go(&mut p, &mut s, Call::QueryDirectoryFile, &list(0, all, 1, 600)), 0);
+        assert_eq!(names(&mut s), [".", "..", "um.txt", "dois.txt", "três.log"]);
+
+        let (_, f) = create(&mut p, &mut s, dir, "um.txt", OPEN, 0);
+        let rename = |s: &mut Fake, replace: u64, name: &str| {
+            let b: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            put(s, 0x800, replace);
+            put(s, 0x808, 0);
+            put(s, 0x810, b.len() as u64);
+            s.write(AREA + 0x814, &b).unwrap();
+            [f, AREA + 32, AREA + 0x800, 20 + b.len() as u64, info::RENAME.into()]
+        };
+        let r = rename(&mut s, 0, r"\??\C:\d\dois.txt");
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &r), status::OBJECT_NAME_COLLISION);
+        let r = rename(&mut s, 1, r"\??\C:\d\dois.txt");
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &r), 0);
+        let r = rename(&mut s, 0, "novo");
+        assert_eq!(go(&mut p, &mut s, Call::SetInformationFile, &r), 0);
+        assert!(s.volume.stat("/d/novo").is_ok() && s.volume.stat("/d/um.txt").is_err());
+        let duplicate = [ME, f, ME, AREA, 0, 0, 1];
+        assert_eq!(go(&mut p, &mut s, Call::DuplicateObject, &duplicate), 0);
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[f]), status::INVALID_HANDLE);
+        let copy = val(&mut s, 0);
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[copy]), 0);
     }
 }

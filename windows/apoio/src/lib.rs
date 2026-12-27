@@ -66,6 +66,14 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     0
 }
 
+/// # Safety
+/// Contrato de `strlen` do C.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strlen(p: *const u8) -> usize {
+    // SAFETY: garantido por quem chama.
+    unsafe { cstr(p) }.len()
+}
+
 /// Chamado em funções com muitas variáveis locais: toca cada página da pilha antes
 /// de usá-la, para que um estouro caia na página de guarda. O tamanho vem em RAX.
 ///

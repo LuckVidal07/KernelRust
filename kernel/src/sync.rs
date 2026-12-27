@@ -19,6 +19,51 @@ pub struct Guard<'a, T> {
     irq: bool,
 }
 
+/// Exclusão para operações longas: quem encontra ocupado cede a vez, e as
+/// interrupções continuam ligadas ou não como estavam. Não use em interrupções.
+pub struct Mutex<T> {
+    busy: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: o acesso ao valor é sempre exclusivo, protegido por `busy`.
+unsafe impl<T: Send> Sync for Mutex<T> {}
+
+pub struct MutexGuard<'a, T>(&'a Mutex<T>);
+
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Self {
+        Self { busy: AtomicBool::new(false), value: UnsafeCell::new(value) }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        while self.busy.swap(true, Ordering::Acquire) {
+            // O dono é outra tarefa, sempre pronta para rodar.
+            assert!(crate::process::yield_now(), "trava pedida duas vezes pela mesma tarefa");
+        }
+        MutexGuard(self)
+    }
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: a existência do guarda garante exclusividade.
+        unsafe { &*self.0.value.get() }
+    }
+}
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: a existência do guarda garante exclusividade.
+        unsafe { &mut *self.0.value.get() }
+    }
+}
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
 impl<T> Lock<T> {
     pub const fn new(value: T) -> Self {
         Self { held: AtomicBool::new(false), value: UnsafeCell::new(value) }

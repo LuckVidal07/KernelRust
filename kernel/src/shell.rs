@@ -1,26 +1,41 @@
 //! Console interativo mínimo.
 
 use crate::arch::{cpu, timer};
+use crate::disk::{self, Shared};
 use crate::process::{self, SpawnError};
 use crate::{console, mm, print, println, selftest, tty};
 use alloc::string::String;
 use alloc::vec::Vec;
+use fs::{Files, FsError, OpenOptions};
 
 pub fn run() -> ! {
     println!("Digite \"ajuda\" para ver os comandos.");
+    let mut cwd = String::from("/");
     loop {
         console::set_color(console::ACCENT);
-        print!("fusao> ");
+        match cwd.as_str() {
+            "/" => print!("fusao> "),
+            dir => print!("fusao {dir}> "),
+        }
         console::set_color(console::TEXT);
         let line = tty::read_line(|| {
             cpu::wait();
             true
         });
-        execute(line.unwrap_or_default().trim());
+        execute(line.unwrap_or_default().trim(), &mut cwd);
+        // Tudo já foi escrito; isto só garante que o disco não guardou nada na memória.
+        let _ = Shared.sync();
     }
 }
 
-fn execute(line: &str) {
+fn execute(line: &str, cwd: &mut String) {
+    let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    if let Some(result) = files(command, rest.trim(), cwd) {
+        if let Err(e) = result {
+            println!("{command}: {}", explain(e));
+        }
+        return;
+    }
     match line {
         "" => {}
         "ajuda" => {
@@ -28,11 +43,20 @@ fn execute(line: &str) {
             println!("memoria    uso de memória");
             println!("tempo      há quanto tempo o sistema está ligado");
             println!("camadas    situação das camadas de compatibilidade");
+            println!("disco      espaço no disco de dados");
+            println!("listar     itens da pasta atual ou de outra: listar /tmp");
+            println!("entrar     muda de pasta: entrar documentos");
+            println!("mostrar    mostra um arquivo de texto");
+            println!("criar      cria uma pasta");
+            println!("copiar     copia um arquivo: copiar a.txt b.txt");
+            println!("mover      move ou troca o nome: mover a.txt pasta/b.txt");
+            println!("apagar     apaga um arquivo ou uma pasta vazia, sem volta");
             println!("testes     repete o autoteste");
             println!("limpar     limpa a tela");
             println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
             println!();
             println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Lucas");
+            println!("Também valem programas guardados no disco de dados: /pasta/programa");
             println!("Com \"&\", rodam ao mesmo tempo: contador A & contador B");
             println!("Ctrl+C encerra os programas em execução.");
         }
@@ -61,19 +85,148 @@ fn execute(line: &str) {
             }
         }
         "testes" => {
-            selftest::run();
+            selftest::run(false);
         }
         "limpar" => console::clear(),
         // SAFETY: a falha é o objetivo; o tratador para o kernel com segurança.
         "pane" => unsafe { core::ptr::without_provenance_mut::<u8>(0xdead_0000).write_volatile(1) },
-        _ => launch(line),
+        _ => launch(line, cwd),
     }
 }
 
-fn launch(line: &str) {
+/// Comandos de arquivos. `None` se `command` não for um deles.
+fn files(command: &str, rest: &str, cwd: &mut String) -> Option<Result<(), FsError>> {
+    let at = |p: &str| process::resolve(cwd, p);
+    // Nomes com espaço vão entre aspas quando há dois.
+    let two = || {
+        let (a, b) = match rest.strip_prefix('"') {
+            Some(r) => r.split_once('"')?,
+            None => rest.split_once(' ')?,
+        };
+        let b = b.trim().trim_matches('"');
+        (!b.is_empty()).then(|| (at(a), at(b)))
+    };
+    let one = rest.trim_matches('"');
+    let missing = one.is_empty();
+    Some(match command {
+        "disco" => Shared.space().map(|(total, free)| {
+            println!("{} KiB livres de {} KiB", free / 1024, total / 1024);
+        }),
+        "listar" => list(&at(one)),
+        "entrar" => {
+            let path = if missing { String::from("/") } else { at(one) };
+            match Shared.stat(&path) {
+                Ok(i) if i.directory => {
+                    *cwd = path;
+                    Ok(())
+                }
+                Ok(_) => Err(FsError::NotDirectory),
+                Err(e) => Err(e),
+            }
+        }
+        "mostrar" | "criar" | "apagar" if missing => {
+            println!("uso: {command} NOME");
+            Ok(())
+        }
+        "mostrar" => disk::read_file(&at(one), 1 << 20).map(|data| {
+            console::write_bytes(&data);
+            if data.last().is_some_and(|&b| b != b'\n') {
+                println!();
+            }
+        }),
+        "criar" => Shared.create_dir(&at(one)),
+        "apagar" => match Shared.remove_file(&at(one), true) {
+            Err(FsError::IsDirectory) => Shared.remove_dir(&at(one)),
+            r => r,
+        },
+        "copiar" | "mover" => match two() {
+            Some((from, to)) => {
+                // Destino que é uma pasta: mantém o nome dentro dela.
+                let to = match (Shared.stat(&to), fs::path::split(&from)) {
+                    (Ok(i), Some((_, name))) if i.directory => fs::path::join(&to, name),
+                    _ => to,
+                };
+                if command == "copiar" { copy(&from, &to) } else { Shared.rename(&from, &to, false) }
+            }
+            None => {
+                println!("uso: {command} ORIGEM DESTINO");
+                Ok(())
+            }
+        },
+        _ => return None,
+    })
+}
+
+fn list(path: &str) -> Result<(), FsError> {
+    let dir = Shared.open(path, OpenOptions::default())?;
+    let (mut position, mut count) = (0, 0);
+    let result = loop {
+        match Shared.next_entry(dir, &mut position) {
+            Ok(Some(e)) if e.info.directory => println!("{:>12}  {}/", "pasta", e.name),
+            Ok(Some(e)) => println!("{:>12}  {}", e.info.size, e.name),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+        count += 1;
+    };
+    Shared.close(dir);
+    if count == 0 && result.is_ok() {
+        println!("(vazia)");
+    }
+    result
+}
+
+fn copy(from: &str, to: &str) -> Result<(), FsError> {
+    let source = Shared.open(from, OpenOptions::default())?;
+    let options = OpenOptions { create: true, exclusive: true, truncate: false };
+    let result = Shared.info(source).and_then(|i| {
+        if i.directory {
+            return Err(FsError::IsDirectory);
+        }
+        let target = Shared.open(to, options)?;
+        let mut buf = alloc::vec![0; 64 * 1024];
+        let mut at = 0;
+        let result = loop {
+            match Shared.read_at(source, at, &mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => match Shared.write_at(target, at, &buf[..n]) {
+                    Ok(()) => at += n as u64,
+                    Err(e) => break Err(e),
+                },
+                Err(e) => break Err(e),
+            }
+        };
+        Shared.close(target);
+        if result.is_err() {
+            let _ = Shared.remove_file(to, true);
+        }
+        result
+    });
+    Shared.close(source);
+    result
+}
+
+fn explain(e: FsError) -> &'static str {
+    match e {
+        FsError::NotFound => "não encontrado",
+        FsError::Exists => "já existe",
+        FsError::NotDirectory => "não é uma pasta",
+        FsError::IsDirectory => "é uma pasta",
+        FsError::NotEmpty => "a pasta não está vazia",
+        FsError::NoSpace => "disco cheio",
+        FsError::InvalidName => "nome não permitido",
+        FsError::Busy => "em uso, ou destino dentro da própria origem",
+        FsError::TooLarge => "arquivo grande demais",
+        FsError::Io => "erro do disco",
+        FsError::Corrupt => "o disco tem dados inválidos",
+        FsError::NoVolume => "nenhum disco de dados",
+    }
+}
+
+fn launch(line: &str, cwd: &str) {
     let mut started: Vec<(u32, &str)> = Vec::new();
     for cmd in line.split('&').map(str::trim).filter(|c| !c.is_empty()) {
-        match process::spawn(cmd) {
+        match process::spawn(cmd, cwd) {
             Ok(pid) => started.push((pid, cmd)),
             Err(e) => println!("{cmd}: {}", describe(&e)),
         }
@@ -96,6 +249,7 @@ fn describe(e: &SpawnError) -> String {
     String::from(match e {
         SpawnError::NotFound => "comando ou programa desconhecido",
         SpawnError::UnknownFormat => "não é um programa de Windows nem de Linux",
+        SpawnError::Disk => "erro ao ler o disco",
         SpawnError::NoMemory | SpawnError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
         SpawnError::Load(Unsupported) => "só há suporte a programas de 64 bits",
         SpawnError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",

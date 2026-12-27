@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+mod files;
 mod load;
 mod syscall;
 
@@ -25,9 +26,10 @@ impl Subsystem for Linux {
         &self,
         image: &[u8],
         args: &[&str],
+        cwd: &str,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError> {
-        load::load(image, args, memory, host)
+        load::load(image, args, cwd, memory, host)
     }
 }

@@ -20,6 +20,22 @@ pub unsafe fn inb(port: u16) -> u8 {
 }
 
 /// # Safety
+/// Ver `outb`.
+pub unsafe fn outl(port: u16, v: u32) {
+    // SAFETY: responsabilidade de quem chama.
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags)) }
+}
+
+/// # Safety
+/// Ver `inb`.
+pub unsafe fn inl(port: u16) -> u32 {
+    let v;
+    // SAFETY: responsabilidade de quem chama.
+    unsafe { asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)) }
+    v
+}
+
+/// # Safety
 /// O registrador deve existir neste processador.
 pub unsafe fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);

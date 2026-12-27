@@ -12,9 +12,15 @@ const PIE_BASE: u64 = 0x5555_0000_0000;
 /// Páginas sorteadas para cada região (28 bits de deslocamento em bytes).
 const SHUFFLE_PAGES: u64 = 1 << 16;
 
-const ENV: &[&str] = &["PATH=/", "HOME=/", "TERM=dumb", "LANG=C.UTF-8"];
+const ENV: &[&str] = &["PATH=/", "HOME=/", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.UTF-8"];
 
-pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, host: &mut dyn Host) -> Result<Program, LoadError> {
+pub fn load(
+    image: &[u8],
+    args: &[&str],
+    cwd: &str,
+    mem: &mut dyn Memory,
+    host: &mut dyn Host,
+) -> Result<Program, LoadError> {
     let elf = Elf::parse(image).map_err(|_| LoadError::Malformed)?;
     if elf.is_dynamic() {
         return Err(LoadError::Dynamic);
@@ -62,7 +68,7 @@ pub fn load(image: &[u8], args: &[&str], mem: &mut dyn Memory, host: &mut dyn Ho
     ];
     let (stack, block) = initial_stack(top, args, ENV, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
     mem.write(stack, &block)?;
-    Ok(Program { entry, stack, gs_base: 0, process: Box::new(LinuxProcess::new(end + PAGE + heap_gap)) })
+    Ok(Program { entry, stack, gs_base: 0, process: Box::new(LinuxProcess::new(end + PAGE + heap_gap, cwd)) })
 }
 
 /// Monta o conteúdo inicial da pilha definido pela ABI System V: argc, argv,

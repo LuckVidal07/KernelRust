@@ -40,6 +40,25 @@ As posições do programa, da pilha e da memória são sorteadas quando o proces
 tem RDRAND. Sem ele, ficam fixas, e `getrandom` é recusada em vez de devolver bytes
 previsíveis.
 
+## Disco e arquivos
+
+O driver atende controladores AHCI (SATA) e espera cada comando por consulta, cedendo
+a vez aos outros programas. O sistema de arquivos é FAT32 com nomes longos, porque
+Windows e Linux também o abrem e a especificação é pública.
+
+Proteções dos dados de quem usa:
+
+- O kernel só monta uma partição GPT do tipo "dados básicos" cujo nome seja
+  exatamente `Fusao dados`. Discos sem ela são apenas lidos na identificação.
+- Todo acesso passa por uma janela que não alcança setores fora dessa partição.
+- O kernel não sabe formatar nem criar partições; só `xtask`, em arquivos de imagem.
+- As escritas seguem uma ordem fixa. Desligar no meio de uma gravação perde essa
+  gravação e pode deixar espaço ocupado à toa, mas não atinge os outros arquivos.
+  O teste `power_loss_at_any_write` confere isso.
+
+Limites: arquivos de até 4 GiB, sem permissões, donos ou atalhos. `chmod` e `chown`
+são aceitas sem efeito, e `link` e `symlink` são recusadas.
+
 ## Camadas de compatibilidade
 
 As duas ficam lado a lado sobre serviços neutros do kernel. Cada processo recebe
@@ -47,8 +66,8 @@ uma personalidade ao ser carregado, pelo cabeçalho do executável (`abi::identi
 PE vai para NT, ELF vai para Linux.
 
 - **Linux:** a interface estável são as chamadas de sistema, documentadas
-  publicamente. A camada as implementa direto. Hoje atende memória, console, tempo
-  e identificação. Faltam arquivos, `fork`, `exec`, threads e entrega de sinais.
+  publicamente. A camada as implementa direto. Hoje atende memória, console, arquivos,
+  tempo e identificação. Faltam `fork`, `exec`, threads e entrega de sinais.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
   mudam entre versões do Windows. Temos `ntdll`, `kernel32`, `msvcrt` e
   `bcryptprimitives` próprias, em Rust, e números de chamada nossos. O kernel mapeia
@@ -58,7 +77,9 @@ PE vai para NT, ELF vai para Linux.
 
 - Exceções não são entregues ao programa: uma falha o encerra com o código que o
   Windows usaria. C++ sem exceções funciona; `throw` e `__try` não.
-- Uma thread por processo, sem arquivos nem janelas.
+- Uma thread por processo, sem janelas.
+- Abrir um arquivo sem compartilhá-lo não impede outro programa de abri-lo.
+- Dos atributos de arquivo, só existem "pasta" e "arquivo".
 - A única página de código é UTF-8.
 - Memória gravável e executável ao mesmo tempo é recusada.
 - Programas que fazem chamadas de sistema diretas, sem passar pela `ntdll`, não rodam.
@@ -70,23 +91,28 @@ PE vai para NT, ELF vai para Linux.
 - Só x86_64 com UEFI. PCs que só têm BIOS antigo não iniciam.
 - O sistema se apresenta aos programas Windows como Windows 10, porque ferramentas
   atuais recusam versões antigas.
-- Programas de 32 bits ficam para depois. Isso pesa para o Windows XP, cujos
-  programas são quase todos de 32 bits.
+- Programas de 64 bits vêm primeiro, porque o alvo são os programas atuais. Os de 32
+  bits, comuns na época do Windows XP, ficam para depois.
+- `/` e `C:\` são o mesmo volume, em vez de um disco para cada sistema.
 - As dependências externas em Rust são `uefi` (carregador), `spleen-font` (fonte
   da tela) e `fatfs` e `gpt` (só na geração do disco).
 
 ## Limites atuais
 
-Um só núcleo, teclado PS/2 em disposição americana, sem disco (os programas são
-lidos no boot), rede ou USB. O vídeo é o que o firmware entrega, sem aceleração.
+Um só núcleo, teclado PS/2 em disposição americana, sem rede, USB ou discos
+NVMe e IDE. Os horários dos arquivos são gravados em UTC. O vídeo é o que o firmware entrega, sem aceleração.
 O relógio tem resolução de 10 ms. O console tem eco sempre ligado, então
 programas que controlam o próprio eco mostram o texto duas vezes.
 
 ## Próximos passos sugeridos
 
-1. Sistema de arquivos e disco, comuns às duas camadas.
-2. Threads nas duas camadas, `fork` e `exec` no Linux.
-3. Exceções estruturadas no Windows e sinais no Linux.
-4. Programas de 32 bits, necessários para a maior parte dos programas do Windows XP.
-5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
+A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
+
+1. Threads nas duas camadas. Quase todo programa atual as usa.
+2. Exceções estruturadas no Windows, necessárias para C++ com `throw`, e sinais no Linux.
+3. `fork`, `exec` e programas dinâmicos no Linux.
+4. Janelas e desenho (`user32` e `gdi32`), com mouse.
+5. Rede.
+6. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.
+7. Programas de 32 bits.

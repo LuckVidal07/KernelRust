@@ -3,6 +3,7 @@
 pub mod cpu;
 mod gdt;
 pub mod input;
+pub mod pci;
 mod pic;
 pub mod serial;
 pub mod timer;

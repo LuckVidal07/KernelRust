@@ -2,15 +2,25 @@
 
 use crate::{Host, MemError, Memory, Prot, Services};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
+use fs::{Files, RamDisk, Volume};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
 pub struct Fake {
     pages: BTreeMap<u64, (Prot, Vec<u8>)>,
     next: u64,
     pub files: Vec<(&'static str, &'static [u8])>,
     pub output: Vec<u8>,
     pub unknown: Vec<u64>,
+    pub volume: Volume<RamDisk>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        let mut disk = RamDisk(vec![0; 40 << 20]);
+        fs::format(&mut disk, b"TESTE      ", 1, 0).unwrap();
+        let volume = Volume::mount(disk).unwrap();
+        Self { pages: BTreeMap::new(), next: 0, files: vec![], output: vec![], unknown: vec![], volume }
+    }
 }
 
 fn range(addr: u64, len: u64) -> Result<std::ops::Range<u64>, MemError> {
@@ -95,6 +105,9 @@ impl Host for Fake {
 impl Services for Fake {
     fn memory(&mut self) -> &mut dyn Memory {
         self
+    }
+    fn files(&mut self) -> &mut dyn Files {
+        &mut self.volume
     }
     fn pid(&self) -> u32 {
         7

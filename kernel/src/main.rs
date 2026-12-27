@@ -4,8 +4,10 @@
 
 extern crate alloc;
 
+mod ahci;
 mod arch;
 mod console;
+mod disk;
 mod mm;
 mod panic;
 mod process;
@@ -47,10 +49,21 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
 
     arch::start_interrupts();
     println!("Relógio    {} Hz, interrupções ligadas", arch::timer::HZ);
+    match (disk::init(), fs::Files::space(&mut disk::Shared)) {
+        (Some(model), Ok((total, free))) => {
+            println!("Disco      {model}: {} MiB livres de {} MiB", free >> 20, total >> 20)
+        }
+        _ => println!("Disco      nenhum com partição do Fusao; arquivos indisponíveis"),
+    }
     println!();
 
-    let ok = selftest::run();
-    if info.cmdline().split_whitespace().any(|w| w == "selftest-exit") {
+    let exit = info.cmdline().split_whitespace().any(|w| w == "selftest-exit");
+    let ok = selftest::run(exit);
+    if exit {
+        // Conferido depois, de fora da máquina, por `cargo xtask testar`.
+        let ok = ok
+            && disk::write_file("/autoteste.txt", selftest::PROOF).is_ok()
+            && fs::Files::sync(&mut disk::Shared).is_ok();
         arch::qemu_exit(ok);
     }
     println!();

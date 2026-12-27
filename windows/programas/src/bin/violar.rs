@@ -16,15 +16,29 @@ extern "system" fn mainCRTStartup() -> u32 {
         } else if e("codigo") {
             (mainCRTStartup as *const () as *mut u8).write_volatile(0xc3);
         } else if e("chamada") {
-            // Chamada ao kernel com ponteiros inválidos: precisa ser recusada.
+            // QuerySystemTime com destino dentro do kernel: precisa ser recusada.
             let r: u64;
-            asm!("syscall", inout("rax") 1u64 => r, in("r10") 8u64, in("rdx") 0u64, in("r8") 0u64,
-                 in("r9") 0u64, out("rcx") _, out("r11") _);
+            asm!("syscall", inout("rax") 9u64 => r, in("r10") 0xffff_ffff_8000_0000u64,
+                 out("rcx") _, out("r11") _);
             return if r == 0 { 0 } else { 5 };
+        } else if let Some(nome) = a.strip_prefix(
+            &"arquivo "
+                .encode_utf16()
+                .fold(([0; 8], 0), |(mut v, i), c| {
+                    v[i] = c;
+                    (v, i + 1)
+                })
+                .0,
+        ) {
+            // Morre com um arquivo aberto. O texto dos argumentos termina em zero.
+            if CreateFileW(nome.as_ptr(), 0x4000_0000, 0, 0, 2, 0x80, 0) == usize::MAX {
+                return 1;
+            }
+            core::ptr::null_mut::<u8>().write_volatile(1);
         } else if e("divisao") {
             asm!("div {z}", z = in(reg) 0u64, inout("rax") 1u64 => _, inout("rdx") 0u64 => _);
         } else {
-            println!("uso: violar.exe <nulo|kernel|codigo|chamada|divisao>");
+            println!("uso: violar.exe <nulo|kernel|codigo|chamada|divisao|arquivo NOME>");
             return 2;
         }
     }

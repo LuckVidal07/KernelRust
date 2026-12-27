@@ -5,6 +5,8 @@ use crate::layout::{PAGE, PAGE_2M};
 pub const PRESENT: u64 = 1;
 pub const WRITE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
+/// Sem cache, para registradores de dispositivos.
+pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const HUGE: u64 = 1 << 7;
 pub const NO_EXEC: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;

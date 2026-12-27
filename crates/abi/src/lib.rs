@@ -11,6 +11,8 @@ extern crate alloc;
 pub mod testing;
 
 use alloc::boxed::Box;
+pub use fs;
+use fs::Files;
 
 /// A quem um processo pertence. Definida ao carregar o executável e imutável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub trait Host {
 /// O que o kernel oferece a um processo durante uma chamada de sistema.
 pub trait Services: Host {
     fn memory(&mut self) -> &mut dyn Memory;
+    /// Disco de dados. Sem disco, toda operação devolve `NoVolume`.
+    fn files(&mut self) -> &mut dyn Files;
     fn pid(&self) -> u32;
     fn console_write(&mut self, data: &[u8]);
     /// Espera uma linha digitada. Zero bytes se o processo foi interrompido.
@@ -138,6 +142,9 @@ pub trait Process: Send {
     fn syscall(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
     /// Código de saída de um programa encerrado por uma falha.
     fn fault_code(&self, fault: Fault) -> i32;
+    /// Chamado uma vez quando o processo termina, por qualquer motivo, para fechar o
+    /// que ele deixou aberto.
+    fn finish(&mut self, files: &mut dyn Files);
 }
 
 pub struct Program {
@@ -173,11 +180,13 @@ pub trait Subsystem: Sync {
     fn name(&self) -> &'static str;
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
-    /// Prepara `memory`, um espaço vazio, para executar `image`.
+    /// Prepara `memory`, um espaço vazio, para executar `image` a partir da pasta
+    /// `cwd`, no formato interno de `fs::path`.
     fn load(
         &self,
         image: &[u8],
         args: &[&str],
+        cwd: &str,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError>;

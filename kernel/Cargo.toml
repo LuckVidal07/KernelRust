@@ -15,5 +15,6 @@ test = false
 abi = { path = "../crates/abi" }
 linux = { path = "../crates/linux" }
 nt = { path = "../crates/nt" }
+fs = { path = "../crates/fs" }
 base = { path = "../crates/base" }
 spleen-font = { version = "0.2", features = ["s12x24"] }

@@ -1,13 +1,8 @@
 //! Textos e números.
 
 use crate::*;
-use apoio::{cstr, wstr};
+use apoio::{cstr, strlen, wstr};
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
-    // SAFETY: contrato do C, aqui e nas demais funções deste arquivo.
-    unsafe { cstr(s) }.len()
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcslen(s: *const u16) -> usize {
     // SAFETY: idem.
@@ -174,6 +169,11 @@ pub unsafe extern "C" fn strtoul(s: *const u8, end: *mut *const u8, base: i32) -
 pub unsafe extern "C" fn atoi(s: *const u8) -> i32 {
     // SAFETY: idem.
     unsafe { strtol(s, null_mut(), 10) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
+    // SAFETY: idem; `long` tem 32 bits no Windows.
+    unsafe { atoi(s) }
 }
 /// Lê o maior prefixo que forma um número decimal.
 #[unsafe(no_mangle)]

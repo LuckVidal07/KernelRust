@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+fs = { path = "../crates/fs" }
 fatfs = "0.3"
 gpt = "4"
 

@@ -8,8 +8,9 @@ pub const PAGE_2M: u64 = 2 * 1024 * 1024;
 
 /// Toda a RAM física aparece a partir daqui (leitura e escrita, nunca execução).
 pub const PHYS_MAP: u64 = 0xffff_8000_0000_0000;
-/// Memória dinâmica do kernel.
+/// Memória dinâmica do kernel, que cresce até este limite de endereços.
 pub const HEAP: u64 = 0xffff_c000_0000_0000;
+pub const HEAP_MAX: u64 = 1 << 40;
 /// Vídeo linear entregue pelo firmware.
 pub const FRAMEBUFFER: u64 = 0xffff_d000_0000_0000;
 /// Pilha inicial. A página logo abaixo fica sem mapeamento, como guarda.
@@ -21,6 +22,8 @@ pub const TASK_STACK_SIZE: u64 = 32 * 1024;
 pub const TASK_STACK_STRIDE: u64 = 64 * 1024;
 /// Área para mapeamentos temporários.
 pub const SCRATCH: u64 = 0xffff_e800_0000_0000;
+/// Registradores de dispositivos, mapeados sem cache.
+pub const DEVICES: u64 = 0xffff_ec00_0000_0000;
 /// Imagem do kernel. Deve ser igual ao valor em `kernel/kernel.ld`.
 pub const KERNEL: u64 = 0xffff_ffff_8000_0000;
 

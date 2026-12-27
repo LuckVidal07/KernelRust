@@ -3,10 +3,11 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.3.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.4.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
-isolados e ao mesmo tempo. Ainda **não** há janelas, arquivos, rede, threads nem
-programas de 32 bits. No Linux, só rodam programas estáticos.
+isolados e ao mesmo tempo. Os dois sistemas leem e gravam os mesmos arquivos em um
+disco SATA. Ainda **não** há janelas, rede, threads nem programas de 32 bits. No
+Linux, só rodam programas estáticos.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -23,18 +24,39 @@ e use `dist/fusao.vhd` como disco existente.
 
 No console, digite `ajuda`. Para começar:
 
-    ola Lucas
-    ola.exe Lucas
+    ola Maria
+    ola.exe Maria
     ola & ola.exe
     violar.exe kernel
+
+## Arquivos
+
+O disco de dados é `/` para programas Linux e `C:\` para programas Windows. O que um
+grava, o outro lê, e continua lá depois de reiniciar.
+
+    mostrar /documentos/leia-me.txt
+    arquivos.exe gravar C:\tmp\teste.txt
+    arquivos ler /tmp/teste.txt
+    listar /tmp
+
+`ajuda` lista os outros comandos (`disco`, `entrar`, `copiar`, `mover`, `apagar`).
+
+**Use só em máquina virtual.** O kernel grava apenas em uma partição de dados chamada
+"Fusao dados", nunca formata nada e não acessa outros discos ou partições, mas ainda
+não foi testado em um computador de verdade.
+
+`cargo xtask imagem` e `cargo xtask rodar` recriam `dist/fusao.img` do zero: guarde
+antes o que quiser manter.
 
 ## Rodar outros programas
 
 Servem executáveis Linux x86_64 **estáticos** e programas de console do Windows de
 64 bits que usem só `kernel32`, `msvcrt` e `ntdll`, como os feitos com MinGW. Se um
-programa chamar uma função que ainda não existe, o sistema diz qual é. Coloque-os na pasta `extras` antes de
-`cargo xtask imagem`, ou copie-os para `fusao/programas` dentro do disco. O nome
-do arquivo vira o comando.
+programa chamar uma função que ainda não existe, o sistema diz qual é.
+
+Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
+pelo caminho, como `/prog/meu.exe`. Ou coloque-os na pasta `extras` antes de
+`cargo xtask imagem`: o nome do arquivo vira o comando.
 
 ## Compilar e testar
 
@@ -52,6 +74,7 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 | `loader` | Carregador UEFI |
 | `kernel` | Kernel |
 | `crates/base` | Memória, tabelas de páginas e leitura de ELF, testáveis fora do kernel |
+| `crates/fs` | FAT32, partições e cache de disco |
 | `crates/abi` | Contrato entre o kernel e as camadas |
 | `crates/linux` | Camada Linux |
 | `crates/nt` | Camada NT, parte do kernel |
