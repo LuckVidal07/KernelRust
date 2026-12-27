@@ -1,6 +1,6 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
-use crate::{Host, MemError, Memory, Prot, Services, Start};
+use crate::{Context, Host, MemError, Memory, Prot, Services, Start};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
 use std::collections::BTreeMap;
@@ -17,6 +17,7 @@ pub struct Fake {
     pub now: u64,
     pub spawned: Vec<Start>,
     pub woken: Vec<u32>,
+    pub context: Context,
 }
 
 impl Default for Fake {
@@ -35,6 +36,7 @@ impl Default for Fake {
             now: 0,
             spawned: vec![],
             woken: vec![],
+            context: Context { general: [0; 16], rip: 0, flags: 0, float: [0; 512] },
         }
     }
 }
@@ -160,5 +162,13 @@ impl Services for Fake {
     }
     fn log_unknown(&mut self, number: u64) {
         self.unknown.push(number);
+    }
+    fn log_exception(&mut self, _: u32, _: u64) {}
+    fn context(&mut self) -> Context {
+        self.context.clone()
+    }
+    fn set_context(&mut self, context: &Context) -> bool {
+        self.context = context.clone();
+        context.rip < USER_TOP
     }
 }

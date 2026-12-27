@@ -5,6 +5,7 @@
 // Funções exportadas seguem os contratos do C.
 #![allow(clippy::missing_safety_doc)]
 
+mod cxx;
 mod files;
 mod format;
 mod io;
@@ -20,6 +21,16 @@ use ntabi::teb as teb_at;
 mod k32 {
     #[link(name = "kernel32", kind = "raw-dylib")]
     unsafe extern "system" {
+        pub fn RaiseException(code: u32, flags: u32, count: u32, args: *const usize);
+        pub fn RtlPcToFileHeader(pc: u64, image: *mut u64) -> u64;
+        pub fn RtlUnwindEx(
+            target: u64,
+            ip: u64,
+            record: *mut apoio::seh::Record,
+            value: u64,
+            context: *mut apoio::seh::Context,
+            history: usize,
+        );
         pub fn GetProcessHeap() -> usize;
         pub fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
         pub fn HeapReAlloc(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;

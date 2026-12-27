@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod exceptions;
 mod files;
 mod load;
 pub mod pe;

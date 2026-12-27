@@ -3,6 +3,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
 
+apoio::no_cxx!();
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn FusaoRandom(buffer: *mut u8, len: usize) -> u32;

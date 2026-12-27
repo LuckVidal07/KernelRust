@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod console;
+mod exceptions;
 mod file;
 mod memory;
 mod module;
@@ -19,6 +20,8 @@ mod time;
 use alloc::alloc::{GlobalAlloc, Layout};
 use apoio::teb;
 use ntabi::{CURRENT_PROCESS, CURRENT_THREAD, params, peb, status, teb as teb_at};
+
+apoio::no_cxx!();
 
 mod nt {
     #[link(name = "ntdll", kind = "raw-dylib")]
@@ -138,6 +141,9 @@ mod nt {
         pub fn RtlFreeHeap(heap: usize, flags: u32, p: *mut u8) -> u32;
         pub fn RtlReAllocateHeap(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;
         pub fn RtlSizeHeap(heap: usize, flags: u32, p: *mut u8) -> usize;
+        pub fn RtlRaiseException(record: *mut apoio::seh::Record);
+        pub fn FusaoSetUnhandledFilter(f: usize) -> usize;
+        pub fn FusaoUnhandledFilter() -> usize;
         pub fn FusaoConsoleSize(out: *mut u32) -> u32;
         pub fn FusaoLoadDll(name: *const u8, len: usize, base: *mut usize) -> u32;
         pub fn FusaoFindDll(name: *const u8, len: usize) -> usize;
@@ -290,31 +296,6 @@ pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn IsDebuggerPresent() -> i32 {
     FALSE
-}
-
-// Exceções ainda não são entregues ao programa: uma falha o encerra. Estas aceitam o
-// registro, para que o programa siga, e nunca chamam o tratador.
-#[unsafe(no_mangle)]
-pub extern "system" fn SetUnhandledExceptionFilter(_filter: usize) -> usize {
-    0
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn AddVectoredExceptionHandler(_first: u32, handler: usize) -> usize {
-    handler
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn RemoveVectoredExceptionHandler(_handle: usize) -> u32 {
-    1
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn SetThreadStackGuarantee(_size: *mut u32) -> i32 {
-    TRUE
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn RaiseException(code: u32, _flags: u32, _count: u32, _args: *const usize) -> ! {
-    // SAFETY: sem tratadores, uma exceção sempre termina o processo.
-    unsafe { nt::NtTerminateProcess(CURRENT_PROCESS, code) };
-    apoio::fail_fast()
 }
 
 #[unsafe(no_mangle)]

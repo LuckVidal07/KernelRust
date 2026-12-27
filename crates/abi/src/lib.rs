@@ -63,16 +63,46 @@ pub enum MemError {
     WritableCode,
 }
 
+/// Todos os registradores de uma thread que o programa pode ver e mudar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    /// RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI e R8 a R15, a numeração do processador.
+    pub general: [u64; 16],
+    pub rip: u64,
+    pub flags: u64,
+    /// Ponto flutuante e SSE, no formato de `fxsave64`.
+    pub float: [u8; 512],
+}
+
+/// Posições em `Context::general`.
+pub mod reg {
+    pub const RCX: usize = 1;
+    pub const RSP: usize = 4;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    Read,
+    Write,
+    Execute,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     IllegalInstruction,
     Divide,
     Float,
     Breakpoint,
+    /// Uma instrução executada com a depuração passo a passo ligada.
+    Step,
     Alignment,
     /// O próprio programa detectou corrupção e pediu para parar (`int 0x29`).
     FailFast,
-    Access,
+    /// Endereço proibido. `u64::MAX` quando o processador não o informa.
+    Access {
+        attempt: Attempt,
+        addr: u64,
+    },
 }
 
 /// Espaço de endereços de um processo. Endereços e tamanhos vêm do programa e
@@ -140,6 +170,13 @@ pub trait Services: Host {
     /// Base do segmento FS, usada para dados locais de thread.
     fn set_tls(&mut self, addr: u64) -> bool;
     fn log_unknown(&mut self, number: u64);
+    /// Registra uma exceção que o programa não tratou.
+    fn log_exception(&mut self, code: u32, addr: u64);
+    /// Registradores da thread atual, como estavam no programa.
+    fn context(&mut self) -> Context;
+    /// Troca os registradores com que a thread volta ao programa. `false` se não forem
+    /// aceitáveis. Uma chamada de sistema deve então devolver `Outcome::Jump`.
+    fn set_context(&mut self, context: &Context) -> bool;
 }
 
 /// Resolução do relógio do kernel.
@@ -158,6 +195,8 @@ pub enum Start {
 pub enum Outcome {
     /// Valor a devolver em RAX, já no formato da camada (NTSTATUS ou -errno).
     Return(u64),
+    /// Volta com os registradores dados a `Services::set_context`.
+    Jump,
     /// Encerra o processo, com todas as threads.
     Exit(i32),
     /// Encerra só esta thread. Se for a última, o processo termina com este código.
@@ -174,6 +213,11 @@ pub trait Process: Send {
     /// Continua a chamada que devolveu `Outcome::Wait`, com os mesmos registradores.
     /// Pode ser chamada antes da hora, e então deve devolver `Wait` de novo.
     fn resume(&mut self, regs: &SyscallRegs, sys: &mut dyn Services) -> Outcome;
+    /// A thread atual causou uma falha. `true` se a camada a desviou, com
+    /// `Services::set_context`, para um tratador do programa; senão ele é encerrado.
+    fn fault(&mut self, _fault: Fault, _sys: &mut dyn Services) -> bool {
+        false
+    }
     /// Código de saída de um programa encerrado por uma falha.
     fn fault_code(&self, fault: Fault) -> i32;
     /// Chamado uma vez quando o processo termina, por qualquer motivo, para fechar o

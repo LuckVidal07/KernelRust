@@ -207,12 +207,21 @@ impl FpuState {
         s[24..28].copy_from_slice(&0x1f80u32.to_le_bytes()); // MXCSR padrão
         Self(s)
     }
+    /// Estado escolhido por um programa. Bits reservados do MXCSR ligados fariam o
+    /// `fxrstor` falhar no kernel, e por isso são desligados.
+    pub fn from_program(mut s: [u8; 512]) -> Self {
+        s[26..28].fill(0);
+        Self(s)
+    }
+    pub fn bytes(&self) -> &[u8; 512] {
+        &self.0
+    }
     pub fn save(&mut self) {
         // SAFETY: área alinhada de 512 bytes.
         unsafe { asm!("fxsave64 [{}]", in(reg) &mut self.0, options(nostack, preserves_flags)) }
     }
     pub fn restore(&self) {
-        // SAFETY: conteúdo criado por `new` ou `save`, portanto válido.
+        // SAFETY: conteúdo de `new`, `save` ou `from_program`, portanto aceito.
         unsafe { asm!("fxrstor64 [{}]", in(reg) &self.0, options(nostack, preserves_flags)) }
     }
 }

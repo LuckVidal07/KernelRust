@@ -2,6 +2,7 @@
 
 use crate::*;
 use apoio::cstr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 type Callback = unsafe extern "C" fn();
 
@@ -164,6 +165,7 @@ pub extern "C" fn _exit(code: i32) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn abort() -> ! {
     io::flush_all();
+    raise(SIGABRT);
     _exit(3)
 }
 #[unsafe(no_mangle)]
@@ -178,15 +180,39 @@ pub extern "C" fn __set_app_type(_kind: i32) {}
 pub extern "C" fn __setusermatherr(_handler: usize) {}
 #[unsafe(no_mangle)]
 pub extern "C" fn _fpreset() {}
-/// Sinais não são entregues ainda; devolve o tratador padrão.
+
+type SignalHandler = unsafe extern "C" fn(i32);
+const SIGNALS: usize = 32;
+const SIGABRT: i32 = 22;
+const DEFAULT: usize = 0;
+const IGNORE: usize = 1;
+static HANDLERS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(DEFAULT) }; SIGNALS];
+
+/// Só `raise` e `abort` geram sinais: as falhas do processador chegam como exceções.
 #[unsafe(no_mangle)]
-pub extern "C" fn signal(_signal: i32, _handler: usize) -> usize {
-    0
+pub extern "C" fn signal(signal: i32, handler: usize) -> usize {
+    match HANDLERS.get(signal as usize) {
+        Some(h) => h.swap(handler, Ordering::Relaxed),
+        None => {
+            set_errno(EINVAL);
+            usize::MAX
+        }
+    }
 }
-/// Só é chamada ao tratar exceções, que ainda não são entregues.
 #[unsafe(no_mangle)]
-pub extern "C" fn __C_specific_handler() -> i32 {
-    1
+pub extern "C" fn raise(signal: i32) -> i32 {
+    let Some(h) = HANDLERS.get(signal as usize) else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    // O tratador vale para um só aviso.
+    match h.swap(DEFAULT, Ordering::Relaxed) {
+        DEFAULT => _exit(3),
+        IGNORE => h.store(IGNORE, Ordering::Relaxed),
+        // SAFETY: função registrada pelo programa.
+        f => unsafe { core::mem::transmute::<usize, SignalHandler>(f)(signal) },
+    }
+    0
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn getenv(_name: *const u8) -> *mut u8 {

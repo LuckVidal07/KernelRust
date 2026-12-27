@@ -84,6 +84,18 @@ PE vai para NT, ELF vai para Linux.
   `bcryptprimitives` próprias, em Rust, e números de chamada nossos. O kernel mapeia
   o programa e a `ntdll`; ela, já com as permissões do programa, liga as outras DLLs.
 
+### Exceções no Windows
+
+Quando um programa Windows causa uma falha, o kernel guarda os registradores dele na
+própria pilha e desvia a thread para a `ntdll`. O resto acontece dentro do programa, com
+as permissões dele: a `ntdll` consulta os tratadores globais, percorre a pilha com as
+tabelas `.pdata` de cada imagem e, por fim, chama o filtro do programa. Ao voltar, o
+kernel recusa endereços fora da área do programa e ignora os bits de estado que um
+programa não pode mudar.
+
+O caminho serve para `__try`, para C++ do MinGW e do Clang e para `panic` do Rust. As
+exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pelo kernel.
+
 ### Limites da camada Linux
 
 - `clone` só cria threads. `futex` atende esperar, acordar e transferir; mutexes com
@@ -92,8 +104,11 @@ PE vai para NT, ELF vai para Linux.
 
 ### Limites da camada Windows
 
-- Exceções não são entregues ao programa: uma falha o encerra com o código que o
-  Windows usaria. C++ sem exceções funciona; `throw` e `__try` não.
+- Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
+- O `catch` do Visual C++ funciona no formato `__CxxFrameHandler3`. Programas que tragam
+  o próprio tratador (opção `/MT`) não dependem disso; os que usam `vcruntime140_1.dll`
+  precisam de `__CxxFrameHandler4`, que ainda não existe.
+- Os sinais do C (`signal`) só chegam por `raise` e `abort`.
 - Sem janelas.
 - Eventos, mutexes e semáforos funcionam só dentro do programa que os criou: nomes são
   aceitos e ignorados.
@@ -130,8 +145,9 @@ programas que controlam o próprio eco mostram o texto duas vezes.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Exceções estruturadas no Windows, necessárias para C++ com `throw`, e sinais no Linux.
-2. `fork`, `exec` e programas dinâmicos no Linux.
+1. Sinais, `fork`, `exec` e programas dinâmicos no Linux.
+2. Bibliotecas do Visual C++ (`ucrtbase` e `vcruntime140`), que a maior parte dos
+   programas atuais do Windows usa.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
 4. Rede.
 5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas

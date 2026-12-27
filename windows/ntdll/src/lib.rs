@@ -5,14 +5,19 @@
 // Funções exportadas seguem os contratos publicados do Windows.
 #![allow(clippy::missing_safety_doc)]
 
+mod exceptions;
 mod heap;
 mod loader;
 mod threads;
+mod unwind;
 
 use apoio::lock::Section;
+use apoio::seh::{Context, Record};
 use apoio::teb;
 use core::arch::naked_asm;
 use ntabi::{CURRENT_PROCESS, Call, STDERR, VERSION, status, teb as teb_at};
+
+apoio::no_cxx!();
 
 macro_rules! calls {
     ($($name:ident = $call:ident ( $($arg:ident : $t:ty),* );)*) => {$(
@@ -66,6 +71,9 @@ calls! {
     NtReleaseMutant = ReleaseMutant(h: u64, old: *mut i32);
     NtCreateSemaphore = CreateSemaphore(out: *mut u64, access: u32, object: usize, count: i32, max: i32);
     NtReleaseSemaphore = ReleaseSemaphore(h: u64, count: i32, old: *mut i32);
+    NtContinue = Continue(context: *mut Context, alertable: u8);
+    NtRaiseException = RaiseException(record: *mut Record, context: *mut Context, first: u8);
+    FusaoSetDispatcher = SetDispatcher(function: usize);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
     FusaoConsoleSize = ConsoleSize(out: *mut u32);

@@ -11,7 +11,7 @@ use crate::mm::space::{AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sync::{Lock, Mutex};
 use crate::{console, disk, log, mm, tty};
-use abi::{Fault, Host, LoadError, Memory, Outcome, Process, Services, Start, Subsystem};
+use abi::{Attempt, Context, Fault, Host, LoadError, Memory, Outcome, Process, Services, Start, Subsystem};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -265,20 +265,43 @@ pub fn page_in(addr: u64, error: u64) -> bool {
     result.is_ok()
 }
 
-/// Exceção causada por um programa: encerra-o com o código que o Linux usaria.
-pub fn fault(vector: u64, error: u64, rip: u64, addr: u64) -> ! {
-    let process = process();
+/// Exceção causada por um programa. A camada pode desviá-lo para um tratador dele; senão
+/// o programa é encerrado com o código que o sistema de origem usaria.
+pub fn fault(f: &mut trap::Frame, addr: u64) {
+    let (vector, error, rip) = (f.vector, f.error, f.rip);
     let fault = match (vector, error) {
         (0, _) => Fault::Divide,
-        (1 | 3, _) => Fault::Breakpoint,
+        (1, _) => Fault::Step,
+        (3, _) => Fault::Breakpoint,
         (6, _) => Fault::IllegalInstruction,
         (16 | 19, _) => Fault::Float,
         (17, _) => Fault::Alignment,
         // `int 0x29` sem permissão: o erro traz o número do vetor.
         (13, 0x14a) => Fault::FailFast,
-        _ => Fault::Access,
+        (14, _) => {
+            let attempt = match error {
+                e if e & 16 != 0 => Attempt::Execute,
+                e if e & 2 != 0 => Attempt::Write,
+                _ => Attempt::Read,
+            };
+            // Um endereço impossível é outra exceção no processador, sem o endereço, mas nem
+            // todo emulador faz a diferença.
+            let canonical = addr < USER_TOP || addr >= !(USER_TOP | 0xfff);
+            Fault::Access { attempt, addr: if canonical { addr } else { u64::MAX } }
+        }
+        _ => Fault::Access { attempt: Attempt::Read, addr: u64::MAX },
     };
-    let code = process.user.lock().process.fault_code(fault);
+    let process = process();
+    let code = {
+        let mut user = process.user.lock();
+        let User { space, process } = &mut *user;
+        let mut sys = Sys { space, files: disk::Shared, caller: f, yielded: false };
+        if process.fault(fault, &mut sys) { None } else { Some(process.fault_code(fault)) }
+    };
+    let Some(code) = code else {
+        drop(process);
+        return exit_if_killed();
+    };
     let addr = if vector == 14 { addr } else { 0 };
     log!(
         "processo {} ({}) encerrado: exceção {vector}, erro {error:#x}, rip {rip:#x}, endereço {addr:#x}",
@@ -498,6 +521,7 @@ pub extern "sysv64" fn syscall(f: &mut trap::Frame) {
     };
     match outcome {
         Outcome::Return(v) => f.set_result(v),
+        Outcome::Jump => {}
         Outcome::ExitThread(code) => exit_thread(code),
         Outcome::Exit(code) => exit(code),
         Outcome::Wait { .. } => unreachable!(),
@@ -529,7 +553,7 @@ impl Host for Sys<'_> {
 struct Sys<'a> {
     space: &'a mut AddressSpace,
     files: disk::Shared,
-    caller: &'a trap::Frame,
+    caller: &'a mut trap::Frame,
     yielded: bool,
 }
 
@@ -586,5 +610,14 @@ impl Services for Sys<'_> {
         if LAST.swap(this, Ordering::Relaxed) != this {
             log!("processo {} usou a chamada {number}, que ainda não existe", self.pid());
         }
+    }
+    fn log_exception(&mut self, code: u32, addr: u64) {
+        log!("processo {} encerrado: exceção {code:#x} não tratada, em {addr:#x}", self.pid());
+    }
+    fn context(&mut self) -> Context {
+        self.caller.context()
+    }
+    fn set_context(&mut self, context: &Context) -> bool {
+        self.caller.set_context(context)
     }
 }

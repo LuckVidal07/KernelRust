@@ -403,10 +403,10 @@ impl Process for LinuxProcess {
     fn fault_code(&self, fault: Trap) -> i32 {
         128 + match fault {
             Trap::IllegalInstruction => 4,
-            Trap::Breakpoint => 5,
+            Trap::Breakpoint | Trap::Step => 5,
             Trap::Alignment => 7,
             Trap::Divide | Trap::Float => 8,
-            Trap::Access | Trap::FailFast => 11,
+            Trap::Access { .. } | Trap::FailFast => 11,
         }
     }
 

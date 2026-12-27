@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 pub const STD_INPUT: u32 = -10i32 as u32;
 pub const STD_OUTPUT: u32 = -11i32 as u32;
 
+apoio::no_cxx!();
+
 /// Área para uma `CRITICAL_SECTION`, de 40 bytes no Windows de 64 bits.
 #[repr(C)]
 pub struct Section(pub [AtomicU64; 5]);

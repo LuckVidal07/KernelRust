@@ -26,9 +26,9 @@ pub struct Frame {
     rcx: u64,
     rbx: u64,
     rax: u64,
-    vector: u64,
-    error: u64,
-    rip: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
     cs: u64,
     rflags: u64,
     rsp: u64,
@@ -186,6 +186,30 @@ impl Frame {
     pub fn set_result(&mut self, v: u64) {
         self.rax = v;
     }
+    /// Na ordem de `abi::Context::general`.
+    fn general(&mut self) -> [&mut u64; 16] {
+        let Self { r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax, rsp, .. } = self;
+        [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15]
+    }
+    /// Registradores do programa. Os de ponto flutuante são os atuais do processador.
+    pub fn context(&mut self) -> abi::Context {
+        let mut fpu = cpu::FpuState::new();
+        fpu.save();
+        abi::Context { general: self.general().map(|r| *r), rip: self.rip, flags: self.rflags, float: *fpu.bytes() }
+    }
+    /// Recusa um endereço de volta que faria o próprio `iretq` falhar no kernel, e só
+    /// aceita os bits de estado que um programa já pode mudar sozinho.
+    pub fn set_context(&mut self, c: &abi::Context) -> bool {
+        const ARITHMETIC_STEP_AND_DIRECTION: u64 = 0xdd5;
+        if c.rip >= base::layout::USER_TOP {
+            return false;
+        }
+        self.general().into_iter().zip(c.general).for_each(|(r, v)| *r = v);
+        self.rip = c.rip;
+        self.rflags = 0x202 | c.flags & ARITHMETIC_STEP_AND_DIRECTION;
+        cpu::FpuState::from_program(c.float).restore();
+        true
+    }
     /// Quadro de um programa que vai começar em `entry`.
     pub fn new(entry: u64, stack: u64, [rcx, rdx]: [u64; 2]) -> Self {
         Self {
@@ -282,7 +306,7 @@ extern "sysv64" fn handle(f: &mut Frame) {
         // Lido já: outra tarefa pode causar outra falha antes do fim desta.
         let addr = cpu::cr2();
         if f.vector != 14 || !process::page_in(addr, f.error) {
-            process::fault(f.vector, f.error, f.rip, addr);
+            process::fault(f, addr);
         }
         return;
     }

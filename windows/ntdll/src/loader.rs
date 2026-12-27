@@ -5,9 +5,11 @@
 
 use crate::*;
 use apoio::lock::Section;
+use apoio::seh::Function;
 use apoio::{Global, cstr};
 use core::ffi::c_void;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicU64, Ordering};
 use ntabi::{mem, peb as peb_at};
 
 pub const MAX_MODULES: usize = 64;
@@ -87,7 +89,7 @@ unsafe fn entry_point(base: *mut u8) -> usize {
 fn normalize(name: &[u8]) -> Option<([u8; MAX_NAME], usize)> {
     let file = name.rsplit(|&c| c == b'\\' || c == b'/').next()?;
     let starts = |p: &[u8]| file.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
-    let file = if starts(b"api-ms-win-crt-") || starts(b"ucrtbase") {
+    let file = if starts(b"api-ms-win-crt-") || starts(b"ucrtbase") || starts(b"vcruntime140") {
         b"msvcrt.dll"
     } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") {
         b"kernel32.dll"
@@ -118,7 +120,36 @@ fn register(base: *mut u8, name: &[u8]) -> Option<usize> {
     let slot = s.modules.get_mut(s.count)?;
     *slot = Module { base, name, len, tls: 0, started: false };
     s.count += 1;
+    IMAGES[s.count - 1].store(base as u64, Ordering::Release);
     Some(s.count - 1)
+}
+
+/// Início de cada imagem, na ordem de carga. À parte de `STATE` porque o tratamento de
+/// exceções a consulta sem trava. Imagens nunca são descarregadas.
+static IMAGES: [AtomicU64; MAX_MODULES] = [const { AtomicU64::new(0) }; MAX_MODULES];
+
+/// Imagem que contém `pc`.
+pub fn image_of(pc: u64) -> Option<u64> {
+    let bases = IMAGES.iter().map(|i| i.load(Ordering::Acquire)).take_while(|&b| b != 0);
+    // SAFETY: cabeçalho validado pelo kernel; SizeOfImage fica 80 bytes depois do início
+    // da assinatura.
+    let size = |b: u64| unsafe { at::<u32>(b as *mut u8, at::<u32>(b as *mut u8, 0x3c) as usize + 80) };
+    bases.into_iter().find(|&b| (b..b + u64::from(size(b))).contains(&pc))
+}
+
+/// Tabela de funções da imagem que contém `pc`, em ordem crescente.
+pub fn function_table(pc: u64) -> Option<(u64, &'static [Function])> {
+    let base = image_of(pc)?;
+    // SAFETY: diretório da imagem, que nunca é descarregada.
+    let table = unsafe {
+        match directory(base as *mut u8, 3) {
+            Some((rva, len)) => {
+                core::slice::from_raw_parts((base as usize + rva) as *const Function, len / size_of::<Function>())
+            }
+            None => &[],
+        }
+    };
+    Some((base, table))
 }
 
 fn module(i: usize) -> Module {
@@ -423,6 +454,7 @@ pub unsafe extern "system" fn LdrInitializeThunk(start: usize, argument: usize) 
         // A primeira chamada faz o kernel anotar no TEB o número desta thread, de que as
         // travas dependem.
         NtYieldExecution();
+        exceptions::start();
         let guard = LOADER.lock();
         let base = peb().add(peb_at::IMAGE_BASE).cast::<*mut u8>().read();
         peb().add(peb_at::HEAP).cast::<usize>().write(1);

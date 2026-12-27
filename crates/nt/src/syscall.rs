@@ -1,5 +1,6 @@
 //! Chamadas de sistema feitas pela nossa `ntdll`.
 
+use crate::exceptions;
 use crate::files::{Handles, read_library};
 use crate::pe::Image;
 use crate::threads::Threads;
@@ -32,6 +33,8 @@ pub struct NtProcess {
     pub entry: u64,
     pub stack: u64,
     started: bool,
+    /// Função da `ntdll` que recebe as exceções; zero até ela se registrar.
+    pub dispatcher: u64,
     /// Reservas de `NtAllocateVirtualMemory`: base e tamanho.
     regions: BTreeMap<u64, u64>,
     pub files: Handles,
@@ -47,6 +50,7 @@ impl NtProcess {
             entry,
             stack,
             started: false,
+            dispatcher: 0,
             regions: BTreeMap::new(),
             files: Handles::new(),
             threads: Threads::default(),
@@ -246,11 +250,17 @@ impl NtProcess {
             Call::CreateSemaphore => self.create_semaphore(a, sys),
             Call::ReleaseSemaphore => self.release_semaphore(a, sys),
             Call::WakeByAddress => self.wake_address(a, sys),
+            Call::SetDispatcher => {
+                self.dispatcher = r.r10;
+                Ok(())
+            }
             // As que podem suspender a thread são tratadas antes.
             Call::DelayExecution
             | Call::WaitForSingleObject
             | Call::WaitForMultipleObjects
             | Call::WaitOnAddress
+            | Call::Continue
+            | Call::RaiseException
             | Call::TerminateThread => Err(status::NOT_IMPLEMENTED),
             Call::YieldExecution => {
                 sys.yield_now();
@@ -332,6 +342,8 @@ impl Process for NtProcess {
             Call::WaitForMultipleObjects => self.wait_many(&a, sys),
             Call::WaitOnAddress => self.wait_address(&a, sys),
             Call::TerminateThread => self.terminate_thread(&a, sys),
+            Call::Continue => self.continue_at(&a, sys),
+            Call::RaiseException => self.raise(&a, sys),
             _ => self.call(call, &a, sys).map(|()| Outcome::Return(status::SUCCESS.into())),
         };
         result.unwrap_or_else(|e| match e {
@@ -348,16 +360,12 @@ impl Process for NtProcess {
         }
     }
 
+    fn fault(&mut self, fault: Fault, sys: &mut dyn Services) -> bool {
+        self.deliver_fault(fault, sys)
+    }
+
     fn fault_code(&self, fault: Fault) -> i32 {
-        (match fault {
-            Fault::Access => status::ACCESS_VIOLATION,
-            Fault::Alignment => status::DATATYPE_MISALIGNMENT,
-            Fault::Breakpoint => status::BREAKPOINT,
-            Fault::Divide => status::INTEGER_DIVIDE_BY_ZERO,
-            Fault::FailFast => status::STACK_BUFFER_OVERRUN,
-            Fault::Float => status::FLOAT_INVALID_OPERATION,
-            Fault::IllegalInstruction => status::ILLEGAL_INSTRUCTION,
-        }) as i32
+        exceptions::fault_status(fault) as i32
     }
 }
 

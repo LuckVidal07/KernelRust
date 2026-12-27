@@ -5,6 +5,7 @@
 #![allow(suspicious_runtime_symbol_definitions)]
 
 pub mod lock;
+pub mod seh;
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
@@ -104,11 +105,16 @@ pub unsafe extern "C" fn __chkstk() {
     )
 }
 
-/// Citada pela biblioteca `core` para desenrolar a pilha em um pânico. Os nossos
-/// pânicos encerram o processo, então nunca é chamada.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> ! {
-    fail_fast()
+/// Define o tratador de quadros que a biblioteca `core` cita, compilada para desfazer a
+/// pilha em um pânico. Os nossos pânicos encerram o processo, então só o alcança uma
+/// exceção do programa que atravesse a DLL: a busca continua em quem a chamou. Toda DLL
+/// usa esta macro, menos a `msvcrt`, que tem o tratador de verdade.
+#[macro_export]
+macro_rules! no_cxx {
+    () => {
+        // Em assembly para que a DLL não o exporte. Devolve ExceptionContinueSearch.
+        core::arch::global_asm!(".globl __CxxFrameHandler3", "__CxxFrameHandler3:", "mov eax, 1", "ret");
+    };
 }
 
 #[panic_handler]

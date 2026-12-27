@@ -50,10 +50,14 @@ pub enum Call {
     /// Próprias do Fusao.
     WaitOnAddress,
     WakeByAddress,
+    /// Própria do Fusao: endereço que recebe as exceções do processo.
+    SetDispatcher,
+    Continue,
+    RaiseException,
 }
 
 impl Call {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -93,6 +97,9 @@ impl Call {
         Self::ReleaseSemaphore,
         Self::WaitOnAddress,
         Self::WakeByAddress,
+        Self::SetDispatcher,
+        Self::Continue,
+        Self::RaiseException,
     ];
 }
 
@@ -103,6 +110,9 @@ pub mod status {
     pub const TIMEOUT: u32 = 0x102;
     pub const PENDING: u32 = 0x103;
     pub const BREAKPOINT: u32 = 0x8000_0003;
+    pub const SINGLE_STEP: u32 = 0x8000_0004;
+    pub const LONGJUMP: u32 = 0x8000_0026;
+    pub const UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
     pub const DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
     pub const BUFFER_OVERFLOW: u32 = 0x8000_0005;
     pub const NO_MORE_FILES: u32 = 0x8000_0006;
@@ -120,6 +130,11 @@ pub mod status {
     pub const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
     pub const ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
     pub const ACCESS_DENIED: u32 = 0xc000_0022;
+    pub const NONCONTINUABLE_EXCEPTION: u32 = 0xc000_0025;
+    pub const INVALID_DISPOSITION: u32 = 0xc000_0026;
+    pub const UNWIND: u32 = 0xc000_0027;
+    pub const BAD_STACK: u32 = 0xc000_0028;
+    pub const INVALID_UNWIND_TARGET: u32 = 0xc000_0029;
     pub const DISK_CORRUPT_ERROR: u32 = 0xc000_0032;
     pub const OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
     pub const MUTANT_NOT_OWNED: u32 = 0xc000_0046;
@@ -209,9 +224,57 @@ pub mod teb {
     pub const ERRNO: usize = 0x1900;
     pub const SEED: usize = 0x1908;
     pub const STRTOK: usize = 0x1910;
+    /// Tratamento de C++ da `msvcrt`: blocos `catch` em execução e estado pendente.
+    pub const CATCHES: usize = 0x1918;
+    pub const PENDING_FRAME: usize = 0x1920;
+    pub const PENDING_STATE: usize = 0x1928;
     pub const FLS: usize = 0x1a00;
     pub const SIZE: usize = 0x2000;
 }
+
+/// Deslocamentos em CONTEXT, os registradores de uma thread.
+pub mod context {
+    pub const FLAGS: usize = 0x30;
+    pub const MXCSR: usize = 0x34;
+    /// CS, DS, ES, FS, GS e SS, de 16 bits.
+    pub const SEGMENTS: usize = 0x38;
+    pub const EFLAGS: usize = 0x44;
+    /// RAX a R15, na numeração do processador.
+    pub const GENERAL: usize = 0x78;
+    pub const RIP: usize = 0xf8;
+    /// Área no formato de `fxsave64`.
+    pub const FLOAT: usize = 0x100;
+    pub const SIZE: usize = 0x4d0;
+
+    pub const AMD64: u32 = 0x10_0000;
+    pub const CONTROL: u32 = 1;
+    pub const INTEGER: u32 = 2;
+    pub const FLOATING_POINT: u32 = 8;
+    /// Controle, inteiros, segmentos e ponto flutuante.
+    pub const FULL: u32 = AMD64 | 0xf;
+}
+
+/// EXCEPTION_RECORD.
+pub mod record {
+    pub const SIZE: usize = 152;
+    pub const MAX_PARAMETERS: usize = 15;
+    pub const NONCONTINUABLE: u32 = 1;
+    pub const UNWINDING: u32 = 2;
+    pub const EXIT_UNWIND: u32 = 4;
+    pub const STACK_INVALID: u32 = 8;
+    pub const NESTED_CALL: u32 = 0x10;
+    pub const TARGET_UNWIND: u32 = 0x20;
+    pub const COLLIDED_UNWIND: u32 = 0x40;
+    /// Algum bit que só aparece ao desfazer a pilha.
+    pub const UNWIND: u32 = 0x66;
+}
+
+/// O kernel entrega uma exceção com o CONTEXT no topo da pilha e o EXCEPTION_RECORD
+/// nesta distância dele, como no Windows.
+pub const RECORD_AT: usize = 0x4f0;
+/// Depois dele vem RIP, CS, EFLAGS, RSP e SS do código interrompido, como em uma
+/// interrupção, para quem percorrer a pilha.
+pub const MACHINE_FRAME_AT: usize = 0x590;
 
 /// Deslocamentos no bloco do processo (PEB).
 pub mod peb {

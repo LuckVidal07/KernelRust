@@ -45,6 +45,7 @@ const TESTS: &[Test] = &[
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
+    ("exceções em programa Windows", exception_program),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
@@ -239,6 +240,12 @@ fn fpu() -> bool {
     pids.len() == 3 && pids.into_iter().all(|p| process::wait(p) == 0)
 }
 
+fn exception_program() -> bool {
+    run_program("excecoes.exe") == Some(0)
+        && run_program("excecoes.exe solta") == Some(0xe000_1234u32 as i32)
+        && run_program("excecoes.exe cxx") == Some(0xe06d_7363u32 as i32)
+}
+
 fn thread_exit() -> bool {
     let violated =
         run_program("threads falha") == Some(139) && run_program("threads.exe falha") == Some(0xc000_0005u32 as i32);
@@ -261,6 +268,7 @@ fn process_leaks() -> bool {
         run_program("teste.exe um dois");
         run_program("threads falha");
         run_program("threads.exe falha");
+        run_program("excecoes.exe cxx");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
 }

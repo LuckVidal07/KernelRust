@@ -125,7 +125,14 @@ pub unsafe extern "C" fn _setjmp(_buf: *mut u8, _frame: usize) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn longjmp(_buf: *mut u8, _value: i32) -> ! {
     core::arch::naked_asm!(
-        "mov eax, edx",
+        "push rcx",
+        "push rdx",
+        "sub rsp, 0x28",
+        "mov rcx, [rcx + 16]",
+        "call {abandon}",
+        "add rsp, 0x28",
+        "pop rax",
+        "pop rcx",
         "mov edx, 1",
         "test eax, eax",
         "cmove eax, edx",
@@ -151,5 +158,6 @@ pub unsafe extern "C" fn longjmp(_buf: *mut u8, _value: i32) -> ! {
         "movdqu xmm14, [rcx + 224]",
         "movdqu xmm15, [rcx + 240]",
         "jmp qword ptr [rcx + 80]",
+        abandon = sym crate::cxx::abandon,
     )
 }
