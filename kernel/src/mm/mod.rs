@@ -1,0 +1,121 @@
+//! Memória do kernel: quadros físicos, tabelas de páginas e heap.
+
+use crate::arch::cpu;
+use crate::sync::Lock;
+use base::bootinfo::BootInfo;
+use base::frames::Frames;
+use base::heap::Heap;
+use base::layout::{HEAP, PAGE, PHYS_MAP};
+use base::paging::{MapError, Mapper, NO_EXEC, Phys, Table, WRITE};
+use core::alloc::{GlobalAlloc, Layout};
+
+const HEAP_SIZE: u64 = 8 * 1024 * 1024;
+
+static FRAMES: Lock<Option<Frames<'static>>> = Lock::new(None);
+/// Protege as tabelas de páginas do kernel.
+static TABLES: Lock<()> = Lock::new(());
+
+struct KernelHeap(Lock<Heap>);
+
+#[global_allocator]
+static HEAP_ALLOC: KernelHeap = KernelHeap(Lock::new(Heap::new()));
+
+// SAFETY: `Heap` devolve blocos exclusivos, alinhados e do tamanho pedido.
+unsafe impl GlobalAlloc for KernelHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.0.lock().alloc(layout).map_or(core::ptr::null_mut(), |p| p.as_ptr())
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: contrato de GlobalAlloc.
+        unsafe { self.0.lock().dealloc(p, layout) }
+    }
+}
+
+pub fn phys_to_virt(phys: u64) -> *mut u8 {
+    (PHYS_MAP + phys) as *mut u8
+}
+
+pub fn alloc_frame() -> Option<u64> {
+    let f = FRAMES.lock().as_mut()?.alloc()?;
+    // Zerado sempre, para que dados antigos nunca vazem para outro dono.
+    // SAFETY: quadro recém-alocado, visível pela janela de RAM.
+    unsafe { phys_to_virt(f).write_bytes(0, PAGE as usize) };
+    Some(f)
+}
+
+pub fn free_frame(phys: u64) {
+    FRAMES.lock().as_mut().expect("memória não iniciada").free(phys);
+}
+
+struct Window;
+impl Phys for Window {
+    fn alloc_table(&mut self) -> Option<u64> {
+        alloc_frame()
+    }
+    fn table(&self, phys: u64) -> *mut Table {
+        phys_to_virt(phys).cast()
+    }
+}
+
+fn with_tables<R>(f: impl FnOnce(&mut Mapper<Window>) -> R) -> R {
+    let _guard = TABLES.lock();
+    // SAFETY: CR3 aponta para a tabela ativa, e a trava dá exclusividade.
+    f(&mut unsafe { Mapper::new(cpu::page_table_root(), Window) })
+}
+
+/// Mapeia um quadro como dados do kernel (sem execução).
+pub fn map_page(virt: u64, phys: u64) -> Result<(), MapError> {
+    with_tables(|m| m.map(virt, phys, PAGE, WRITE | NO_EXEC, false))
+}
+
+pub fn unmap_page(virt: u64) -> Option<u64> {
+    let phys = with_tables(|m| m.unmap(virt));
+    cpu::flush_page(virt);
+    phys
+}
+
+/// Endereço físico e bits de permissão de um endereço virtual.
+pub fn lookup(virt: u64) -> Option<(u64, u64)> {
+    with_tables(|m| m.lookup(virt))
+}
+
+pub fn init(info: &BootInfo) {
+    let top = info.regions().iter().map(|r| r.end).max().expect("nenhuma memória livre");
+    let words = Frames::words_for(top);
+    let bytes = (words as u64 * 8).next_multiple_of(PAGE);
+    let home = info.regions().iter().find(|r| r.end - r.start >= bytes).expect("sem espaço para o mapa de quadros");
+    // SAFETY: trecho livre segundo o firmware, retirado do alocador logo abaixo.
+    let bits = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(home.start).cast::<u64>(), words) };
+    let mut frames = Frames::new(bits);
+    for r in info.regions() {
+        let start = if r.start == home.start { r.start + bytes } else { r.start };
+        frames.release(start, r.end);
+    }
+    *FRAMES.lock() = Some(frames);
+
+    with_tables(|m| {
+        // SAFETY: a metade baixa só continha o carregador, que já terminou.
+        unsafe { (&mut *m.phys.table(m.root))[..256].fill(0) }
+    });
+    cpu::flush_all();
+
+    for off in (0..HEAP_SIZE).step_by(PAGE as usize) {
+        let f = alloc_frame().expect("memória insuficiente para o heap");
+        map_page(HEAP + off, f).expect("mapear heap");
+    }
+    // SAFETY: área recém-mapeada, usada só pelo heap.
+    unsafe { HEAP_ALLOC.0.lock().add(HEAP as *mut u8, HEAP_SIZE as usize) };
+}
+
+pub struct Stats {
+    pub free_frames: usize,
+    pub usable_frames: usize,
+    pub heap_free: usize,
+    pub heap_size: usize,
+}
+
+pub fn stats() -> Stats {
+    let (free_frames, usable_frames) = FRAMES.lock().as_ref().map_or((0, 0), |f| (f.free_count(), f.usable_count()));
+    let heap = HEAP_ALLOC.0.lock();
+    Stats { free_frames, usable_frames, heap_free: heap.free_bytes(), heap_size: heap.size() }
+}

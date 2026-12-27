@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/base", "crates/abi", "loader", "kernel", "xtask"]
+# Só o que roda no computador de desenvolvimento entra no `cargo test`/`cargo build` padrão.
+default-members = ["crates/base", "crates/abi", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+debug = 1
+panic = "abort"
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

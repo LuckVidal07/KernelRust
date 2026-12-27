@@ -1,0 +1,181 @@
+//! Saída de texto na tela e na porta serial.
+
+use crate::arch::serial;
+use crate::sync::Lock;
+use alloc::vec::Vec;
+use base::bootinfo::{Framebuffer, PixelOrder};
+use core::fmt::{self, Write};
+use spleen_font::{FONT_12X24, PSF2Font};
+
+const GLYPH_W: usize = 12;
+const GLYPH_H: usize = 24;
+const MARGIN: usize = 16;
+const BACKGROUND: u32 = 0x10_14_1c;
+
+pub const TEXT: u32 = 0xd8_de_e9;
+pub const ACCENT: u32 = 0xf2_8c_38;
+pub const OK: u32 = 0x8f_c9_6b;
+pub const ERROR: u32 = 0xff_6b_6b;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Cell {
+    ch: char,
+    color: u32,
+}
+const BLANK: Cell = Cell { ch: ' ', color: TEXT };
+
+struct Screen {
+    fb: Framebuffer,
+    font: PSF2Font<'static>,
+    cols: usize,
+    rows: usize,
+    /// Cópia do que está na tela: ler a memória de vídeo é muito lento.
+    cells: Vec<Cell>,
+    x: usize,
+    y: usize,
+    color: u32,
+}
+
+static SCREEN: Lock<Option<Screen>> = Lock::new(None);
+
+impl Screen {
+    fn new(fb: Framebuffer) -> Option<Self> {
+        let cols = (fb.width as usize).checked_sub(2 * MARGIN)? / GLYPH_W;
+        let rows = (fb.height as usize).checked_sub(2 * MARGIN)? / GLYPH_H;
+        if fb.size == 0 || cols == 0 || rows == 0 {
+            return None;
+        }
+        let font = PSF2Font::new(FONT_12X24).ok()?;
+        let cells = alloc::vec![BLANK; cols * rows];
+        let mut s = Self { fb, font, cols, rows, cells, x: 0, y: 0, color: TEXT };
+        for y in 0..fb.height as usize {
+            for x in 0..fb.width as usize {
+                s.pixel(x, y, BACKGROUND);
+            }
+        }
+        Some(s)
+    }
+
+    fn pixel(&mut self, x: usize, y: usize, rgb: u32) {
+        if x >= self.fb.width as usize || y >= self.fb.height as usize {
+            return;
+        }
+        let v = match self.fb.order {
+            PixelOrder::Bgr => rgb,
+            PixelOrder::Rgb => rgb.swap_bytes() >> 8,
+        };
+        // SAFETY: x e y foram conferidos, e o carregador garantiu que
+        // stride * height * 4 bytes estão mapeados.
+        unsafe { (self.fb.virt as *mut u32).add(y * self.fb.stride as usize + x).write_volatile(v) }
+    }
+
+    fn draw(&mut self, col: usize, row: usize, cell: Cell) {
+        let slot = row * self.cols + col;
+        if self.cells[slot] == cell {
+            return;
+        }
+        self.cells[slot] = cell;
+        let mut buf = [0; 4];
+        let glyph = self
+            .font
+            .glyph_for_utf8(cell.ch.encode_utf8(&mut buf).as_bytes())
+            .or_else(|| self.font.glyph_for_utf8(b"?"));
+        let Some(glyph) = glyph else { return };
+        for (gy, line) in glyph.enumerate() {
+            for (gx, on) in line.enumerate().take(GLYPH_W) {
+                let color = if on { cell.color } else { BACKGROUND };
+                self.pixel(MARGIN + col * GLYPH_W + gx, MARGIN + row * GLYPH_H + gy, color);
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.x = 0;
+        if self.y + 1 < self.rows {
+            self.y += 1;
+            return;
+        }
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let below = self.cells.get((row + 1) * self.cols + col).copied().unwrap_or(BLANK);
+                self.draw(col, row, below);
+            }
+        }
+    }
+
+    fn put(&mut self, ch: char) {
+        match ch {
+            '\n' => self.newline(),
+            '\u{8}' => {
+                if self.x > 0 {
+                    self.x -= 1;
+                    self.draw(self.x, self.y, BLANK);
+                }
+            }
+            _ => {
+                if self.x == self.cols {
+                    self.newline();
+                }
+                self.draw(self.x, self.y, Cell { ch, color: self.color });
+                self.x += 1;
+            }
+        }
+    }
+}
+
+pub fn init(fb: &Framebuffer) {
+    let screen = Screen::new(*fb);
+    *SCREEN.lock() = screen;
+}
+
+pub fn set_color(color: u32) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.color = color;
+    }
+}
+
+pub fn clear() {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        for row in 0..s.rows {
+            for col in 0..s.cols {
+                s.draw(col, row, BLANK);
+            }
+        }
+        (s.x, s.y) = (0, 0);
+    }
+}
+
+/// # Safety
+/// Ver `Lock::force_unlock`.
+pub unsafe fn force_unlock() {
+    // SAFETY: repassado a quem chama.
+    unsafe {
+        SCREEN.force_unlock();
+        serial::PORT.force_unlock();
+    }
+}
+
+struct Out;
+impl Write for Out {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        serial::PORT.lock().write_str(s)?;
+        if let Some(screen) = SCREEN.lock().as_mut() {
+            s.chars().for_each(|c| screen.put(c));
+        }
+        Ok(())
+    }
+}
+
+pub fn print(args: fmt::Arguments) {
+    let _ = Out.write_fmt(args);
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($t:tt)*) => { $crate::console::print(format_args!($($t)*)) };
+}
+#[macro_export]
+macro_rules! println {
+    () => { $crate::print!("\n") };
+    ($($t:tt)*) => { $crate::console::print(format_args!("{}\n", format_args!($($t)*))) };
+}

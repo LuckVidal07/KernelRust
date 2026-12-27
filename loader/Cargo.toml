@@ -1,0 +1,16 @@
+[package]
+name = "loader"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "loader"
+test = false
+
+[dependencies]
+base = { path = "../crates/base" }
+uefi = { version = "0.42", features = ["alloc", "global_allocator", "panic_handler"] }

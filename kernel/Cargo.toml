@@ -1,0 +1,17 @@
+[package]
+name = "kernel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kernel"
+test = false
+
+[dependencies]
+abi = { path = "../crates/abi" }
+base = { path = "../crates/base" }
+spleen-font = { version = "0.2", features = ["s12x24"] }

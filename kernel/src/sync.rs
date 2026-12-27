@@ -1,0 +1,64 @@
+//! Trava que também desliga interrupções, para poder ser usada tanto no código
+//! comum quanto nos tratadores de interrupção.
+
+use crate::arch::cpu;
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub struct Lock<T> {
+    held: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: o acesso ao valor é sempre exclusivo, protegido por `held`.
+unsafe impl<T: Send> Sync for Lock<T> {}
+
+pub struct Guard<'a, T> {
+    lock: &'a Lock<T>,
+    irq: bool,
+}
+
+impl<T> Lock<T> {
+    pub const fn new(value: T) -> Self {
+        Self { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
+    }
+
+    pub fn lock(&self) -> Guard<'_, T> {
+        let irq = cpu::disable_interrupts();
+        while self.held.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        Guard { lock: self, irq }
+    }
+
+    /// Abre a trava à força. Só para o caminho de pânico, que nunca retorna.
+    ///
+    /// # Safety
+    /// Quem segurava a trava não pode voltar a executar.
+    pub unsafe fn force_unlock(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+}
+
+impl<T> Deref for Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: a existência do Guard garante exclusividade.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+impl<T> DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: a existência do Guard garante exclusividade.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.held.store(false, Ordering::Release);
+        if self.irq {
+            cpu::enable_interrupts();
+        }
+    }
+}
