@@ -4,6 +4,7 @@ use crate::arch::serial;
 use crate::print;
 use crate::sync::Lock;
 use alloc::vec::Vec;
+use base::ansi::{Parser, Step};
 use base::bootinfo::{Framebuffer, PixelOrder};
 use core::fmt::{self, Write};
 use spleen_font::{FONT_12X24, PSF2Font};
@@ -35,6 +36,7 @@ struct Screen {
     x: usize,
     y: usize,
     color: u32,
+    parser: Parser,
 }
 
 static SCREEN: Lock<Option<Screen>> = Lock::new(None);
@@ -48,7 +50,7 @@ impl Screen {
         }
         let font = PSF2Font::new(FONT_12X24).ok()?;
         let cells = alloc::vec![BLANK; cols * rows];
-        let mut s = Self { fb, font, cols, rows, cells, x: 0, y: 0, color: TEXT };
+        let mut s = Self { fb, font, cols, rows, cells, x: 0, y: 0, color: TEXT, parser: Parser::new() };
         for y in 0..fb.height as usize {
             for x in 0..fb.width as usize {
                 s.pixel(x, y, BACKGROUND);
@@ -131,6 +133,40 @@ impl Screen {
     }
 }
 
+impl Screen {
+    /// Recebe texto que pode ter sequências de terminal.
+    fn feed(&mut self, ch: char) {
+        let (cols, rows) = (self.cols, self.rows);
+        let here = self.y * cols + self.x.min(cols - 1);
+        match self.parser.feed(ch) {
+            Step::Nothing => {}
+            Step::Show(c) => self.put(c),
+            Step::Color(c) => self.color = c.unwrap_or(TEXT),
+            Step::Move(dx, dy) => {
+                self.x = self.x.saturating_add_signed(dx as isize).min(cols - 1);
+                self.y = self.y.saturating_add_signed(dy as isize).min(rows - 1);
+            }
+            Step::Column(x) => self.x = x.min(cols - 1),
+            Step::Goto(x, y) => (self.x, self.y) = (x.min(cols - 1), y.min(rows - 1)),
+            Step::EraseLine(mode) => {
+                let line = self.y * cols;
+                self.erase(mode, line, here, line + cols);
+            }
+            Step::EraseScreen(mode) => self.erase(mode, 0, here, rows * cols),
+        }
+    }
+    fn erase(&mut self, mode: u32, start: usize, here: usize, end: usize) {
+        let range = match mode {
+            0 => here..end,
+            1 => start..here + 1,
+            _ => start..end,
+        };
+        for slot in range {
+            self.draw(slot % self.cols, slot / self.cols, BLANK);
+        }
+    }
+}
+
 pub fn init(fb: &Framebuffer) {
     let screen = Screen::new(*fb);
     *SCREEN.lock() = screen;
@@ -139,6 +175,8 @@ pub fn init(fb: &Framebuffer) {
 pub fn set_color(color: u32) {
     if let Some(s) = SCREEN.lock().as_mut() {
         s.color = color;
+        // Uma sequência que um programa deixou pela metade não vale para o próximo.
+        s.parser = Parser::new();
     }
 }
 
@@ -180,7 +218,7 @@ impl Write for Out {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         serial::PORT.lock().write_str(s)?;
         if let Some(screen) = SCREEN.lock().as_mut() {
-            s.chars().for_each(|c| screen.put(c));
+            s.chars().for_each(|c| screen.feed(c));
         }
         Ok(())
     }

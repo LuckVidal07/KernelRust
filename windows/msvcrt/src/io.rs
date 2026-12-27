@@ -7,7 +7,6 @@
 use crate::*;
 use apoio::lock::Guard;
 use apoio::{cstr, wstr};
-use core::arch::naked_asm;
 
 /// Mesmo tamanho da `FILE` pública do MinGW, que indexa a tabela por conta própria.
 #[repr(C)]
@@ -40,6 +39,8 @@ struct Stream {
     error: bool,
     doing: Doing,
     pushed: Option<u8>,
+    /// Unidade de UTF-16 devolvida, ou a segunda metade de um par.
+    pushed_wide: Option<u16>,
     data: *mut u8,
     at: usize,
     len: usize,
@@ -56,6 +57,7 @@ const FREE: Stream = Stream {
     error: false,
     doing: Doing::Nothing,
     pushed: None,
+    pushed_wide: None,
     data: null_mut(),
     at: 0,
     len: 0,
@@ -203,6 +205,7 @@ impl Stream {
             return self.flush();
         }
         (self.at, self.len, self.pushed, self.doing) = (0, 0, None, Doing::Nothing);
+        self.pushed_wide = None;
         ahead == 0 || self.console || seek_handle(self.handle, -(ahead as i64), 1).is_some()
     }
 
@@ -240,6 +243,7 @@ impl Stream {
         if !self.prepare(Doing::Writing) {
             return false;
         }
+        self.pushed_wide = None;
         for &b in data {
             if b == b'\n' && self.text && !self.put(b'\r') || !self.put(b) {
                 return false;
@@ -418,7 +422,7 @@ fn mode(text: impl Iterator<Item = u8> + Clone) -> Option<i32> {
     Some(flags | unsafe { (&raw const start::_fmode).read() } & O_BINARY)
 }
 
-fn attach(fd: i32, flags: i32) -> *mut File {
+pub fn attach(fd: i32, flags: i32) -> *mut File {
     let Some(s) = descriptor(fd) else { return null_mut() };
     (s.open, s.read, s.write) = (true, flags & 3 != O_WRONLY, flags & 3 != 0);
     file(fd)
@@ -787,11 +791,12 @@ pub extern "C" fn _fileno(f: *mut File) -> i32 {
 // inteiros. Então basta guardar os quatro registradores no espaço de sombra: ali
 // começam os argumentos, seguidos dos que já estão na pilha.
 macro_rules! variadic {
+
     ($($name:ident($fixed:literal) => $target:ident;)*) => {$(
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name() {
-            naked_asm!(
+            core::arch::naked_asm!(
                 "mov [rsp + 8], rcx",
                 "mov [rsp + 16], rdx",
                 "mov [rsp + 24], r8",
@@ -812,6 +817,7 @@ macro_rules! variadic {
         }
     )*};
 }
+pub(crate) use variadic;
 variadic! {
     printf(1) => vprintf;
     fprintf(2) => vfprintf;
@@ -824,7 +830,7 @@ pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const u8, args: *const u64
     let _guard = lock();
     let mut ok = true;
     // SAFETY: contrato da função.
-    let n = unsafe { format::format(cstr(fmt), args, &mut |b| ok &= write(f, b)) };
+    let n = unsafe { format::format(cstr(fmt), args, false, &mut |b| ok &= write(f, b)) };
     status(ok, n as i32)
 }
 #[unsafe(no_mangle)]
@@ -838,7 +844,7 @@ pub unsafe extern "C" fn vsprintf(out: *mut u8, fmt: *const u8, args: *const u64
     let mut n = 0;
     // SAFETY: idem; o C não informa o tamanho do destino.
     unsafe {
-        format::format(cstr(fmt), args, &mut |b| {
+        format::format(cstr(fmt), args, false, &mut |b| {
             out.add(n).copy_from_nonoverlapping(b.as_ptr(), b.len());
             n += b.len();
         });
@@ -852,7 +858,7 @@ pub unsafe extern "C" fn _vsnprintf(out: *mut u8, cap: usize, fmt: *const u8, ar
     let mut n = 0;
     // SAFETY: idem; só escreve abaixo de `cap`.
     let total = unsafe {
-        let total = format::format(cstr(fmt), args, &mut |b| {
+        let total = format::format(cstr(fmt), args, false, &mut |b| {
             let part = b.len().min(cap - n);
             out.add(n).copy_from_nonoverlapping(b.as_ptr(), part);
             n += part;
@@ -863,4 +869,614 @@ pub unsafe extern "C" fn _vsnprintf(out: *mut u8, cap: usize, fmt: *const u8, ar
         total
     };
     if total > cap { -1 } else { total as i32 }
+}
+
+// ---- família nova de `printf` ----
+//
+// Na biblioteca universal, as funções visíveis são trechos curtos dentro do programa, que
+// chamam estas com um conjunto de opções.
+
+/// Escreve no máximo `cap` unidades e conta as que caberiam.
+struct Bounded<T> {
+    out: *mut T,
+    cap: usize,
+    at: usize,
+}
+impl<T: Copy + Default> Bounded<T> {
+    fn put(&mut self, items: impl Iterator<Item = T>) {
+        for v in items {
+            if self.at < self.cap {
+                // SAFETY: dentro do espaço informado pelo programa.
+                unsafe { self.out.add(self.at).write(v) };
+            }
+            self.at += 1;
+        }
+    }
+    /// Termina o texto na posição `at`, se houver espaço.
+    fn end(&self, at: usize) {
+        if at < self.cap {
+            // SAFETY: idem.
+            unsafe { self.out.add(at).write(T::default()) };
+        }
+    }
+}
+
+/// Um tipo de caractere: `u8` ou `u16`.
+trait Unit: Copy + Default {
+    const WIDE: bool;
+    unsafe fn model(p: *const Self) -> alloc::borrow::Cow<'static, [u8]>;
+    fn put(to: &mut Bounded<Self>, text: &[u8]);
+}
+impl Unit for u8 {
+    const WIDE: bool = false;
+    unsafe fn model(p: *const u8) -> alloc::borrow::Cow<'static, [u8]> {
+        // SAFETY: contrato de quem chama.
+        unsafe { cstr(p) }.into()
+    }
+    fn put(to: &mut Bounded<u8>, text: &[u8]) {
+        to.put(text.iter().copied());
+    }
+}
+impl Unit for u16 {
+    const WIDE: bool = true;
+    unsafe fn model(p: *const u16) -> alloc::borrow::Cow<'static, [u8]> {
+        // SAFETY: idem.
+        alloc::string::String::from_utf16_lossy(unsafe { wstr(p) }).into_bytes().into()
+    }
+    fn put(to: &mut Bounded<u16>, text: &[u8]) {
+        for c in text.utf8_chunks() {
+            to.put(c.valid().encode_utf16());
+            if !c.invalid().is_empty() {
+                to.put([0xfffd].into_iter());
+            }
+        }
+    }
+}
+unsafe fn compose<T: Unit>(out: *mut T, cap: usize, fmt: *const T, args: *const u64) -> Bounded<T> {
+    let mut to = Bounded { out, cap: if out.is_null() { 0 } else { cap }, at: 0 };
+    // SAFETY: contrato das funções que chamam esta.
+    unsafe { format::format(&T::model(fmt), args, T::WIDE, &mut |b| T::put(&mut to, b)) };
+    to
+}
+
+/// Opções: sempre terminar em zero à moda antiga; seguir o C padrão, que devolve o
+/// tamanho total quando não cabe.
+const NULL_TERMINATE: u64 = 1;
+const STANDARD: u64 = 2;
+
+unsafe fn print_to<T: Unit>(options: u64, out: *mut T, cap: usize, fmt: *const T, args: *const u64) -> i32 {
+    // SAFETY: contrato das funções que chamam esta.
+    let to = unsafe { compose(out, cap, fmt, args) };
+    if out.is_null() || to.at < cap {
+        to.end(to.at);
+        return to.at as i32;
+    }
+    if options & STANDARD != 0 {
+        to.end(cap.wrapping_sub(1));
+        return to.at as i32;
+    }
+    if options & NULL_TERMINATE != 0 {
+        to.end(cap.wrapping_sub(1));
+    }
+    // Encheu exatamente: sem terminador, mas sem perda.
+    if to.at == cap && options & NULL_TERMINATE == 0 { cap as i32 } else { -1 }
+}
+/// Não caber é erro: o destino fica vazio e o tratador de parâmetros inválidos é chamado. `max` é o limite de `_TRUNCATE` e parecidos.
+unsafe fn print_checked<T: Unit>(out: *mut T, cap: usize, max: usize, fmt: *const T, args: *const u64) -> i32 {
+    if out.is_null() || cap == 0 || fmt.is_null() {
+        set_errno(EINVAL);
+        start::_invalid_parameter_noinfo();
+        return -1;
+    }
+    // SAFETY: idem.
+    let to = unsafe { compose(out, cap, fmt, args) };
+    if to.at < cap && to.at <= max {
+        to.end(to.at);
+        return to.at as i32;
+    }
+    if max < cap {
+        to.end(max);
+    } else if max == usize::MAX {
+        to.end(cap - 1);
+    } else {
+        to.end(0);
+        set_errno(34); // ERANGE
+        start::_invalid_parameter_noinfo();
+    }
+    -1
+}
+macro_rules! printers {
+    ($($plain:ident, $checked:ident, $limited:ident, $positional:ident, $stream:ident, $stream_checked:ident: $t:ty;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $plain(
+            options: u64, out: *mut $t, cap: usize, fmt: *const $t, _locale: usize, args: *const u64,
+        ) -> i32 {
+            // SAFETY: contrato da função.
+            unsafe { print_to(options, out, cap, fmt, args) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $checked(
+            _options: u64, out: *mut $t, cap: usize, fmt: *const $t, _locale: usize, args: *const u64,
+        ) -> i32 {
+            // SAFETY: idem.
+            unsafe { print_checked(out, cap, usize::MAX - 1, fmt, args) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $positional(
+            _options: u64, out: *mut $t, cap: usize, fmt: *const $t, _locale: usize, args: *const u64,
+        ) -> i32 {
+            // SAFETY: idem.
+            unsafe { print_checked(out, cap, usize::MAX - 1, fmt, args) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $limited(
+            _options: u64, out: *mut $t, cap: usize, max: usize, fmt: *const $t, _locale: usize, args: *const u64,
+        ) -> i32 {
+            // SAFETY: idem.
+            unsafe { print_checked(out, cap, max, fmt, args) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $stream(
+            _options: u64, f: *mut File, fmt: *const $t, _locale: usize, args: *const u64,
+        ) -> i32 {
+            let _guard = lock();
+            let mut ok = true;
+            // SAFETY: idem.
+            let n = unsafe { format::format(&<$t>::model(fmt), args, <$t>::WIDE, &mut |b| ok &= write(f, b)) };
+            status(ok, n as i32)
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $stream_checked(
+            options: u64, f: *mut File, fmt: *const $t, locale: usize, args: *const u64,
+        ) -> i32 {
+            // SAFETY: idem.
+            unsafe { $stream(options, f, fmt, locale, args) }
+        }
+    )*};
+}
+printers! {
+    __stdio_common_vsprintf, __stdio_common_vsprintf_s, __stdio_common_vsnprintf_s, __stdio_common_vsprintf_p, __stdio_common_vfprintf, __stdio_common_vfprintf_s: u8;
+    __stdio_common_vswprintf, __stdio_common_vswprintf_s, __stdio_common_vsnwprintf_s, __stdio_common_vswprintf_p, __stdio_common_vfwprintf, __stdio_common_vfwprintf_s: u16;
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vfwprintf(f: *mut File, fmt: *const u16, args: *const u64) -> i32 {
+    // SAFETY: idem.
+    unsafe { __stdio_common_vfwprintf(0, f, fmt, 0, args) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vwprintf(fmt: *const u16, args: *const u64) -> i32 {
+    // SAFETY: idem.
+    unsafe { vfwprintf(stdout(), fmt, args) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _vsnwprintf(out: *mut u16, cap: usize, fmt: *const u16, args: *const u64) -> i32 {
+    // SAFETY: idem.
+    unsafe { print_to(0, out, cap, fmt, args) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _vscprintf(fmt: *const u8, args: *const u64) -> i32 {
+    // SAFETY: idem.
+    unsafe { print_to(0, null_mut(), 0, fmt, args) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _vscwprintf(fmt: *const u16, args: *const u64) -> i32 {
+    // SAFETY: idem.
+    unsafe { print_to(0, null_mut(), 0, fmt, args) }
+}
+variadic! {
+    wprintf(1) => vwprintf;
+    fwprintf(2) => vfwprintf;
+    _snwprintf(3) => _vsnwprintf;
+    _scprintf(1) => _vscprintf;
+    _scwprintf(1) => _vscwprintf;
+}
+
+// ---- mais fluxos e descritores da biblioteca universal ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __acrt_iob_func(i: u32) -> *mut File {
+    file(i as i32)
+}
+/// Quem recebe estes ponteiros (o `fstream` do Visual C++) lê e grava por eles enquanto
+/// houver espaço. Aqui a contagem é sempre zero, e ele recorre às funções comuns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _get_stream_buffer_pointers(
+    f: *mut File,
+    base: *mut *mut u64,
+    at: *mut *mut u64,
+    count: *mut *mut u64,
+) -> i32 {
+    // SAFETY: contrato da função; `File` tem seis campos, sem outro uso.
+    unsafe {
+        let field = |i: usize| f.cast::<u64>().add(i);
+        for (p, i) in [(base, 0), (at, 1), (count, 2)] {
+            if !p.is_null() {
+                p.write(field(i));
+            }
+        }
+    }
+    0
+}
+
+macro_rules! openers {
+    ($($safe:ident, $shared:ident, $sopen:ident, $dispatch:ident, $again:ident, $again_safe:ident, $creat:ident = $open:ident, $wopen:ident: $t:ty;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $safe(out: *mut *mut File, path: *const $t, m: *const $t) -> i32 {
+            // SAFETY: contrato da função.
+            unsafe {
+                let f = $open(path, m);
+                out.write(f);
+                if f.is_null() { _errno().read() } else { 0 }
+            }
+        }
+        /// O compartilhamento é sempre o mais aberto.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $shared(path: *const $t, m: *const $t, _share: i32) -> *mut File {
+            // SAFETY: idem.
+            unsafe { $open(path, m) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $sopen(out: *mut i32, path: *const $t, flags: i32, _share: i32, _mode: i32) -> i32 {
+            // SAFETY: idem.
+            unsafe {
+                let fd = $wopen(path, flags);
+                out.write(fd);
+                if fd < 0 { _errno().read() } else { 0 }
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $dispatch(
+            path: *const $t, flags: i32, share: i32, mode: i32, out: *mut i32, _secure: i32,
+        ) -> i32 {
+            // SAFETY: idem.
+            unsafe { $sopen(out, path, flags, share, mode) }
+        }
+        /// Troca o arquivo de um fluxo, mantendo o seu número.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $again(path: *const $t, m: *const $t, f: *mut File) -> *mut File {
+            let _guard = lock();
+            // SAFETY: idem.
+            unsafe {
+                let Some(to) = number(f) else { return null_mut() };
+                fclose(f);
+                let new = $open(path, m);
+                let Some(from) = number(new) else { return null_mut() };
+                if from != to {
+                    let t = table();
+                    t.0[to] = core::mem::replace(&mut t.0[from], FREE);
+                }
+                f
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $again_safe(out: *mut *mut File, path: *const $t, m: *const $t, f: *mut File) -> i32 {
+            // SAFETY: idem.
+            unsafe {
+                let f = $again(path, m, f);
+                out.write(f);
+                if f.is_null() { _errno().read() } else { 0 }
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $creat(path: *const $t, _mode: i32) -> i32 {
+            // SAFETY: idem.
+            unsafe { $wopen(path, O_RDWR | O_CREAT | O_TRUNC) }
+        }
+    )*};
+}
+openers! {
+    fopen_s, _fsopen, _sopen_s, _sopen_dispatch, freopen, freopen_s, _creat = fopen, _open: u8;
+    _wfopen_s, _wfsopen, _wsopen_s, _wsopen_dispatch, _wfreopen, _wfreopen_s, _wcreat = _wfopen, _wopen: u16;
+}
+
+/// Adota um handle aberto pelo programa. O modo é binário, salvo pedido de texto.
+#[unsafe(no_mangle)]
+pub extern "C" fn _open_osfhandle(h: i64, flags: i32) -> i32 {
+    let _guard = lock();
+    const O_TEXT: i32 = 0x4000;
+    open_descriptor(if flags & O_TEXT != 0 { 0 } else { O_BINARY }, |_, _, _| h as u64)
+}
+fn duplicate(fd: i32) -> Option<Stream> {
+    let s = *descriptor(fd)?;
+    let mut handle = 0;
+    // SAFETY: variável local; o processo é o atual, e o acesso, o mesmo.
+    let ok = unsafe { k32::DuplicateHandle(u64::MAX, s.handle, u64::MAX, &mut handle, 0, 1, 2) };
+    (ok != 0 || failed()).then_some(Stream { handle, console: s.console, text: s.text, ..FREE })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _dup(fd: i32) -> i32 {
+    let _guard = lock();
+    let Some(new) = duplicate(fd) else { return -1 };
+    let t = table();
+    let Some(i) = (0..MAX).find(|&i| t.0[i].handle == 0) else {
+        // SAFETY: handle criado acima.
+        unsafe { k32::CloseHandle(new.handle) };
+        set_errno(24); // EMFILE
+        return -1;
+    };
+    t.0[i] = new;
+    i as i32
+}
+/// O número `to` passa a ser outra cópia de `from`. Se era de um fluxo, ele continua
+/// aberto, agora sobre o outro arquivo.
+#[unsafe(no_mangle)]
+pub extern "C" fn _dup2(from: i32, to: i32) -> i32 {
+    let _guard = lock();
+    if !(0..MAX as i32).contains(&to) {
+        set_errno(EBADF);
+        return -1;
+    }
+    if from == to {
+        return if descriptor(from).is_some() { 0 } else { -1 };
+    }
+    let Some(new) = duplicate(from) else { return -1 };
+    let slot = &mut table().0[to as usize];
+    let old = *slot;
+    if old.handle != 0 {
+        slot.settle();
+        // SAFETY: handle da tabela, que será trocado.
+        unsafe { k32::CloseHandle(slot.handle) };
+    }
+    let kept = *slot;
+    *slot = Stream { handle: new.handle, console: new.console, text: new.text, ..kept };
+    if let -12..=-10 = -10 - to {
+        // Os três primeiros são também os handles padrão do processo.
+        // SAFETY: chamada simples.
+        unsafe { k32::SetStdHandle((-10 - to) as u32, new.handle) };
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _filelengthi64(fd: i32) -> i64 {
+    let _guard = lock();
+    let Some(h) = descriptor(fd).map(|s| s.handle) else { return -1 };
+    let mut n = 0;
+    // SAFETY: variável local.
+    if unsafe { k32::GetFileSizeEx(h, &mut n) } == 0 && !failed() { -1 } else { n }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _filelength(fd: i32) -> i32 {
+    i32::try_from(_filelengthi64(fd)).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _chsize(fd: i32, size: i32) -> i32 {
+    status(_chsize_s(fd, size.into()) == 0, 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _eof(fd: i32) -> i32 {
+    let _guard = lock();
+    (_telli64(fd) >= _filelengthi64(fd)).into()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _tell(fd: i32) -> i32 {
+    i32::try_from(_telli64(fd)).unwrap_or(-1)
+}
+/// O kernel ainda não tem travas de faixas.
+#[unsafe(no_mangle)]
+pub extern "C" fn _locking(fd: i32, _mode: i32, _len: i32) -> i32 {
+    let _guard = lock();
+    status(descriptor(fd).is_some(), 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _fcloseall() -> i32 {
+    let _guard = lock();
+    (3..MAX as i32).filter(|&i| table().0[i as usize].open && fclose(file(i)) == 0).count() as i32
+}
+
+/// Próxima unidade de UTF-16: o arquivo está em UTF-8 no modo texto, e em UTF-16 no
+/// binário.
+#[unsafe(no_mangle)]
+pub extern "C" fn fgetwc(f: *mut File) -> u16 {
+    const END: u16 = u16::MAX;
+    let _guard = lock();
+    let Some(s) = stream(f) else { return END };
+    if let Some(c) = s.pushed_wide.take() {
+        return c;
+    }
+    let Some(first) = s.read() else { return END };
+    if !s.text {
+        return s.read().map_or(END, |high| u16::from_le_bytes([first, high]));
+    }
+    let mut b = [first, 0, 0, 0];
+    let mut n = 1;
+    loop {
+        match wide::decode(&b[..n]) {
+            Ok((c, _)) => {
+                let mut u = [0; 2];
+                let u = c.encode_utf16(&mut u);
+                s.pushed_wide = u.get(1).copied();
+                return u[0];
+            }
+            Err(true) if n < 4 => match s.read() {
+                Some(c) => {
+                    b[n] = c;
+                    n += 1;
+                }
+                None => return 0xfffd,
+            },
+            Err(_) => return 0xfffd,
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ungetwc(c: u16, f: *mut File) -> u16 {
+    let _guard = lock();
+    let Some(s) = stream(f) else { return u16::MAX };
+    if c == u16::MAX || s.pushed_wide.is_some() || !s.prepare(Doing::Reading) {
+        return u16::MAX;
+    }
+    (s.pushed_wide, s.eof) = (Some(c), false);
+    c
+}
+fn write_wide(f: *mut File, text: &[u16]) -> bool {
+    let Some(s) = stream(f) else { return false };
+    if !s.text {
+        return text.iter().all(|c| s.write(&c.to_le_bytes()));
+    }
+    // A primeira metade de um par espera pela segunda.
+    let high = s.pushed_wide.take_if(|_| s.doing == Doing::Writing);
+    let mut units = high.into_iter().chain(text.iter().copied()).peekable();
+    while let Some(c) = units.next() {
+        let pair = (0xd800..0xdc00).contains(&c);
+        if pair && units.peek().is_none() {
+            let ready = s.prepare(Doing::Writing);
+            s.pushed_wide = Some(c);
+            return ready;
+        }
+        let low = if pair { units.next_if(|l| (0xdc00..0xe000).contains(l)) } else { None };
+        let c = char::decode_utf16([c].into_iter().chain(low)).next().and_then(Result::ok);
+        if !s.write(c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut [0; 4]).as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn fputwc(c: u16, f: *mut File) -> u16 {
+    let _guard = lock();
+    if write_wide(f, &[c]) { c } else { u16::MAX }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn putwchar(c: u16) -> u16 {
+    fputwc(c, stdout())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn getwchar() -> u16 {
+    fgetwc(__iob_func())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fputws(s: *const u16, f: *mut File) -> i32 {
+    let _guard = lock();
+    // SAFETY: contrato da função.
+    status(write_wide(f, unsafe { wstr(s) }), 0)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _putws(s: *const u16) -> i32 {
+    let _guard = lock();
+    // SAFETY: idem.
+    status(write_wide(stdout(), unsafe { wstr(s) }) && write(stdout(), b"\n"), 0)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fgetws(out: *mut u16, cap: i32, f: *mut File) -> *mut u16 {
+    let _guard = lock();
+    let mut n = 0;
+    while n + 1 < cap {
+        let c = fgetwc(f);
+        if c == u16::MAX {
+            break;
+        }
+        // SAFETY: idem.
+        unsafe { out.add(n as usize).write(c) };
+        n += 1;
+        if c == 10 {
+            break;
+        }
+    }
+    if n == 0 {
+        return null_mut();
+    }
+    // SAFETY: `n < cap`.
+    unsafe { out.add(n as usize).write(0) };
+    out
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gets_s(out: *mut u8, cap: usize) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe {
+        let r = fgets(out, cap as i32, __iob_func());
+        if !r.is_null()
+            && let Some(p) = cstr(r).iter().position(|&b| b == b'\n')
+        {
+            r.add(p).write(0);
+        }
+        r
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fread_s(p: *mut u8, cap: usize, size: usize, n: usize, f: *mut File) -> usize {
+    let fits = size.checked_mul(n).is_some_and(|t| t <= cap);
+    // SAFETY: idem.
+    if fits { unsafe { fread(p, size, n, f) } } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clearerr_s(f: *mut File) -> i32 {
+    clearerr(f);
+    0
+}
+
+/// Arquivo sem nome útil, apagado ao ser fechado.
+#[unsafe(no_mangle)]
+pub extern "C" fn tmpfile() -> *mut File {
+    let mut name = [0u8; 64];
+    // SAFETY: área local maior que o nome.
+    unsafe {
+        if tmpnam_s(name.as_mut_ptr(), 64) != 0 {
+            return null_mut();
+        }
+        open_stream(Some(O_RDWR | O_CREAT | O_EXCL | O_BINARY | O_TEMPORARY), |flags| _open(name.as_ptr(), flags))
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tmpfile_s(out: *mut *mut File) -> i32 {
+    let f = tmpfile();
+    // SAFETY: contrato da função.
+    unsafe {
+        out.write(f);
+        if f.is_null() { _errno().read() } else { 0 }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tmpnam_s(out: *mut u8, cap: usize) -> i32 {
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let mut name = alloc::string::String::new();
+    loop {
+        let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        name.clear();
+        // SAFETY: chamadas simples; o texto termina em zero.
+        unsafe {
+            let _ = core::fmt::Write::write_fmt(
+                &mut name,
+                format_args!("C:\\tmp\\s{:x}.{n:x}\0", k32::GetCurrentProcessId()),
+            );
+            if k32::GetFileAttributesA(name.as_ptr()) == u32::MAX {
+                return wide::strcpy_s(out, cap, name.as_ptr());
+            }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tmpnam(out: *mut u8) -> *mut u8 {
+    static SHARED: Global<[u8; 64]> = Global::new([0; 64]);
+    let out = if out.is_null() { SHARED.ptr().cast() } else { out };
+    // SAFETY: L_tmpnam é 260.
+    if unsafe { tmpnam_s(out, 64) } == 0 { out } else { null_mut() }
+}
+
+// ---- console ----
+
+/// Uma tecla. O teclado só entrega linhas: espera pelo Enter.
+#[unsafe(no_mangle)]
+pub extern "C" fn _getch() -> i32 {
+    getchar()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _getwch() -> u16 {
+    getwchar()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _putch(c: i32) -> i32 {
+    let _guard = lock();
+    fflush(stdout());
+    status(write_all(table().0[1].handle, &[c as u8]), c & 0xff)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _putwch(c: u16) -> u16 {
+    let _guard = lock();
+    fputwc(c, stdout());
+    fflush(stdout());
+    c
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _kbhit() -> i32 {
+    0
 }

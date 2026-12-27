@@ -178,3 +178,52 @@ pub unsafe extern "system" fn RtlGetVersion(info: *mut u32) -> u32 {
     }
     status::SUCCESS
 }
+
+/// Só a informação básica: código de saída, PEB, processadores, prioridade e número.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn NtQueryInformationProcess(
+    process: u64,
+    class: u32,
+    out: *mut u64,
+    len: u32,
+    done: *mut u32,
+) -> u32 {
+    if class != 0 {
+        return status::INVALID_INFO_CLASS;
+    }
+    if process != u64::MAX {
+        return status::INVALID_HANDLE;
+    }
+    if len != 48 {
+        return status::INFO_LENGTH_MISMATCH;
+    }
+    // SAFETY: contrato da função: 48 bytes.
+    unsafe {
+        let info = [0x103, teb(teb_at::PEB) as u64, 1, 8, teb(teb_at::PROCESS_ID) as u64, 0];
+        out.cast::<[u64; 6]>().write_unaligned(info);
+        if !done.is_null() {
+            done.write(len);
+        }
+    }
+    status::SUCCESS
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn NtQuerySystemInformation(_class: u32, _out: usize, _len: u32, _done: usize) -> u32 {
+    status::NOT_IMPLEMENTED
+}
+/// Nenhum dispositivo do Fusao aceita comandos próprios.
+#[unsafe(no_mangle)]
+pub extern "system" fn NtDeviceIoControlFile(
+    _file: u64,
+    _event: u64,
+    _routine: usize,
+    _context: usize,
+    _block: usize,
+    _code: u32,
+    _input: usize,
+    _input_len: u32,
+    _output: usize,
+    _output_len: u32,
+) -> u32 {
+    status::INVALID_DEVICE_REQUEST
+}

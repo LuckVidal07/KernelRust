@@ -415,9 +415,25 @@ unsafe fn unhandled(r: *mut Record, c: *mut Context) -> ! {
                 NtContinue(c, 0);
             }
         }
+        locate((*r).address);
         NtRaiseException(r, c, 0);
     }
     apoio::fail_fast()
+}
+/// Diz em que módulo a falha aconteceu e a que distância do início dele.
+fn locate(address: usize) {
+    let mut path = [0; 260];
+    let mut base = 0;
+    // SAFETY: variáveis locais.
+    let n = unsafe { loader::FusaoModuleOf(address, &mut base, path.as_mut_ptr(), path.len()) };
+    if n == 0 {
+        return;
+    }
+    let mut digits = [b'0'; 8];
+    for (i, d) in digits.iter_mut().rev().enumerate() {
+        *d = b"0123456789abcdef"[(address - base) >> (4 * i) & 15];
+    }
+    message(&[b"Falha em ", &path[..n], b"+0x", &digits, b"\r\n"]);
 }
 
 /// Recebe do kernel uma falha do processador, ou uma exceção de `NtRaiseException`.

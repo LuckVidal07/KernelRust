@@ -1,14 +1,6 @@
 use crate::*;
+use alloc::vec::Vec;
 use apoio::{cstr, wstr};
-
-/// Nome em ASCII, que é o que os arquivos do sistema usam.
-fn narrow(wide: &[u16], out: &mut [u8; 260]) -> usize {
-    let n = wide.len().min(out.len());
-    for (o, &c) in out.iter_mut().zip(wide) {
-        *o = u8::try_from(c).unwrap_or(b'?');
-    }
-    n
-}
 
 fn program_base() -> usize {
     // SAFETY: campo do PEB preenchido pelo kernel.
@@ -24,8 +16,16 @@ fn find(name: &[u8]) -> usize {
     base
 }
 
-fn load(name: &[u8]) -> usize {
+/// Com pasta, o nome vira um caminho completo; sem ela, a `ntdll` escolhe onde procurar.
+fn load(name: &[u16]) -> usize {
     let mut base = 0;
+    let has_folder = name.iter().any(|&c| matches!(u8::try_from(c), Ok(b'\\' | b'/' | b':')));
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let name = match has_folder.then(|| file::full(name.strip_prefix(&verbatim[..]).unwrap_or(name))) {
+        None => file::narrow(name),
+        Some(Ok(p)) => file::narrow(&p),
+        Some(Err(e)) => return fail(e) as usize,
+    };
     // SAFETY: idem.
     if check(unsafe { nt::FusaoLoadDll(name.as_ptr(), name.len(), &mut base) }) != 0 { base } else { 0 }
 }
@@ -40,34 +40,50 @@ pub unsafe extern "system" fn GetModuleHandleW(name: *const u16) -> usize {
     if name.is_null() {
         return program_base();
     }
-    let mut buf = [0; 260];
     // SAFETY: idem.
-    let n = narrow(unsafe { wstr(name) }, &mut buf);
-    find(&buf[..n])
+    find(&file::narrow(unsafe { wstr(name) }))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut usize) -> i32 {
-    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS ainda não existe.
-    if flags & 4 != 0 {
-        return fail(error::NOT_SUPPORTED);
-    }
     // SAFETY: idem.
     unsafe {
-        out.write(GetModuleHandleW(name));
+        out.write(if flags & FROM_ADDRESS != 0 { module_of(name.addr()).0 } else { GetModuleHandleW(name) });
         i32::from(out.read() != 0)
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetModuleHandleExA(flags: u32, name: *const u8, out: *mut usize) -> i32 {
+    // SAFETY: idem.
+    unsafe {
+        out.write(if flags & FROM_ADDRESS != 0 { module_of(name.addr()).0 } else { GetModuleHandleA(name) });
+        i32::from(out.read() != 0)
+    }
+}
+/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS.
+const FROM_ADDRESS: u32 = 4;
+
+/// Início e caminho do módulo que contém `at`.
+fn module_of(at: usize) -> (usize, Vec<u16>) {
+    let (mut base, mut path) = (0, [0; 300]);
+    // SAFETY: área local com o tamanho informado.
+    let n = unsafe { nt::FusaoModuleOf(at, &mut base, path.as_mut_ptr(), path.len()) };
+    if base == 0 {
+        SetLastError(error::MOD_NOT_FOUND);
+    }
+    let text = core::str::from_utf8(&path[..n]).unwrap_or("");
+    (base, text.encode_utf16().collect())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn LoadLibraryA(name: *const u8) -> usize {
     // SAFETY: idem.
-    load(unsafe { cstr(name) })
+    let wide = unsafe { file::widen(name) };
+    load(&wide[..wide.len() - 1])
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> usize {
-    let mut buf = [0; 260];
     // SAFETY: idem.
-    let n = narrow(unsafe { wstr(name) }, &mut buf);
-    load(&buf[..n])
+    load(unsafe { wstr(name) })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LoadLibraryExA(name: *const u8, _: u64, _flags: u32) -> usize {
@@ -119,21 +135,56 @@ unsafe fn file_name<T: Copy>(text: impl ExactSizeIterator<Item = T>, zero: T, ou
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetModuleFileNameW(base: usize, out: *mut u16, cap: u32) -> u32 {
-    if base != 0 && base != program_base() {
-        return fail(error::MOD_NOT_FOUND) as u32;
-    }
-    // SAFETY: texto dos parâmetros e contrato da função.
-    unsafe { file_name(wstr(parameter_text(params::IMAGE_PATH)).iter().copied(), 0, out, cap) }
+    let path = module_of(if base == 0 { program_base() } else { base }).1;
+    // SAFETY: contrato da função.
+    if path.is_empty() { 0 } else { unsafe { file_name(path.into_iter(), 0, out, cap) } }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetModuleFileNameA(base: usize, out: *mut u8, cap: u32) -> u32 {
-    if base != 0 && base != program_base() {
-        return fail(error::MOD_NOT_FOUND) as u32;
-    }
-    let mut buf = [0; 260];
+    let path = file::narrow(&module_of(if base == 0 { program_base() } else { base }).1);
     // SAFETY: idem.
-    unsafe {
-        let n = narrow(wstr(parameter_text(params::IMAGE_PATH)), &mut buf);
-        file_name(buf[..n].iter().copied(), 0, out, cap)
+    if path.is_empty() { 0 } else { unsafe { file_name(path.into_iter(), 0, out, cap) } }
+}
+
+/// Pasta completa, com a barra no fim, pronta para a busca de DLLs.
+fn folder(path: &[u16]) -> Option<Vec<u8>> {
+    let mut path = file::narrow(&file::full(path).ok()?);
+    while path.last() == Some(&0) {
+        path.pop();
     }
+    if path.last() != Some(&b'\\') {
+        path.push(b'\\');
+    }
+    Some(path)
+}
+/// O valor devolvido serve apenas para `RemoveDllDirectory`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn AddDllDirectory(path: *const u16) -> usize {
+    // SAFETY: contrato da função.
+    let Some(path) = folder(unsafe { wstr(path) }) else { return fail(error::INVALID_PARAMETER) as usize };
+    // SAFETY: área local.
+    match unsafe { nt::FusaoDllFolder(u32::MAX, path.as_ptr(), path.len()) } {
+        u32::MAX => fail(error::NOT_ENOUGH_MEMORY) as usize,
+        i => i as usize,
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn RemoveDllDirectory(cookie: usize) -> i32 {
+    if cookie == 0 {
+        return fail(error::INVALID_PARAMETER);
+    }
+    // SAFETY: um texto vazio libera a posição.
+    let r = unsafe { nt::FusaoDllFolder(cookie as u32, b"".as_ptr(), 0) };
+    if r == u32::MAX { fail(error::INVALID_PARAMETER) } else { TRUE }
+}
+/// Nulo ou vazio desfaz a escolha anterior.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetDllDirectoryW(path: *const u16) -> i32 {
+    // SAFETY: contrato da função.
+    let path = unsafe { wstr(path) };
+    let path = if path.is_empty() { Some(Vec::new()) } else { folder(path) };
+    let Some(path) = path else { return fail(error::INVALID_PARAMETER) };
+    // SAFETY: área local.
+    let r = unsafe { nt::FusaoDllFolder(0, path.as_ptr(), path.len()) };
+    if r == u32::MAX { fail(error::INVALID_PARAMETER) } else { TRUE }
 }

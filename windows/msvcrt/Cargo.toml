@@ -15,3 +15,4 @@ doc = false
 [dependencies]
 apoio = { path = "../apoio" }
 ntabi = { path = "../../crates/ntabi" }
+libm = "0.2.16"

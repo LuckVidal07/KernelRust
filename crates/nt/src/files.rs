@@ -821,15 +821,16 @@ impl Handles {
     }
 }
 
-/// DLL que acompanha o programa, na mesma pasta que ele.
-pub fn read_library(folder: &str, name: &str, sys: &mut dyn Services) -> Result<Vec<u8>, u32> {
+/// DLL do disco de dados, pelo caminho completo (`C:\pasta\nome.dll`).
+pub fn read_library(name: &str, sys: &mut dyn Services) -> Result<Vec<u8>, u32> {
     const MAX: u64 = 64 << 20;
     let missing = |_| status::DLL_NOT_FOUND;
-    if name.contains(['/', '\\', ':']) {
-        return Err(status::DLL_NOT_FOUND);
-    }
+    let path = match name.split_at_checked(2) {
+        Some(("C:" | "c:", p)) if p.starts_with(['\\', '/']) => path::join("/", &p.replace('\\', "/")),
+        _ => return Err(status::DLL_NOT_FOUND),
+    };
     let files = sys.files();
-    let id = files.open(&path::join(folder, name), OpenOptions::default()).map_err(missing)?;
+    let id = files.open(&path, OpenOptions::default()).map_err(missing)?;
     let mut read = || {
         let i = files.info(id).map_err(missing)?;
         let mut data = Vec::new();

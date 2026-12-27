@@ -25,7 +25,7 @@ const UEFI: &str = "x86_64-unknown-uefi";
 const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const WINDOWS: &str = "x86_64-pc-windows-msvc";
-const DLLS: [&str; 4] = ["ntdll", "kernel32", "msvcrt", "bcryptprimitives"];
+const DLLS: [&str; 5] = ["ntdll", "kernel32", "msvcrt", "outras", "ws2_32"];
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;

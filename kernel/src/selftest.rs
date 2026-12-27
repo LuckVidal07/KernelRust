@@ -22,6 +22,7 @@ const DISK_TESTS: &[Test] = &[
     ("disco: grava, relê, apaga e devolve o espaço", disk_round_trip),
     ("arquivos por programa Linux", || run_program("arquivos conferir /tmp/autoteste-l") == Some(0)),
     ("arquivos por programa Windows", || run_program(r"arquivos.exe conferir C:\tmp\autoteste-w") == Some(0)),
+    ("biblioteca C e arquivos mapeados", || run_program("biblioteca.exe disco") == Some(0)),
     ("um arquivo passa entre Linux e Windows", exchange),
     ("vários programas usam o disco ao mesmo tempo", disk_sharing),
     ("programa encerrado não deixa arquivos abertos", disk_leaks),
@@ -46,6 +47,7 @@ const TESTS: &[Test] = &[
     ("threads em programa Linux", || run_program("threads") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("exceções em programa Windows", exception_program),
+    ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
@@ -269,6 +271,7 @@ fn process_leaks() -> bool {
         run_program("threads falha");
         run_program("threads.exe falha");
         run_program("excecoes.exe cxx");
+        run_program("biblioteca.exe");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
 }

@@ -2,6 +2,7 @@
 //! kernel. Por não tocarem na máquina, podem ser testadas com `cargo test`.
 #![cfg_attr(not(test), no_std)]
 
+pub mod ansi;
 pub mod bootinfo;
 pub mod elf;
 pub mod frames;

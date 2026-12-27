@@ -15,6 +15,14 @@ const ENVIRONMENT: &[&str] = &[
     "TEMP=C:\\tmp",
     "TMP=C:\\tmp",
     "USERNAME=usuario",
+    "USERPROFILE=C:\\Users\\usuario",
+    "APPDATA=C:\\Users\\usuario\\AppData\\Roaming",
+    "LOCALAPPDATA=C:\\Users\\usuario\\AppData\\Local",
+    "ProgramData=C:\\ProgramData",
+    "SystemDrive=C:",
+    "PATHEXT=.COM;.EXE",
+    "NUMBER_OF_PROCESSORS=1",
+    "PROCESSOR_ARCHITECTURE=AMD64",
     "OS=Windows_NT",
 ];
 
@@ -30,7 +38,6 @@ pub fn load(
     // O primeiro argumento é o caminho do programa no disco de dados, ou só o nome
     // quando ele veio do disco de boot.
     let program = path::join("/", args.first().unwrap_or(&""));
-    let folder = String::from(path::split(&program).map_or("/", |p| if p.0.is_empty() { "/" } else { p.0 }));
     let texts = Texts { folder: windows(cwd, true), image: windows(&program, false), line: command_line(args) };
     let exe = Image::parse(bytes)?;
     if exe.graphical {
@@ -66,7 +73,7 @@ pub fn load(
         // Como depois de um `call`: endereço de retorno nulo e espaço de sombra.
         stack: stack + stack_size - 0x28,
         gs_base: teb_at,
-        process: Box::new(NtProcess::new(teb_at, entry, stack_size, folder)),
+        process: Box::new(NtProcess::new(teb_at, entry, stack_size)),
     })
 }
 

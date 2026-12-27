@@ -80,9 +80,30 @@ PE vai para NT, ELF vai para Linux.
   tempo, identificação e threads (`clone` e `futex`). Faltam `fork`, `exec` e entrega
   de sinais.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
-  mudam entre versões do Windows. Temos `ntdll`, `kernel32`, `msvcrt` e
-  `bcryptprimitives` próprias, em Rust, e números de chamada nossos. O kernel mapeia
-  o programa e a `ntdll`; ela, já com as permissões do programa, liga as outras DLLs.
+  mudam entre versões do Windows. As DLLs são próprias, em Rust, com números de chamada
+  nossos. O kernel mapeia o programa e a `ntdll`; ela, já com as permissões do programa,
+  liga as outras DLLs.
+
+### DLLs do sistema
+
+Um mesmo arquivo atende vários nomes, porque no Windows eles também são fachadas:
+
+| Arquivo | Nomes que atende |
+|---|---|
+| `ntdll` | `ntdll` |
+| `kernel32` | `kernel32`, `kernelbase`, `api-ms-win-*`, `ext-ms-win-*` |
+| `msvcrt` | `msvcrt`, `ucrtbase`, `api-ms-win-crt-*`, `vcruntime140*`, `msvcp140*` (parte) |
+| `ws2_32` | `ws2_32` |
+| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `shell32`, `user32`, `userenv`, `version` |
+
+Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta
+do programa e nas pastas somadas com `AddDllDirectory` ou `SetDllDirectory`. Nenhuma DLL
+da Microsoft é usada nem distribuída.
+
+Uma função ausente não impede o programa de abrir. Se for chamada, o sistema escreve o
+nome dela e encerra o programa. Um pedido que ainda não pode
+ser atendido devolve um erro do Windows. As poucas exceções, aceitas sem efeito porque
+programas comuns param sem elas, estão nos limites abaixo.
 
 ### Exceções no Windows
 
@@ -105,16 +126,28 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 ### Limites da camada Windows
 
 - Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
-- O `catch` do Visual C++ funciona no formato `__CxxFrameHandler3`. Programas que tragam
-  o próprio tratador (opção `/MT`) não dependem disso; os que usam `vcruntime140_1.dll`
-  precisam de `__CxxFrameHandler4`, que ainda não existe.
+- Da `msvcp140`, existem as exceções padrão, `exception_ptr`, mutexes, variáveis de
+  condição e threads. Faltam `iostream` e `locale`.
+- `CreateProcess` e canos (`CreatePipe`, `CreateNamedPipe`) são recusados.
+- Um arquivo mapeado na memória é uma cópia: as alterações voltam ao disco em
+  `FlushViewOfFile` ou `UnmapViewOfFile`, e outro programa não as vê antes disso.
+- `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
+- `ws2_32` converte endereços, mas toda conexão responde que a rede está fora do ar.
+- Não há registro: toda consulta responde que a chave não existe.
+- Só há a localidade "C", com UTF-8, e o fuso UTC.
+- `*` e `?` na linha de comando chegam ao programa sem expansão.
+- Permissões pedidas ao criar um arquivo ou pasta são conferidas, mas não guardadas,
+  porque o FAT32 não as tem. `_chmod` para só leitura é recusada.
+- `_set_se_translator` não existe.
+- O valor FLS de uma fibra parada não é limpo quando a posição é liberada.
 - Os sinais do C (`signal`) só chegam por `raise` e `abort`.
 - Sem janelas.
 - Eventos, mutexes e semáforos funcionam só dentro do programa que os criou: nomes são
   aceitos e ignorados.
 - `SuspendThread` e temporizadores de espera sempre falham, e `TerminateThread` só encerra
   a própria thread.
-- `longjmp` restaura os registradores, sem executar blocos `__finally` no caminho.
+- `longjmp` restaura os registradores, sem executar blocos `__finally` nem destrutores
+  no caminho.
 - Abrir um arquivo sem compartilhá-lo não impede outro programa de abri-lo.
 - Dos atributos de arquivo, só existem "pasta" e "arquivo".
 - A única página de código é UTF-8.
@@ -132,7 +165,7 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
   bits, comuns na época do Windows XP, ficam para depois.
 - `/` e `C:\` são o mesmo volume, em vez de um disco para cada sistema.
 - As dependências externas em Rust são `uefi` (carregador), `spleen-font` (fonte
-  da tela) e `fatfs` e `gpt` (só na geração do disco).
+  da tela), `libm` (contas da biblioteca C) e `fatfs` e `gpt` (só na geração do disco).
 
 ## Limites atuais
 
@@ -146,10 +179,10 @@ programas que controlam o próprio eco mostram o texto duas vezes.
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Sinais, `fork`, `exec` e programas dinâmicos no Linux.
-2. Bibliotecas do Visual C++ (`ucrtbase` e `vcruntime140`), que a maior parte dos
-   programas atuais do Windows usa.
-3. Janelas e desenho (`user32` e `gdi32`), com mouse.
-4. Rede.
-5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
+2. `CreateProcess` e canos no Windows, que ninja e cmake exigem.
+3. `iostream` e `locale` da `msvcp140`.
+4. Janelas e desenho (`user32` e `gdi32`), com mouse.
+5. Rede.
+6. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.
-6. Programas de 32 bits.
+7. Programas de 32 bits.

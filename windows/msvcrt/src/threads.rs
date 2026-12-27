@@ -161,3 +161,13 @@ pub unsafe extern "C" fn longjmp(_buf: *mut u8, _value: i32) -> ! {
         abandon = sym crate::cxx::abandon,
     )
 }
+
+const LOCALE_LOCK: i32 = 4;
+#[unsafe(no_mangle)]
+pub extern "C" fn _lock_locales() {
+    _lock(LOCALE_LOCK);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _unlock_locales() {
+    _unlock(LOCALE_LOCK);
+}

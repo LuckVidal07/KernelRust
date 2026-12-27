@@ -114,7 +114,7 @@ pub extern "system" fn FusaoClearTebField(offset: usize) {
 
 // ---- FLS: como TLS, com uma função de limpeza no fim de cada thread ----
 
-const SLOTS: usize = 128;
+const SLOTS: usize = teb_at::FLS_SLOTS;
 type Cleanup = unsafe extern "system" fn(usize);
 
 #[derive(Clone, Copy)]
@@ -177,4 +177,28 @@ pub extern "system" fn FusaoFlsFree(i: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn FusaoFlsField(i: u32) -> *mut usize {
     own(i).unwrap_or(null_mut())
+}
+
+/// Troca os valores FLS desta thread pelos de outra fibra. Uma posição liberada enquanto
+/// uma fibra está parada não é limpa nela.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FusaoSwapFls(save: *mut usize, load: *const usize) {
+    let own = field(teb(teb_at::SELF) as *mut u8, 0);
+    // SAFETY: três áreas distintas de `SLOTS` posições.
+    unsafe {
+        save.copy_from_nonoverlapping(own, SLOTS);
+        own.copy_from_nonoverlapping(load, SLOTS);
+    }
+}
+/// Limpa os valores de uma fibra que vai deixar de existir.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FusaoFinishFls(values: *mut usize) {
+    let _guard = LOADER.lock();
+    let mut kept = [0; SLOTS];
+    // SAFETY: contrato de quem chama; os valores desta thread voltam no fim.
+    unsafe {
+        FusaoSwapFls(kept.as_mut_ptr(), values);
+        finish_fls();
+        FusaoSwapFls(values, kept.as_ptr());
+    }
 }

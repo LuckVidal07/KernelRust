@@ -212,6 +212,8 @@ pub const STDERR: u64 = 12;
 pub mod teb {
     pub const STACK_BASE: usize = 0x08;
     pub const STACK_LIMIT: usize = 0x10;
+    /// Fibra em execução.
+    pub const FIBER: usize = 0x20;
     pub const SELF: usize = 0x30;
     pub const PROCESS_ID: usize = 0x40;
     pub const THREAD_ID: usize = 0x48;
@@ -228,7 +230,18 @@ pub mod teb {
     pub const CATCHES: usize = 0x1918;
     pub const PENDING_FRAME: usize = 0x1920;
     pub const PENDING_STATE: usize = 0x1928;
+    /// `struct tm` e texto devolvidos por `gmtime` e `asctime`.
+    pub const TIME: usize = 0x1930;
+    pub const TIME_TEXT: usize = 0x1958;
+    /// Posições de `wcstok` e do texto de `strerror`.
+    pub const WCSTOK: usize = 0x1980;
+    pub const ERROR_TEXT: usize = 0x1988;
+    /// Exceção de C++ em tratamento, seus registradores e quantas ainda não foram pegas.
+    pub const CURRENT: usize = 0x19e8;
+    pub const CURRENT_CONTEXT: usize = 0x19f0;
+    pub const UNCAUGHT: usize = 0x19f8;
     pub const FLS: usize = 0x1a00;
+    pub const FLS_SLOTS: usize = 128;
     pub const SIZE: usize = 0x2000;
 }
 

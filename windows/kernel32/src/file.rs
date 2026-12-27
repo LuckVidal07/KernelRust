@@ -25,7 +25,7 @@ const SYNC: u32 = 0x20;
 const NON_DIRECTORY_FILE: u32 = 0x40;
 const DELETE_ON_CLOSE: u32 = 0x1000;
 
-type Res<T> = Result<T, u32>;
+pub type Res<T> = Result<T, u32>;
 
 /// Código do Windows para um NTSTATUS.
 fn code(s: u32) -> u32 {
@@ -35,7 +35,7 @@ fn code(s: u32) -> u32 {
 fn ok(s: u32) -> Res<()> {
     if s == status::SUCCESS { Ok(()) } else { Err(code(s)) }
 }
-fn finish(r: Res<()>) -> i32 {
+pub fn finish(r: Res<()>) -> i32 {
     match r {
         Ok(()) => TRUE,
         Err(e) => fail(e),
@@ -43,7 +43,7 @@ fn finish(r: Res<()>) -> i32 {
 }
 
 /// Texto terminado em zero, em UTF-8, para as versões `A` das funções.
-unsafe fn widen(p: *const u8) -> Vec<u16> {
+pub unsafe fn widen(p: *const u8) -> Vec<u16> {
     // SAFETY: contrato das funções que chamam esta.
     let mut v: Vec<u16> = unsafe { cstr(p) }
         .utf8_chunks()
@@ -58,7 +58,7 @@ unsafe fn widen(p: *const u8) -> Vec<u16> {
     v
 }
 
-fn narrow(w: &[u16]) -> Vec<u8> {
+pub fn narrow(w: &[u16]) -> Vec<u8> {
     let mut v = Vec::new();
     for c in char::decode_utf16(w.iter().copied()) {
         v.extend_from_slice(c.unwrap_or('\u{fffd}').encode_utf8(&mut [0; 4]).as_bytes());
@@ -67,7 +67,7 @@ fn narrow(w: &[u16]) -> Vec<u8> {
 }
 
 /// Copia com terminador; se não couber, devolve o espaço necessário.
-unsafe fn copy_out<T: Copy + Default>(text: &[T], out: *mut T, cap: u32) -> u32 {
+pub unsafe fn copy_out<T: Copy + Default>(text: &[T], out: *mut T, cap: u32) -> u32 {
     if text.len() >= cap as usize {
         return text.len() as u32 + 1;
     }
@@ -107,7 +107,7 @@ fn verbatim(p: &[u16]) -> bool {
 }
 
 /// Caminho completo, com `.` e `..` resolvidos, como `GetFullPathName`.
-fn full(p: &[u16]) -> Res<Vec<u16>> {
+pub fn full(p: &[u16]) -> Res<Vec<u16>> {
     if p.is_empty() {
         return Err(error::PATH_NOT_FOUND);
     }
@@ -291,6 +291,8 @@ pub extern "system" fn CloseHandle(h: u64) -> i32 {
     if h >= CURRENT_THREAD {
         return TRUE;
     }
+    mapping::closed(h);
+    ports::closed(h);
     // SAFETY: o kernel confere o handle.
     check(unsafe { nt::NtClose(h) })
 }

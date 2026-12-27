@@ -168,7 +168,7 @@ mod tests {
         s.context.general[reg::RSP] = AREA + 2 * PAGE - 8;
         s.context.rip = 0x7777;
         s.context.float = core::array::from_fn(|i| i as u8);
-        (NtProcess::new(AREA + 3 * PAGE, 0x7000, 0, String::from("/")), s)
+        (NtProcess::new(AREA + 3 * PAGE, 0x7000, 0), s)
     }
     fn go(p: &mut NtProcess, s: &mut Fake, call: Call, a: [u64; 3]) -> Outcome {
         let r =

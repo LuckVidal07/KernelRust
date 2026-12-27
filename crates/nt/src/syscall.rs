@@ -39,12 +39,10 @@ pub struct NtProcess {
     regions: BTreeMap<u64, u64>,
     pub files: Handles,
     pub threads: Threads,
-    /// Pasta do programa, onde também se procuram DLLs.
-    folder: String,
 }
 
 impl NtProcess {
-    pub fn new(teb: u64, entry: u64, stack: u64, folder: String) -> Self {
+    pub fn new(teb: u64, entry: u64, stack: u64) -> Self {
         Self {
             teb,
             entry,
@@ -54,7 +52,6 @@ impl NtProcess {
             regions: BTreeMap::new(),
             files: Handles::new(),
             threads: Threads::default(),
-            folder,
         }
     }
 
@@ -279,7 +276,7 @@ impl NtProcess {
                 Ok(())
             }
             Call::MapImage => {
-                let mut name = [0; 64];
+                let mut name = [0; 260];
                 let name = name.get_mut(..r.rdx as usize).ok_or(status::OBJECT_NAME_NOT_FOUND)?;
                 sys.memory().read(r.r10, name).map_err(code)?;
                 let name = String::from_utf8_lossy(name);
@@ -287,7 +284,7 @@ impl NtProcess {
                 let bytes = match sys.file(&name) {
                     Some(b) => b,
                     None => {
-                        from_disk = read_library(&self.folder, &name, sys)?;
+                        from_disk = read_library(&name, sys)?;
                         &from_disk
                     }
                 };
@@ -443,7 +440,7 @@ mod tests {
     fn setup() -> (NtProcess, Fake) {
         let mut f = Fake::default();
         f.map(AREA, 4 * PAGE, Prot::RW).unwrap();
-        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0, String::from("/")), f)
+        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0), f)
     }
     /// Quatro argumentos em registradores e os demais na pilha.
     fn go(p: &mut NtProcess, s: &mut Fake, call: Call, a: &[u64]) -> u32 {

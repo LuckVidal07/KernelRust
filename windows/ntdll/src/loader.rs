@@ -12,8 +12,9 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 use ntabi::{mem, peb as peb_at};
 
-pub const MAX_MODULES: usize = 64;
-const MAX_NAME: usize = 64;
+pub const MAX_MODULES: usize = 256;
+/// Tamanho máximo de um caminho, em UTF-8.
+const MAX_NAME: usize = 260;
 const ATTACH: u32 = 1;
 const DETACH: u32 = 0;
 pub const THREAD_ATTACH: u32 = 2;
@@ -28,8 +29,8 @@ type Entry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
 #[derive(Clone, Copy)]
 struct Module {
     base: *mut u8,
-    name: [u8; MAX_NAME],
-    len: usize,
+    /// Caminho completo, ou só o nome nas DLLs do sistema.
+    path: Name,
     tls: usize,
     started: bool,
 }
@@ -47,7 +48,7 @@ struct State {
 }
 
 static STATE: Global<State> = Global::new(State {
-    modules: [Module { base: null_mut(), name: [0; MAX_NAME], len: 0, tls: 0, started: false }; MAX_MODULES],
+    modules: [Module { base: null_mut(), path: Name::EMPTY, tls: 0, started: false }; MAX_MODULES],
     count: 0,
     order: [0; MAX_MODULES],
     ordered: 0,
@@ -84,41 +85,103 @@ unsafe fn entry_point(base: *mut u8) -> usize {
     unsafe { at::<u32>(base, at::<u32>(base, 0x3c) as usize + 40) as usize }
 }
 
-/// Nome de arquivo normalizado: sem pasta, minúsculo, com extensão, e com os nomes
-/// indiretos do Windows trocados pela DLL que os atende.
-fn normalize(name: &[u8]) -> Option<([u8; MAX_NAME], usize)> {
-    let file = name.rsplit(|&c| c == b'\\' || c == b'/').next()?;
+/// Nome ou caminho de um módulo.
+#[derive(Clone, Copy)]
+struct Name {
+    text: [u8; MAX_NAME],
+    len: usize,
+}
+impl Name {
+    const EMPTY: Self = Self { text: [0; MAX_NAME], len: 0 };
+    fn new(parts: &[&[u8]]) -> Option<Self> {
+        let mut n = Self::EMPTY;
+        for p in parts {
+            n.text.get_mut(n.len..n.len + p.len())?.copy_from_slice(p);
+            n.len += p.len();
+        }
+        Some(n)
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+}
+
+fn is_slash(c: &u8) -> bool {
+    matches!(c, b'\\' | b'/')
+}
+/// Separa a pasta (com a barra) do nome do arquivo.
+fn split(path: &[u8]) -> (&[u8], &[u8]) {
+    path.split_at(path.iter().rposition(is_slash).map_or(0, |i| i + 1))
+}
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y) || is_slash(x) && is_slash(y))
+}
+
+/// DLL do sistema que atende por este nome, sem a pasta. Os nomes indiretos do Windows
+/// (`api-ms-win-*`) e os das bibliotecas do Visual C++ são todos da `kernel32` e da
+/// `msvcrt`.
+fn system_name(file: &[u8]) -> Option<Name> {
     let starts = |p: &[u8]| file.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
-    let file = if starts(b"api-ms-win-crt-") || starts(b"ucrtbase") || starts(b"vcruntime140") {
+    // Programas também trazem a sua cópia, com um nome parecido, que não é a do sistema.
+    let own_cxx: [&[u8]; 4] = [b"msvcp140.dll", b"msvcp140_1.dll", b"msvcp140_2.dll", b"msvcp140_atomic_wait.dll"];
+    let file = if starts(b"api-ms-win-crt-")
+        || starts(b"ucrtbase")
+        || starts(b"vcruntime140")
+        || own_cxx.iter().any(|n| same(n, file))
+    {
         b"msvcrt.dll"
     } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") {
         b"kernel32.dll"
+    } else if OTHERS.iter().any(|o| same(o, file)) {
+        b"outras.dll"
     } else {
         file
     };
-    let suffix: &[u8] = if file.contains(&b'.') { b"" } else { b".dll" };
-    let mut out = [0; MAX_NAME];
-    let len = file.len() + suffix.len();
-    let dst = out.get_mut(..len)?;
-    dst[..file.len()].copy_from_slice(file);
-    dst[file.len()..].copy_from_slice(suffix);
-    dst.make_ascii_lowercase();
-    Some((out, len))
+    Name::new(&[file])
 }
+/// Nomes atendidos pela `outras.dll`, que reúne o pouco que existe de cada uma.
+const OTHERS: [&[u8]; 12] = [
+    b"advapi32.dll",
+    b"bcrypt.dll",
+    b"bcryptprimitives.dll",
+    b"combase.dll",
+    b"ole32.dll",
+    b"oleaut32.dll",
+    b"powrprof.dll",
+    b"rpcrt4.dll",
+    b"shell32.dll",
+    b"user32.dll",
+    b"userenv.dll",
+    b"version.dll",
+];
 
+/// Um módulo já carregado. Sem pasta, serve o de mesmo nome, venha de onde vier.
 fn find(name: &[u8]) -> Option<usize> {
-    let (name, len) = normalize(name)?;
+    let with_suffix = Name::new(&[name, suffix(name)])?;
+    let (folder, file) = split(with_suffix.bytes());
+    let system = system_name(file)?;
     // SAFETY: referência usada só aqui.
     let s = unsafe { STATE.get() };
-    s.modules[..s.count].iter().position(|m| m.name[..m.len] == name[..len])
+    let modules = &s.modules[..s.count];
+    let known = |m: &Module| same(m.path.bytes(), system.bytes());
+    modules.iter().position(known).or_else(|| {
+        modules.iter().position(|m| {
+            let p = m.path.bytes();
+            if folder.is_empty() { same(split(p).1, file) } else { same(p, with_suffix.bytes()) }
+        })
+    })
 }
 
-fn register(base: *mut u8, name: &[u8]) -> Option<usize> {
-    let (name, len) = normalize(name)?;
+/// O Windows completa com `.dll` os nomes sem ponto.
+fn suffix(name: &[u8]) -> &'static [u8] {
+    if split(name).1.contains(&b'.') { b"" } else { b".dll" }
+}
+
+fn register(base: *mut u8, path: Name) -> Option<usize> {
     // SAFETY: idem.
     let s = unsafe { STATE.get() };
     let slot = s.modules.get_mut(s.count)?;
-    *slot = Module { base, name, len, tls: 0, started: false };
+    *slot = Module { base, path, tls: 0, started: false };
     s.count += 1;
     IMAGES[s.count - 1].store(base as u64, Ordering::Release);
     Some(s.count - 1)
@@ -157,20 +220,75 @@ fn module(i: usize) -> Module {
     unsafe { STATE.get().modules[i] }
 }
 
-/// Carrega uma DLL e tudo de que ela depende, sem executar código dela.
-fn load(name: &[u8]) -> Result<usize, u32> {
+/// Pasta do programa, com a barra no fim. Vale depois que o módulo 0 foi registrado.
+fn program_folder(path: &Name) -> &[u8] {
+    split(path.bytes()).0
+}
+
+/// Pastas acrescentadas à busca por `SetDllDirectory` (a primeira) e `AddDllDirectory`.
+const MAX_FOLDERS: usize = 32;
+static FOLDERS: Global<[Name; MAX_FOLDERS]> = Global::new([Name::EMPTY; MAX_FOLDERS]);
+/// Guarda uma pasta, com a barra no fim. A posição zero é trocada; com `u32::MAX`, a
+/// escolhida é a primeira livre. Devolve a posição, ou `u32::MAX` se não houver.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FusaoDllFolder(slot: u32, path: *const u8, len: usize) -> u32 {
+    let _guard = LOADER.lock();
+    // SAFETY: contrato entre as nossas DLLs; trava presa.
+    unsafe {
+        let folders = FOLDERS.get();
+        let slot = match slot {
+            u32::MAX => folders.iter().skip(1).position(|f| f.len == 0).map(|i| i + 1),
+            s => Some(s as usize),
+        };
+        let name = Name::new(&[core::slice::from_raw_parts(path, len)]);
+        match (slot.and_then(|i| Some((i, folders.get_mut(i)?))), name) {
+            (Some((i, f)), Some(name)) => {
+                *f = name;
+                i as u32
+            }
+            _ => u32::MAX,
+        }
+    }
+}
+
+/// Mapeia a DLL do primeiro lugar em que ela existir: o próprio sistema, a pasta de quem
+/// a pediu, a do programa e as que ele acrescentou. A pasta atual não entra, para que um arquivo deixado ali não
+/// passe por DLL do sistema.
+fn map(name: &[u8], from: &[u8]) -> Result<(*mut u8, Name), u32> {
+    let mut base = 0;
+    let mut attempt = |parts: &[&[u8]]| {
+        let path = Name::new(parts).ok_or(status::DLL_NOT_FOUND)?;
+        // SAFETY: ponteiros locais válidos.
+        match unsafe { FusaoMapImage(path.text.as_ptr(), path.len, &mut base) } {
+            status::SUCCESS => Ok((base as *mut u8, path)),
+            s => Err(s),
+        }
+    };
+    let (folder, file) = split(name);
+    let end = suffix(name);
+    let system = system_name(file).ok_or(status::DLL_NOT_FOUND)?;
+    let program = module(0).path;
+    let mut result = attempt(&[system.bytes(), end]);
+    let folders: &[&[u8]] = if folder.is_empty() { &[from, program_folder(&program)] } else { &[folder] };
+    // SAFETY: trava do carregador presa por quem chama.
+    let extra = unsafe { FOLDERS.get() }.iter().map(|f| f.bytes()).filter(|f| folder.is_empty() && !f.is_empty());
+    for f in folders.iter().copied().chain(extra) {
+        if result.as_ref().err() == Some(&status::DLL_NOT_FOUND) {
+            result = attempt(&[f, file, end]);
+        }
+    }
+    result
+}
+
+/// Carrega uma DLL e tudo de que ela depende, sem executar código dela. `from` é a pasta
+/// de quem a pediu.
+fn load(name: &[u8], from: &[u8]) -> Result<usize, u32> {
     if let Some(i) = find(name) {
         return Ok(i);
     }
-    let (file, len) = normalize(name).ok_or(status::DLL_NOT_FOUND)?;
-    let mut base = 0;
-    // SAFETY: ponteiros locais válidos.
-    let s = unsafe { FusaoMapImage(file.as_ptr(), len, &mut base) };
-    if s != status::SUCCESS {
-        return Err(s);
-    }
+    let (base, path) = map(name, from)?;
     // Registrada antes de ligar, para que dependências circulares terminem.
-    let i = register(base as *mut u8, name).ok_or(status::NO_MEMORY)?;
+    let i = register(base, path).ok_or(status::NO_MEMORY)?;
     // SAFETY: imagem recém-mapeada pelo kernel.
     unsafe { link(i)? };
     Ok(i)
@@ -178,7 +296,8 @@ fn load(name: &[u8]) -> Result<usize, u32> {
 
 /// Preenche a tabela de importações do módulo e prepara seus dados de thread.
 unsafe fn link(i: usize) -> Result<(), u32> {
-    let base = module(i).base;
+    let Module { base, path, .. } = module(i);
+    let folder = split(path.bytes()).0;
     // SAFETY: estruturas do formato PE dentro da imagem.
     unsafe {
         if let Some((mut d, _)) = directory(base, 1) {
@@ -189,7 +308,7 @@ unsafe fn link(i: usize) -> Result<(), u32> {
                     0 => iat,
                     n => n,
                 };
-                let source = load(cstr(dll)).ok();
+                let source = load(cstr(dll), folder).ok();
                 let mut count = 0;
                 while at::<u64>(base, names + count * 8) != 0 {
                     count += 1;
@@ -199,11 +318,14 @@ unsafe fn link(i: usize) -> Result<(), u32> {
                     for k in 0..count {
                         let want = at::<u64>(base, names + k * 8);
                         let (name, ordinal) = if want >> 63 != 0 {
-                            (null_mut(), want as u16)
+                            (core::ptr::without_provenance_mut(usize::from(want as u16)), want as u16)
                         } else {
                             (base.add(want as u32 as usize + 2), 0)
                         };
-                        let f = source.and_then(|m| export(m, cstr(name), ordinal, 0));
+                        let f = source.and_then(|m| match ordinal {
+                            0 => export(m, cstr(name), 0, 0),
+                            n => by_number(m, n),
+                        });
                         let f = f.unwrap_or_else(|| missing(dll, name));
                         base.add(iat + k * 8).cast::<usize>().write_unaligned(f);
                     }
@@ -237,6 +359,77 @@ unsafe fn unprotected(p: *mut u8, len: usize, f: impl FnOnce()) -> Result<(), u3
             s => Err(s),
         }
     }
+}
+
+/// Funções que os programas pedem por número. Nas DLLs do sistema, os números que o
+/// vinculador escolheu não são os do Windows, e só estes valem.
+const NUMBERED: [(&[u8], &[(u16, &[u8])]); 2] = [
+    (
+        b"outras.dll",
+        &[
+            (2, b"SysAllocString"),
+            (4, b"SysAllocStringLen"),
+            (6, b"SysFreeString"),
+            (7, b"SysStringLen"),
+            (8, b"VariantInit"),
+            (9, b"VariantClear"),
+            (200, b"GetErrorInfo"),
+            (201, b"SetErrorInfo"),
+        ],
+    ),
+    (
+        b"ws2_32.dll",
+        &[
+            (1, b"accept"),
+            (2, b"bind"),
+            (3, b"closesocket"),
+            (4, b"connect"),
+            (5, b"getpeername"),
+            (6, b"getsockname"),
+            (7, b"getsockopt"),
+            (8, b"htonl"),
+            (9, b"htons"),
+            (10, b"ioctlsocket"),
+            (11, b"inet_addr"),
+            (12, b"inet_ntoa"),
+            (13, b"listen"),
+            (14, b"ntohl"),
+            (15, b"ntohs"),
+            (16, b"recv"),
+            (17, b"recvfrom"),
+            (18, b"select"),
+            (19, b"send"),
+            (20, b"sendto"),
+            (21, b"setsockopt"),
+            (22, b"shutdown"),
+            (23, b"socket"),
+            (51, b"gethostbyaddr"),
+            (52, b"gethostbyname"),
+            (53, b"getprotobyname"),
+            (54, b"getprotobynumber"),
+            (55, b"getservbyname"),
+            (56, b"getservbyport"),
+            (57, b"gethostname"),
+            (101, b"WSAAsyncSelect"),
+            (111, b"WSAGetLastError"),
+            (112, b"WSASetLastError"),
+            (115, b"WSAStartup"),
+            (116, b"WSACleanup"),
+            (151, b"__WSAFDIsSet"),
+        ],
+    ),
+];
+fn by_number(m: usize, number: u16) -> Option<usize> {
+    let path = module(m).path;
+    let path = path.bytes();
+    if path.iter().any(is_slash) {
+        // SAFETY: módulo carregado.
+        return unsafe { export(m, b"", number, 0) };
+    }
+    let list = NUMBERED.iter().find(|n| same(n.0, path))?.1;
+    let name = list.iter().find(|n| n.0 == number)?.1;
+    // SAFETY: idem.
+    unsafe { export(m, name, 0, 0) }
 }
 
 /// Procura uma função exportada, por nome ou, se vazio, por número.
@@ -278,7 +471,7 @@ unsafe fn export(m: usize, name: &[u8], ordinal: u16, depth: u32) -> Option<usiz
         // Encaminhamento: um texto "DLL.Função" no lugar do código.
         let target = cstr(base.add(rva));
         let dot = target.iter().position(|&c| c == b'.')?;
-        let next = load(&target[..dot]).ok()?;
+        let next = load(&target[..dot], split(module(m).path.bytes()).0).ok()?;
         if depth > 8 { None } else { export(next, &target[dot + 1..], 0, depth + 1) }
     }
 }
@@ -320,8 +513,16 @@ unsafe fn missing(dll: *mut u8, name: *mut u8) -> usize {
 
 unsafe extern "system" fn report(dll: *const u8, name: *const u8) -> ! {
     // SAFETY: textos dentro de imagens mapeadas.
-    let (dll, name) = unsafe { (cstr(dll), cstr(name)) };
-    let name = if name.is_empty() { b"(por numero)" } else { name };
+    let mut digits = *b"numero 00000";
+    let number = name.addr();
+    let (dll, name) = if number < 0x1_0000 {
+        for (i, d) in digits[7..].iter_mut().rev().enumerate() {
+            *d += (number / 10usize.pow(i as u32) % 10) as u8;
+        }
+        (unsafe { cstr(dll) }, &digits[..])
+    } else {
+        unsafe { (cstr(dll), cstr(name)) }
+    };
     message(&[b"\r\nO programa usou uma funcao do Windows que ainda nao existe: ", dll, b"!", name, b"\r\n"]);
     // SAFETY: encerra o próprio processo.
     unsafe { NtTerminateProcess(CURRENT_PROCESS, status::ENTRYPOINT_NOT_FOUND) };
@@ -443,6 +644,24 @@ pub fn shutdown() {
     }
 }
 
+/// Caminho do programa, tirado dos parâmetros do processo.
+fn program_path() -> Name {
+    let mut path = Name::EMPTY;
+    // SAFETY: campos preenchidos pelo kernel.
+    let wide = unsafe {
+        let p = peb().add(peb_at::PARAMETERS).cast::<*const u8>().read();
+        apoio::wstr(p.add(ntabi::params::IMAGE_PATH + 8).cast::<*const u16>().read())
+    };
+    for c in char::decode_utf16(wide.iter().copied()) {
+        let mut b = [0; 4];
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut b).as_bytes();
+        let Some(to) = path.text.get_mut(path.len..path.len + c.len()) else { break };
+        to.copy_from_slice(c);
+        path.len += c.len();
+    }
+    path
+}
+
 /// Primeira instrução de toda thread Windows. Na primeira de um processo, `start` é zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LdrInitializeThunk(start: usize, argument: usize) -> ! {
@@ -461,8 +680,8 @@ pub unsafe extern "system" fn LdrInitializeThunk(start: usize, argument: usize) 
         if threads::create_block().is_null() {
             NtTerminateProcess(CURRENT_PROCESS, status::NO_MEMORY);
         }
-        register(base, b"programa.exe");
-        register((&raw const __ImageBase).cast_mut(), b"ntdll.dll");
+        register(base, program_path());
+        register((&raw const __ImageBase).cast_mut(), Name::new(&[b"ntdll.dll"]).unwrap_or(Name::EMPTY));
         if let Err(s) = link(0) {
             message(&[b"Nao foi possivel ligar o programa as DLLs.\r\n"]);
             NtTerminateProcess(CURRENT_PROCESS, s);
@@ -480,7 +699,7 @@ pub unsafe extern "system" fn FusaoLoadDll(name: *const u8, len: usize, base: *m
     let _guard = LOADER.lock();
     // SAFETY: contrato entre as nossas DLLs.
     unsafe {
-        match load(core::slice::from_raw_parts(name, len)) {
+        match load(core::slice::from_raw_parts(name, len), b"") {
             Ok(i) => {
                 start_modules();
                 base.write(module(i).base as usize);
@@ -505,6 +724,33 @@ pub unsafe extern "system" fn FusaoFindExport(base: usize, name: *const u8, len:
     unsafe {
         let s = STATE.get();
         let m = s.modules[..s.count].iter().position(|m| m.base as usize == base);
-        m.and_then(|m| export(m, core::slice::from_raw_parts(name, len), ordinal, 0)).unwrap_or(0)
+        let f = m.and_then(|m| match len {
+            0 => by_number(m, ordinal),
+            _ => export(m, core::slice::from_raw_parts(name, len), 0, 0),
+        });
+        f.unwrap_or(0)
+    }
+}
+
+/// Caminho do módulo que contém `at`, copiado para `out`; devolve o tamanho, ou zero se
+/// não houver. Em `base`, onde ele começa.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FusaoModuleOf(at: usize, base: *mut usize, out: *mut u8, cap: usize) -> usize {
+    let _guard = LOADER.lock();
+    let Some(image) = image_of(at as u64) else { return 0 };
+    // SAFETY: contrato entre as nossas DLLs: `out` tem `cap` bytes.
+    unsafe {
+        base.write(image as usize);
+        let s = STATE.get();
+        let Some(m) = s.modules[..s.count].iter().find(|m| m.base as u64 == image) else { return 0 };
+        let path = m.path.bytes();
+        let system: &[u8] = if path.contains(&b'\\') { b"" } else { b"C:\\Windows\\System32\\" };
+        let n = system.len() + path.len();
+        if n > cap {
+            return 0;
+        }
+        out.copy_from_nonoverlapping(system.as_ptr(), system.len());
+        out.add(system.len()).copy_from_nonoverlapping(path.as_ptr(), path.len());
+        n
     }
 }

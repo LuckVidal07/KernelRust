@@ -3,12 +3,13 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.6.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.7.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
-leem e gravam os mesmos arquivos em um disco SATA. Exceções funcionam nos programas
-Windows, incluindo `throw` e `catch` de C++. Ainda **não** há janelas, rede nem
-programas de 32 bits. No Linux, só rodam programas estáticos.
+leem e gravam os mesmos arquivos em um disco SATA. Do lado Windows, rodam programas já
+compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff e uv. Ainda
+**não** há janelas, rede, programas de 32 bits nem um programa que inicia outro. No
+Linux, só rodam programas estáticos.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -30,9 +31,10 @@ No console, digite `ajuda`. Para começar:
     ola & ola.exe
     threads.exe & threads
     excecoes.exe
+    biblioteca.exe
     violar.exe kernel
 
-`threads` e `excecoes.exe` são testes: não mostram nada quando dá tudo certo.
+`threads`, `excecoes.exe` e `biblioteca.exe` são testes: não mostram nada quando dá tudo certo.
 
 ## Arquivos
 
@@ -56,8 +58,14 @@ antes o que quiser manter.
 ## Rodar outros programas
 
 Servem executáveis Linux x86_64 **estáticos** e programas de console do Windows de
-64 bits que usem só `kernel32`, `msvcrt` e `ntdll`, como os feitos com MinGW. Se um
-programa chamar uma função que ainda não existe, o sistema diz qual é.
+64 bits, feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas do Visual C++
+(`ucrtbase`, `vcruntime140`) já fazem parte do sistema, em versão própria: não é preciso
+instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
+sistema diz qual é.
+
+Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
+clang-format) nem o que depende de iniciar outro programa: o ninja lista o que faria, mas
+não compila, e o cmake só executa roteiros (`-P`).
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
 pelo caminho, como `/prog/meu.exe`. Ou coloque-os na pasta `extras` antes de

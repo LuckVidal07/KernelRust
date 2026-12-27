@@ -492,7 +492,7 @@ mod tests {
     fn setup() -> (NtProcess, Fake) {
         let mut f = Fake::default();
         f.map(AREA, 4 * PAGE, Prot::RW).unwrap();
-        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0, String::from("/")), f)
+        (NtProcess::new(AREA + 2 * PAGE, 0x7000, 0), f)
     }
     fn go(p: &mut NtProcess, s: &mut Fake, thread: u32, call: Call, a: &[u64]) -> Outcome {
         s.thread = thread;

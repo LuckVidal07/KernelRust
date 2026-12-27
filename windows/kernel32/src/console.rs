@@ -72,7 +72,7 @@ unsafe fn finish(r: Result<u32, u32>, done: *mut u32) -> i32 {
 
 /// Leitura ou escrita na posição pedida por OVERLAPPED, ou na atual se for nulo. As
 /// operações sempre terminam antes de voltar.
-unsafe fn transfer(over: *mut u64, done: *mut u32, go: impl FnOnce(*const i64) -> Result<u32, u32>) -> i32 {
+unsafe fn transfer(h: u64, over: *mut u64, done: *mut u32, go: impl FnOnce(*const i64) -> Result<u32, u32>) -> i32 {
     // SAFETY: contrato das funções que chamam esta.
     unsafe {
         if over.is_null() {
@@ -84,6 +84,9 @@ unsafe fn transfer(over: *mut u64, done: *mut u32, go: impl FnOnce(*const i64) -
         let r = go(&at);
         over.write(r.err().unwrap_or(0).into());
         over.add(1).write(r.unwrap_or(0).into());
+        if r.is_ok() {
+            ports::finished(h, over.addr(), r.unwrap_or(0), 0);
+        }
         finish(r, done)
     }
 }
@@ -91,13 +94,13 @@ unsafe fn transfer(over: *mut u64, done: *mut u32, go: impl FnOnce(*const i64) -
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WriteFile(h: u64, buf: *const u8, len: u32, done: *mut u32, over: *mut u64) -> i32 {
     // SAFETY: contrato da função.
-    unsafe { transfer(over, done, |at| write(h, buf, len, at)) }
+    unsafe { transfer(h, over, done, |at| write(h, buf, len, at)) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ReadFile(h: u64, buf: *mut u8, len: u32, done: *mut u32, over: *mut u64) -> i32 {
     // SAFETY: idem.
-    unsafe { transfer(over, done, |at| read(h, buf, len, at)) }
+    unsafe { transfer(h, over, done, |at| read(h, buf, len, at)) }
 }
 
 #[unsafe(no_mangle)]
@@ -185,4 +188,70 @@ pub unsafe extern "system" fn GetConsoleScreenBufferInfo(h: u64, out: *mut [u16;
         out.write([cols, rows, 0, 0, 7, 0, 0, cols - 1, rows - 1, cols, rows]);
     }
     TRUE
+}
+
+/// Muda a cor por uma sequência ANSI, que o console entende. Os quatro bits baixos são a
+/// cor da letra: azul, verde, vermelho e brilho.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleTextAttribute(h: u64, attributes: u16) -> i32 {
+    if !is_console(h) {
+        return fail(error::INVALID_HANDLE);
+    }
+    let a = attributes & 0xf;
+    let color = (a & 1) << 2 | a & 2 | a >> 2 & 1;
+    let mut s = *b"\x1b[37m";
+    s[2] = if a & 8 != 0 { b'9' } else { b'3' };
+    s[3] = b'0' + color as u8;
+    let s: &[u8] = if a == 7 { b"\x1b[0m" } else { &s };
+    check(write(h, s.as_ptr(), s.len() as u32, null()).err().unwrap_or(status::SUCCESS))
+}
+/// Ainda não há eventos de teclado à parte das linhas digitadas.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetNumberOfConsoleInputEvents(h: u64, out: *mut u32) -> i32 {
+    if h != STDIN {
+        return fail(error::INVALID_HANDLE);
+    }
+    // SAFETY: contrato da função.
+    unsafe { out.write(0) };
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn ReadConsoleInputW(_: u64, _: *mut u8, _: u32, _: *mut u32) -> i32 {
+    fail(error::NOT_SUPPORTED)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleCursorPosition(_: u64, _: u32) -> i32 {
+    fail(error::NOT_SUPPORTED)
+}
+/// CONSOLE_CURSOR_INFO: tamanho e se aparece.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetConsoleCursorInfo(h: u64, out: *mut [u32; 2]) -> i32 {
+    if !is_console(h) {
+        return fail(error::INVALID_HANDLE);
+    }
+    // SAFETY: contrato da função.
+    unsafe { out.write([25, 1]) };
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleCursorInfo(h: u64, _: *const [u32; 2]) -> i32 {
+    if is_console(h) { TRUE } else { fail(error::INVALID_HANDLE) }
+}
+/// Não há janela com título.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleTitleW(_: *const u16) -> i32 {
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleTitleA(_: *const u8) -> i32 {
+    TRUE
+}
+/// O Ctrl+C encerra o programa sem avisá-lo: o tratador é aceito, mas nunca chamado.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleCtrlHandler(_: usize, _: i32) -> i32 {
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GenerateConsoleCtrlEvent(_: u32, _: u32) -> i32 {
+    fail(error::NOT_SUPPORTED)
 }

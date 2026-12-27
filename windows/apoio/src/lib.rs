@@ -4,6 +4,8 @@
 // As assinaturas usam `u8` no lugar de `c_void`, que tem a mesma representação.
 #![allow(suspicious_runtime_symbol_definitions)]
 
+pub mod args;
+pub mod date;
 pub mod lock;
 pub mod seh;
 

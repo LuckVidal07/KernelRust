@@ -263,7 +263,7 @@ pub extern "system" fn TlsSetValue(i: u32, v: usize) -> i32 {
     TRUE
 }
 
-/// Sem troca de fibras, FLS é TLS com uma função de limpeza.
+/// Como TLS, com uma função de limpeza e um valor por fibra.
 #[unsafe(no_mangle)]
 pub extern "system" fn FlsAlloc(cleanup: usize) -> u32 {
     // SAFETY: chamada simples.
@@ -295,10 +295,6 @@ pub extern "system" fn FlsSetValue(i: u32, v: usize) -> i32 {
     // SAFETY: idem.
     unsafe { p.write(v) };
     TRUE
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn IsThreadAFiber() -> i32 {
-    FALSE
 }
 
 // ---- threads ----
@@ -552,4 +548,15 @@ pub unsafe extern "system" fn ReleaseSemaphore(h: u64, count: i32, old: *mut i32
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateWaitableTimerExW(_: usize, _: *const u16, _: u32, _: u32) -> u64 {
     fail(error::NOT_SUPPORTED) as u64
+}
+
+/// Uma thread nova para cada pedido, em vez de um grupo delas.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QueueUserWorkItem(f: usize, context: usize, _flags: u32) -> i32 {
+    // SAFETY: contrato da função; a assinatura é a de uma thread.
+    let h = unsafe { CreateThread(0, 0, f, context, 0, null_mut()) };
+    if h == 0 {
+        return FALSE;
+    }
+    crate::file::CloseHandle(h)
 }

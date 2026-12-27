@@ -10,10 +10,15 @@ extern crate alloc;
 
 mod console;
 mod exceptions;
+mod fiber;
 mod file;
+mod locale;
+mod mapping;
 mod memory;
 mod module;
+mod ports;
 mod sync;
+mod system;
 mod text;
 mod time;
 
@@ -134,6 +139,9 @@ mod nt {
         pub fn FusaoClearTebField(offset: usize);
         pub fn FusaoFlsAlloc(cleanup: usize) -> u32;
         pub fn FusaoFlsFree(i: u32) -> i32;
+        pub fn FusaoDllFolder(slot: u32, path: *const u8, len: usize) -> u32;
+        pub fn FusaoSwapFls(save: *mut usize, load: *const usize);
+        pub fn FusaoFinishFls(values: *mut usize);
         pub fn FusaoFlsField(i: u32) -> *mut usize;
         pub fn RtlExitUserProcess(code: u32) -> !;
         pub fn RtlNtStatusToDosError(status: u32) -> u32;
@@ -147,6 +155,7 @@ mod nt {
         pub fn FusaoConsoleSize(out: *mut u32) -> u32;
         pub fn FusaoLoadDll(name: *const u8, len: usize, base: *mut usize) -> u32;
         pub fn FusaoFindDll(name: *const u8, len: usize) -> usize;
+        pub fn FusaoModuleOf(at: usize, base: *mut usize, out: *mut u8, cap: usize) -> usize;
         pub fn FusaoFindExport(base: usize, name: *const u8, len: usize, ordinal: u16) -> usize;
     }
 }
