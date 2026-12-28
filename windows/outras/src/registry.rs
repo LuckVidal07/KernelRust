@@ -256,15 +256,18 @@ impl State {
         self.hive().root().find(&self.child(key, sub)?).ok_or(missing)
     }
     fn change(&mut self, file: File, path: &[Name], change: Change) -> Res<()> {
-        let record = registro::encode(path, now(), change);
+        self.append(file, &registro::encode(path, now(), change))
+    }
+    /// Grava mudanças já codificadas, todas de uma vez.
+    fn append(&mut self, file: File, record: &[u8]) -> Res<()> {
         let at = self.hive().len();
         if at + record.len() > registro::MAX_FILE {
             return Err(DISK_FULL);
         }
         // Se parar no meio, o resto não passa na conferência e a memória segue como estava.
-        file.write(at, &record)?;
+        file.write(at, record)?;
         let hive = self.hive.as_mut().unwrap();
-        hive.replay(&record);
+        hive.replay(record);
         if hive.bloated() {
             drop(file);
             let bytes = hive.rewrite(copy_number());
@@ -514,6 +517,36 @@ unsafe fn delete<T: Letter>(key: usize, sub: *const T, whole: bool) -> Res<()> {
         Ok(())
     })
 }
+fn depth(key: &Key) -> usize {
+    key.keys().iter().map(|k| 1 + depth(k)).max().unwrap_or(0)
+}
+/// Copia os valores e as chaves de `from\sub` para dentro de `to`.
+unsafe fn copy<T: Letter>(from: usize, sub: *const T, to: usize) -> Res<()> {
+    fn walk(key: &Key, to: &mut Path, time: u64, out: &mut Vec<u8>) {
+        out.extend(registro::encode(to, time, Change::Create));
+        for v in &key.values {
+            out.extend(registro::encode(to, time, Change::Set { name: &v.name, kind: v.kind, data: &v.data }));
+        }
+        for k in key.keys() {
+            to.push(k.name.clone());
+            walk(k, to, time, out);
+            to.pop();
+        }
+    }
+    // SAFETY: idem.
+    let sub = unsafe { read(sub) };
+    with(|s, file| {
+        s.find(to, &[])?;
+        let mut target = s.child(to, &[])?;
+        // O arquivo recusa chaves mais fundas do que isso.
+        if target.len() + depth(s.find(from, &sub)?) > registro::MAX_DEPTH {
+            return Err(INVALID_PARAMETER);
+        }
+        let mut out = Vec::new();
+        walk(s.find(from, &sub)?, &mut target, now(), &mut out);
+        s.append(file, &out)
+    })
+}
 unsafe fn query<T: Letter>(key: usize, name: *const T, kind: *mut u32, out: *mut u8, cap: *mut u32) -> Res<()> {
     // SAFETY: idem.
     unsafe {
@@ -704,6 +737,7 @@ both! {
     RegDeleteKeyW RegDeleteKeyA (key: usize, sub: *const T) => delete(key, sub, false);
     RegDeleteKeyExW RegDeleteKeyExA (key: usize, sub: *const T, _view: u32, _reserved: u32) => delete(key, sub, false);
     RegDeleteTreeW RegDeleteTreeA (key: usize, sub: *const T) => delete(key, sub, true);
+    RegCopyTreeW RegCopyTreeA (from: usize, sub: *const T, to: usize) => copy(from, sub, to);
     RegEnumKeyExW RegEnumKeyExA
         (key: usize, i: u32, out: *mut T, cap: *mut u32, _reserved: usize, _class: usize, class_cap: *mut u32,
          time: *mut u64)

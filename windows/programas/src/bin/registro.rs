@@ -86,6 +86,7 @@ unsafe extern "system" {
     ) -> u32;
     fn RegDeleteValueW(key: usize, name: *const u16) -> u32;
     fn RegDeleteKeyW(key: usize, sub: *const u16) -> u32;
+    fn RegCopyTreeW(from: usize, sub: *const u16, to: usize) -> u32;
     fn RegDeleteTreeW(key: usize, sub: *const u16) -> u32;
 }
 
@@ -213,6 +214,15 @@ fn test() {
         Key::create(key.0, name);
     }
     check!(key.names(), ["a", "b", "c"]);
+    // Uma cópia, mesmo para dentro da própria chave, leva só o que havia antes dela.
+    let (copied, _) = Key::create(key.0, r"b\cópia");
+    // SAFETY: idem.
+    unsafe {
+        check!(RegCopyTreeW(USER, w(HOME).as_ptr(), copied.0), 0);
+        check!((copied.names().len(), copied.get("número")), (3, key.get("número")));
+        check!(RegDeleteTreeW(key.0, w(r"b\cópia").as_ptr()), 0);
+    }
+    drop(copied);
     // SAFETY: idem.
     unsafe {
         check!(RegDeleteKeyW(key.0, w("c").as_ptr()), 5);

@@ -334,7 +334,7 @@ unsafe fn link(i: usize) -> Result<(), u32> {
                             (base.add(want as u32 as usize + 2), 0)
                         };
                         let f = source.and_then(|m| match ordinal {
-                            0 => export(m, cstr(name), 0, 0),
+                            0 => export(m, cstr(name), 0, 0).or_else(|| elsewhere(cstr(dll), cstr(name))),
                             n => by_number(m, n),
                         });
                         let f = f.unwrap_or_else(|| missing(dll, name));
@@ -447,6 +447,15 @@ fn by_number(m: usize, number: u16) -> Option<usize> {
     let name = list.iter().find(|n| n.0 == number)?.1;
     // SAFETY: idem.
     unsafe { export(m, name, 0, 0) }
+}
+
+/// A `shcore` repete funções de várias DLLs, que aqui ficam em arquivos diferentes.
+fn elsewhere(dll: &[u8], name: &[u8]) -> Option<usize> {
+    if !same(dll, b"shcore.dll") {
+        return None;
+    }
+    // SAFETY: módulos do sistema.
+    [&b"kernel32.dll"[..], b"shell32.dll"].iter().find_map(|m| unsafe { export(load(m, b"").ok()?, name, 0, 0) })
 }
 
 /// Procura uma função exportada, por nome ou, se vazio, por número.

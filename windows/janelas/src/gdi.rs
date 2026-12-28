@@ -1,6 +1,6 @@
 //! Objetos de desenho e contextos (DCs).
 
-use crate::bitmap::{Bitmap, View, describe, swap};
+use crate::bitmap::{Bitmap, View, default_palette, describe, swap};
 use crate::region::Region;
 use crate::text::Font;
 use crate::types::*;
@@ -537,6 +537,16 @@ pub unsafe extern "system" fn GetDIBits(
             let size = (v.stride * v.h as usize) as u32;
             info.add(16).cast::<[u32; 6]>().write_unaligned([0, size, 0, 0, 0, 0]);
             return v.h;
+        }
+        // As imagens de poucas cores saem com a tabela delas ou, vindas de outro formato, com a
+        // comum. Há programas que chamam a função só para receber essa tabela.
+        let bpp = u32::from(info.add(14).cast::<u16>().read_unaligned());
+        if info.cast::<u32>().read_unaligned() >= 40 && matches!(bpp, 1 | 4 | 8) && usage == 0 {
+            let own = state().bitmap(b).filter(|b| b.view.bpp == bpp).map(|b| b.view.palette.clone());
+            let table = own.unwrap_or_else(|| default_palette(bpp));
+            let to = info.add(info.cast::<u32>().read_unaligned() as usize).cast::<u32>();
+            table.iter().enumerate().for_each(|(i, &c)| to.add(i).write_unaligned(c));
+            info.add(32).cast::<u32>().write_unaligned(0);
         }
         if bits.is_null() {
             let Some((v, _)) = describe(info, usage, bits) else { return 0 };

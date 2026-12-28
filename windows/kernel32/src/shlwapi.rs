@@ -689,6 +689,8 @@ macro_rules! registry {
     )*};
 }
 registry! {
+    SHCopyKeyW = c"RegCopyTreeW" (from: usize, sub: usize, to: usize, _reserved: u32);
+    SHCopyKeyA = c"RegCopyTreeA" (from: usize, sub: usize, to: usize, _reserved: u32);
     SHSetValueW = c"RegSetKeyValueW" (key: usize, sub: usize, name: usize, kind: u32, data: usize, len: u32);
     SHSetValueA = c"RegSetKeyValueA" (key: usize, sub: usize, name: usize, kind: u32, data: usize, len: u32);
     SHDeleteKeyW = c"RegDeleteTreeW" (key: usize, sub: usize);
