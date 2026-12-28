@@ -5,8 +5,12 @@
 //! espaço de endereços e o estado da camada. O relógio interrompe programas a cada
 //! tique; código do kernel nunca é interrompido por outra tarefa, só cede a vez
 //! quando quer.
+//!
+//! Programas rodam em qualquer núcleo do processador, e a tarefa 0, só no primeiro. Cada um
+//! dos outros tem a sua tarefa ociosa, para quando não há o que rodar. Este módulo, como todo
+//! o kernel, só roda em um núcleo por vez: ver `arch::cores`.
 
-use crate::arch::{cpu, input, timer, trap};
+use crate::arch::{cores, cpu, input, timer, trap};
 use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
@@ -26,7 +30,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base::bootinfo::{BootInfo, Program};
 use base::layout::{PAGE, USER_TOP};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fs::Files;
 
 pub static SUBSYSTEMS: [&dyn Subsystem; 2] = [&nt::Nt, &linux::Linux];
@@ -50,6 +54,33 @@ static EVENTS: AtomicU64 = AtomicU64::new(0);
 
 pub fn notify() {
     EVENTS.fetch_add(1, Ordering::Relaxed);
+    NEWS.store(true, Ordering::Relaxed);
+}
+
+/// Alguma tarefa pode ter ficado pronta desde a última vez que se procurou um núcleo para
+/// ela.
+static NEWS: AtomicBool = AtomicBool::new(false);
+
+/// Acorda núcleos que dormem para as tarefas prontas que ninguém está rodando. O tempo que
+/// passa e a entrada do usuário não contam como novidade: cada núcleo confere no seu tique.
+pub fn share_work() {
+    if !NEWS.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let mut idle = cores::idle();
+    if idle == 0 {
+        return;
+    }
+    let mut s = SCHEDULER.lock();
+    for t in s.all_threads() {
+        // O primeiro fica por último, porque é o que cuida do console e dos aparelhos.
+        let able = idle & t.cores;
+        if able != 0 && !t.running && t.runnable() {
+            let core = able.ilog2() as usize;
+            cores::wake(core);
+            idle &= !(1 << core);
+        }
+    }
 }
 
 /// Parte de um processo que as chamadas de sistema usam, uma por vez.
@@ -96,13 +127,17 @@ struct Task {
     cancelled: bool,
     /// Alguém acordou a tarefa desde que ela começou a esperar.
     woken: bool,
+    /// Está em algum núcleo agora.
+    running: bool,
+    /// Núcleos em que pode rodar, um bit para cada.
+    cores: u64,
     /// RSP salvo enquanto a tarefa não está rodando.
     rsp: u64,
     root: u64,
     fs_base: u64,
     gs_base: u64,
     fpu: Box<cpu::FpuState>,
-    /// `None` só na tarefa 0.
+    /// `None` nas tarefas do próprio kernel.
     process: Option<Arc<Shared>>,
     /// `None` só na tarefa 0, que usa a pilha de boot.
     stack: Option<KernelStack>,
@@ -118,6 +153,8 @@ impl Task {
             killed: false,
             cancelled: false,
             woken: false,
+            running: false,
+            cores: u64::MAX,
             rsp,
             root,
             fs_base: 0,
@@ -126,6 +163,29 @@ impl Task {
             process: Some(process),
             stack: Some(stack),
         })
+    }
+    /// Tarefa do próprio kernel, já em andamento no núcleo `core`.
+    fn kernel(core: usize, stack: Option<KernelStack>) -> Box<Self> {
+        Box::new(Self {
+            tid: 0,
+            pid: 0,
+            state: State::Ready,
+            killed: false,
+            cancelled: false,
+            woken: false,
+            running: true,
+            cores: 1 << core,
+            rsp: 0,
+            root: mm::kernel_root(),
+            fs_base: 0,
+            gs_base: 0,
+            fpu: Box::new(cpu::FpuState::new()),
+            process: None,
+            stack,
+        })
+    }
+    fn allowed(&self, core: usize) -> bool {
+        self.cores & 1 << core != 0
     }
     fn runnable(&self) -> bool {
         match self.state {
@@ -144,13 +204,42 @@ impl Task {
 struct Scheduler {
     // Em caixas, para que cada tarefa tenha endereço fixo durante uma troca.
     #[allow(clippy::vec_box)]
+    // As primeiras são do kernel: a 0 e a ociosa de cada um dos outros núcleos.
     tasks: Vec<Box<Task>>,
     processes: Vec<Record>,
-    current: usize,
+    /// Posição da tarefa de cada núcleo.
+    current: [usize; cores::MAX],
+    /// Quantas tarefas são do kernel.
+    own: usize,
     last_id: u32,
 }
 
 impl Scheduler {
+    /// Tarefa deste núcleo.
+    fn current(&self) -> usize {
+        self.current[cores::me()]
+    }
+    /// Threads de programas.
+    fn all_threads(&mut self) -> impl Iterator<Item = &mut Box<Task>> {
+        self.tasks.iter_mut().skip(self.own)
+    }
+    /// Próxima tarefa deste núcleo, depois da atual na lista. `None` se é melhor continuar
+    /// nela.
+    fn next(&self) -> Option<usize> {
+        let (core, n) = (cores::me(), self.tasks.len());
+        let now = self.current[core];
+        let ready = |i: usize| {
+            let t = &self.tasks[i];
+            (i == 0 || i >= self.own) && !t.running && t.allowed(core) && t.runnable()
+        };
+        // As janelas esperam pela tarefa 0, que só roda no primeiro núcleo.
+        let first = (core == 0 && ready(0) && now != 0 && windows::urgent()).then_some(0);
+        first.or_else(|| (1..n).map(|i| (now + i) % n).find(|&i| ready(i))).or_else(|| {
+            let t = &self.tasks[now];
+            let stuck = t.state != State::Ready || !t.allowed(core);
+            (stuck && now != core).then_some(core)
+        })
+    }
     /// Não cabe mais um processo, no total ou na sandbox `number`?
     fn full(&self, number: u32) -> bool {
         let same = self.processes.iter().filter(|r| r.life.sandbox == number).count();
@@ -160,16 +249,18 @@ impl Scheduler {
         self.processes.iter_mut().find(|r| r.life.pid == pid)
     }
     fn threads(&mut self, pid: u32) -> impl Iterator<Item = &mut Box<Task>> {
-        self.tasks.iter_mut().skip(1).filter(move |t| t.pid == pid)
+        self.all_threads().filter(move |t| t.pid == pid)
     }
     /// Faz todas as threads de um processo conferirem de novo o que esperam.
     fn wake_all(&mut self, pid: u32) {
+        NEWS.store(true, Ordering::Relaxed);
         self.threads(pid).for_each(|t| t.woken = true);
     }
     fn kill(&mut self, pid: u32, code: i32) {
         if let Some(r) = self.record(pid) {
             r.code.get_or_insert(code);
         }
+        NEWS.store(true, Ordering::Relaxed);
         self.threads(pid).for_each(|t| t.killed = true);
     }
     fn signal(&mut self, pid: u32, signal: u32) {
@@ -192,26 +283,33 @@ impl Scheduler {
 }
 
 static SCHEDULER: Lock<Scheduler> =
-    Lock::new(Scheduler { tasks: Vec::new(), processes: Vec::new(), current: 0, last_id: 0 });
+    Lock::new(Scheduler { tasks: Vec::new(), processes: Vec::new(), current: [0; cores::MAX], own: 1, last_id: 0 });
 
 pub fn init(info: &'static BootInfo) {
     *PROGRAMS.lock() = info.programs();
     BOOT_TIME.store(info.boot_time, Ordering::Relaxed);
-    SCHEDULER.lock().tasks.push(Box::new(Task {
-        tid: 0,
-        pid: 0,
-        state: State::Ready,
-        killed: false,
-        cancelled: false,
-        woken: false,
-        rsp: 0,
-        root: mm::kernel_root(),
-        fs_base: 0,
-        gs_base: 0,
-        fpu: Box::new(cpu::FpuState::new()),
-        process: None,
-        stack: None,
-    }));
+    let console = Task::kernel(0, None);
+    SCHEDULER.lock().tasks.push(console);
+}
+
+/// Prepara a tarefa ociosa do próximo núcleo, que vai começar na pilha `stack`.
+pub fn add_core(stack: KernelStack) {
+    let task = Task::kernel(SCHEDULER.lock().own, Some(stack));
+    let mut s = SCHEDULER.lock();
+    assert!(s.tasks.len() == s.own, "já há programas");
+    let core = s.own;
+    s.current[core] = core;
+    s.tasks.push(task);
+    s.own += 1;
+}
+
+/// Tarefa ociosa de cada núcleo, menos do primeiro.
+pub fn run_core() -> ! {
+    loop {
+        if !yield_now() {
+            cores::sleep();
+        }
+    }
 }
 
 /// Hora em que o kernel começou, em segundos desde 1970.
@@ -240,8 +338,14 @@ pub fn commands() -> impl Iterator<Item = (&'static str, &'static [u8])> {
 /// Executa `f` com a tarefa atual. `f` não pode ceder a vez.
 fn current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
     let mut s = SCHEDULER.lock();
-    let i = s.current;
+    let i = s.current();
     f(&mut s.tasks[i])
+}
+
+/// Número da thread atual; zero nas tarefas do kernel.
+pub fn thread() -> u32 {
+    let s = SCHEDULER.lock();
+    s.tasks.get(s.current()).map_or(0, |t| t.tid)
 }
 
 /// Passa a vez a outra tarefa pronta. Devolve `false`, sem efeito, se não houver.
@@ -249,22 +353,23 @@ pub fn yield_now() -> bool {
     let irq = cpu::disable_interrupts();
     let switch = {
         let mut s = SCHEDULER.lock();
-        let (n, now) = (s.tasks.len(), s.current);
-        let first = (now != 0 && windows::urgent()).then_some(0);
-        first.or_else(|| (1..n).map(|i| (now + i) % n).find(|&i| s.tasks[i].runnable())).map(|next| {
-            s.current = next;
+        s.next().map(|next| {
+            let core = cores::me();
+            let now = core::mem::replace(&mut s.current[core], next);
             let old = &mut *s.tasks[now];
+            old.running = false;
             old.fpu.save();
             let save = &raw mut old.rsp;
             let new = &mut *s.tasks[next];
             new.state = State::Ready;
             new.woken = false;
+            new.running = true;
             new.fpu.restore();
             cpu::set_fs_base(new.fs_base);
             cpu::set_gs_base(new.gs_base);
             // SAFETY: toda tabela copia a metade alta do kernel.
-            unsafe { cpu::set_page_table_root(new.root) };
-            // A tarefa 0 nunca volta ao modo usuário, então não usa este valor.
+            unsafe { cores::load_root(new.root) };
+            // As tarefas do kernel nunca voltam ao modo usuário, então não usam este valor.
             (save, new.rsp, new.stack.as_ref().map_or(0, KernelStack::top))
         })
     };
@@ -283,7 +388,7 @@ pub fn yield_now() -> bool {
 /// Suspende a thread atual até a condição ou até ser acordada.
 fn block(until: Option<u64>, input: bool, seen: Option<u64>) {
     current(|t| t.state = State::Waiting { until, input, seen });
-    // Só volta quando escolhida de novo; a tarefa 0 está sempre pronta.
+    // Só volta quando escolhida de novo; a tarefa do próprio núcleo está sempre pronta.
     yield_now();
 }
 
@@ -308,7 +413,7 @@ fn allows_video() -> bool {
 fn exit(code: i32) -> ! {
     {
         let mut s = SCHEDULER.lock();
-        let i = s.current;
+        let i = s.current();
         let pid = s.tasks[i].pid;
         s.kill(pid, code);
     }
@@ -319,7 +424,7 @@ fn exit_thread(code: i32) -> ! {
     windows::end_thread(current(|t| t.tid));
     let last = {
         let mut s = SCHEDULER.lock();
-        let i = s.current;
+        let i = s.current();
         let pid = s.tasks[i].pid;
         let r = s.record(pid).expect("processo já encerrado");
         r.threads -= 1;
@@ -336,6 +441,8 @@ fn exit_thread(code: i32) -> ! {
     }
     // Daqui em diante nada pode ficar nesta pilha: ela é destruída sem ser desfeita.
     current(|t| t.state = State::Exited);
+    // Quem recolhe a tarefa e avisa o console é o primeiro núcleo.
+    cores::wake(0);
     loop {
         yield_now();
     }
@@ -631,6 +738,7 @@ fn add_process(
     let life = Life::new(s.last_id, sandbox, parent);
     s.processes.push(Record { life: life.clone(), personality, threads: 1, code: None });
     s.tasks.push(task(life.clone()));
+    NEWS.store(true, Ordering::Relaxed);
     Some(life)
 }
 
@@ -669,12 +777,13 @@ fn start(
     let Prepared { name, personality, space, program } = prepared;
     let root = space.root();
     let suspended = launch.suspended;
+    let cores = parent.map_or(u64::MAX, |_| current(|t| t.cores));
     let life = add_process(personality, parent, number, |life| {
         life.independent.store(true, Ordering::Relaxed);
         let user = Mutex::new(User { space: Arc::new(Mutex::new(space)), process: program.process });
         let mut task =
             Task::new(life.pid, rsp, root, Arc::new(Shared { life, name: Lock::new(name), sandbox, user }), stack);
-        task.gs_base = program.gs_base;
+        (task.gs_base, task.cores) = (program.gs_base, cores);
         if suspended {
             task.state = State::Waiting { until: None, input: false, seen: None };
         }
@@ -691,7 +800,7 @@ fn fork(
     process: Box<dyn Process>,
     how: &Fork,
 ) -> Option<Arc<Life>> {
-    let (fs, gs_base) = current(|t| (t.fs_base, t.gs_base));
+    let (fs, gs_base, cores) = current(|t| (t.fs_base, t.gs_base, t.cores));
     let fs_base = how.tls.unwrap_or(fs);
     let stack = how.stack.unwrap_or(caller.syscall_regs().rsp);
     let me = self::process();
@@ -716,7 +825,7 @@ fn fork(
             Arc::new(Shared { life, name, sandbox: me.sandbox.clone(), user: Mutex::new(User { space, process }) });
         let mut task = Task::new(pid, rsp, root, shared, kernel_stack);
         task.fpu.save();
-        (task.fs_base, task.gs_base) = (fs_base, gs_base);
+        (task.fs_base, task.gs_base, task.cores) = (fs_base, gs_base, cores);
         task
     })
 }
@@ -729,7 +838,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
         let seen = EVENTS.load(Ordering::Relaxed);
         let alone = {
             let mut s = SCHEDULER.lock();
-            let i = s.current;
+            let i = s.current();
             let tid = s.tasks[i].tid;
             if s.tasks[i].killed || s.tasks[i].cancelled {
                 None
@@ -765,7 +874,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
         if let Some(r) = s.record(pid) {
             r.personality = personality;
         }
-        let i = s.current;
+        let i = s.current();
         let t = &mut *s.tasks[i];
         // A thread que restou passa a ser a primeira.
         (t.tid, t.root, t.fs_base, t.gs_base) = (pid, root, 0, program.gs_base);
@@ -774,7 +883,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
         cpu::set_fs_base(0);
         cpu::set_gs_base(program.gs_base);
         // SAFETY: toda tabela copia a metade alta do kernel.
-        unsafe { cpu::set_page_table_root(root) };
+        unsafe { cores::load_root(root) };
     }
     if irq {
         cpu::enable_interrupts();
@@ -789,7 +898,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
 /// Cria uma thread no processo atual.
 fn spawn_thread(caller: &trap::Frame, root: u64, start: Start) -> Option<u32> {
     let mut fpu = Box::new(cpu::FpuState::new());
-    let (fs, gs) = current(|t| (t.fs_base, t.gs_base));
+    let (fs, gs, cores) = current(|t| (t.fs_base, t.gs_base, t.cores));
     let (frame, stack, fs_base, gs_base, suspended) = match start {
         Start::Copy { stack, tls } => {
             fpu.save();
@@ -808,7 +917,7 @@ fn spawn_thread(caller: &trap::Frame, root: u64, start: Start) -> Option<u32> {
     let rsp = unsafe { trap::prepare_stack(kernel_stack.top(), frame) };
     let process = process();
     let mut s = SCHEDULER.lock();
-    let i = s.current;
+    let i = s.current();
     // Depois do fim do processo, ou da troca do programa, não pode nascer mais nada nele.
     if s.tasks[i].cancelled {
         return None;
@@ -821,11 +930,12 @@ fn spawn_thread(caller: &trap::Frame, root: u64, start: Start) -> Option<u32> {
     s.last_id += 1;
     let tid = s.last_id;
     let mut task = Task::new(tid, rsp, root, process, kernel_stack);
-    (task.fs_base, task.gs_base, task.fpu) = (fs_base, gs_base, fpu);
+    (task.fs_base, task.gs_base, task.fpu, task.cores) = (fs_base, gs_base, fpu, cores);
     if suspended {
         task.state = State::Waiting { until: None, input: false, seen: None };
     }
     s.tasks.push(task);
+    NEWS.store(true, Ordering::Relaxed);
     Some(tid)
 }
 
@@ -834,8 +944,10 @@ fn sweep() {
     loop {
         let task = {
             let mut s = SCHEDULER.lock();
-            assert!(s.current == 0, "só a tarefa 0 recolhe threads");
+            assert!(s.current() == 0, "só a tarefa 0 recolhe threads");
             let Some(i) = s.tasks.iter().position(|t| t.state == State::Exited) else { return };
+            // As que vêm depois mudam de lugar.
+            s.current.iter_mut().filter(|c| **c > i).for_each(|c| *c -= 1);
             s.tasks.remove(i)
         };
         drop(task); // devolve memória, fora da trava
@@ -899,11 +1011,10 @@ pub fn idle() {
     alarms();
     windows::update();
     cpu::disable_interrupts();
-    if yield_now() || net::hot() {
-        cpu::enable_interrupts();
-    } else {
-        cpu::enable_and_wait();
+    if !yield_now() {
+        if net::hot() { cores::give_way() } else { cores::sleep() }
     }
+    cpu::enable_interrupts();
 }
 
 /// Espera `done` na tarefa do console, com tudo o mais andando. `false` se `ticks` passarem.
@@ -987,6 +1098,9 @@ impl Host for Boot {
     fn file(&self, name: &str) -> Option<&'static [u8]> {
         programs().find(|p| p.0.eq_ignore_ascii_case(name)).map(|p| p.1)
     }
+    fn cores(&self) -> u32 {
+        cores::count() as u32
+    }
 }
 
 impl Host for Sys<'_> {
@@ -996,6 +1110,14 @@ impl Host for Sys<'_> {
     fn file(&self, name: &str) -> Option<&'static [u8]> {
         Boot.file(name)
     }
+    fn cores(&self) -> u32 {
+        Boot.cores()
+    }
+}
+
+/// Um bit para cada núcleo em uso.
+fn existing() -> u64 {
+    u64::MAX >> (cores::MAX - cores::count())
 }
 
 struct Sys<'a> {
@@ -1008,7 +1130,8 @@ struct Sys<'a> {
 }
 
 pub fn wake(thread: u32) {
-    SCHEDULER.lock().tasks.iter_mut().skip(1).filter(|t| t.tid == thread).for_each(|t| t.woken = true);
+    NEWS.store(true, Ordering::Relaxed);
+    SCHEDULER.lock().all_threads().filter(|t| t.tid == thread).for_each(|t| t.woken = true);
 }
 
 impl Common for Sys<'_> {
@@ -1175,6 +1298,30 @@ impl Services for Sys<'_> {
     }
     fn thread(&self) -> u32 {
         current(|t| t.tid)
+    }
+    fn core(&self) -> u32 {
+        cores::me() as u32
+    }
+    fn affinity(&self, thread: u32) -> Option<u64> {
+        let pid = self.pid();
+        SCHEDULER.lock().threads(pid).find(|t| t.tid == thread).map(|t| t.cores & existing())
+    }
+    fn barrier(&mut self) {
+        // A interrupção que limpa as traduções de endereços serve de barreira. Quem não está
+        // rodando passa por uma ao entrar no kernel e ao sair.
+        cores::flush_others(self.space.root());
+    }
+    fn set_affinity(&mut self, thread: u32, mask: u64) -> bool {
+        let pid = self.pid();
+        let mut s = SCHEDULER.lock();
+        let Some(t) = s.threads(pid).find(|t| t.tid == thread).filter(|_| mask & existing() != 0) else {
+            return false;
+        };
+        t.cores = mask;
+        NEWS.store(true, Ordering::Relaxed);
+        // Pode ser esta mesma, e em um núcleo que já não é dela.
+        self.after.yielded = true;
+        true
     }
     fn spawn(&mut self, start: Start) -> Option<u32> {
         spawn_thread(self.caller, self.space.root(), start)

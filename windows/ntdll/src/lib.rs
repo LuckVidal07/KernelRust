@@ -95,6 +95,8 @@ calls! {
         pipe_mode: u32, max: u32);
     FusaoWaitPipe = WaitPipe(object: *const [usize; 6], deadline: *const i64);
     FusaoCancelIo = CancelIo(h: u64, iosb: usize, own: u32);
+    FusaoBarrier = Barrier();
+    FusaoAffinity = Affinity(thread: u64, mask: u64, out: *mut [u64; 3]);
     FusaoWaitIo = WaitIo(iosb: usize, deadline: *const i64);
     FusaoCreateJob = CreateJob(out: *mut u64, object: *const [usize; 6]);
     FusaoAssignJob = AssignJob(job: u64, process: u64, query: u32);
@@ -279,7 +281,11 @@ pub unsafe extern "system" fn NtQueryInformationProcess(
         let [exit, id, parent] = about.map(u64::from);
         // O PEB de outro processo não pode ser lido daqui.
         let peb = if id == teb(teb_at::PROCESS_ID) as u64 { teb(teb_at::PEB) as u64 } else { 0 };
-        let info = [exit, peb, 1, 8, id, parent];
+        let mut cores = [0; 3];
+        if peb != 0 {
+            FusaoAffinity(0, 0, &mut cores);
+        }
+        let info = [exit, peb, cores[0], 8, id, parent];
         out.cast::<[u64; 6]>().write_unaligned(info);
         if !done.is_null() {
             done.write(len);
