@@ -2,6 +2,7 @@
 
 use crate::files::{At, Table, read_path};
 use crate::load::STACK_SIZE;
+use crate::memory;
 use crate::signals::{self, Actions};
 use crate::threads::Threads;
 use abi::{Common, ConsoleMode, Fault as Trap, Life, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
@@ -29,6 +30,7 @@ pub enum Errno {
     Fault = 14,
     Busy = 16,
     Exist = 17,
+    Xdev = 18,
     Nodev = 19,
     Notdir = 20,
     Isdir = 21,
@@ -76,7 +78,8 @@ impl From<MemError> for Errno {
             MemError::BadAddress => Fault,
             MemError::Overlap => Exist,
             MemError::OutOfMemory => Nomem,
-            MemError::WritableCode => Acces,
+            MemError::WritableCode | MemError::ReadOnly => Acces,
+            MemError::Disk => Io,
         }
     }
 }
@@ -189,42 +192,6 @@ impl LinuxProcess {
         self.heap_end
     }
 
-    /// `mmap` de um arquivo: páginas comuns preenchidas com uma cópia do conteúdo.
-    fn map_file(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
-        const SHARED: u64 = 1;
-        let want = prot(r.rdx)?;
-        if want.write && want.exec {
-            return Err(Acces);
-        }
-        if !r.r9.is_multiple_of(PAGE) {
-            return Err(Inval);
-        }
-        let (id, offset) = self.files.map(r.r8, r.r9, r.r10 & 3 == SHARED, want.write)?;
-        let size = sys.files().info(id)?.size.saturating_sub(offset).min(r.rsi);
-        let anonymous = SyscallRegs { rdx: 3, r10: r.r10 | 0x20, ..*r };
-        let at = mmap(&anonymous, sys.memory())?;
-        let len = page_len(r.rsi)?;
-        let mut buf = alloc::vec![0; size.min(64 * 1024) as usize];
-        let mut done = 0;
-        let mut fill = || -> Result<(), Errno> {
-            while done < size {
-                let n = (size - done).min(buf.len() as u64) as usize;
-                let n = sys.files().read_at(id, offset + done, &mut buf[..n])?;
-                if n == 0 {
-                    break;
-                }
-                sys.memory().write(at + done, &buf[..n])?;
-                done += n as u64;
-            }
-            Ok(sys.memory().protect(at, len, want)?)
-        };
-        if let Err(e) = fill() {
-            let _ = sys.memory().unmap(at, len);
-            return Err(e);
-        }
-        Ok(at)
-    }
-
     fn ioctl(&mut self, fd: u64, request: u64, arg: u64, sys: &mut dyn Services) -> Res {
         match request as u32 {
             // FIONBIO: sem espera ou com espera, conforme o número em `arg`.
@@ -292,8 +259,7 @@ impl LinuxProcess {
             7 | 271 => self.poll(r, sys),
             23 | 270 => self.select(r, sys),
             8 => self.files.seek(a, b, c, sys),
-            9 if d & 0x20 == 0 => self.map_file(r, sys),
-            9 => mmap(r, sys.memory()),
+            9 => self.mmap(r, sys),
             10 => {
                 let prot = prot(c)?;
                 if !a.is_multiple_of(PAGE) {
@@ -331,8 +297,9 @@ impl LinuxProcess {
                 sys.yield_now();
                 Ok(0)
             }
+            26 => self.msync(a, b, c, sys),
             27 => resident(a, b, c, sys.memory()),
-            28 => advise(a, b, c, sys.memory()),
+            28 => memory::advise(a, b, c, sys.memory()),
             32 => self.files.dup(a, 0, false),
             33 if a as u32 == b as u32 => self.files.check(a).map(|_| b),
             33 => self.files.dup_to(a, b, false, sys),
@@ -345,6 +312,7 @@ impl LinuxProcess {
             221 => self.files.check(a).map(|_| 0), // fadvise
             74 | 75 | 306 => {
                 self.files.check(a)?;
+                sys.memory().flush(0, USER_TOP)?;
                 sys.files().sync()?;
                 Ok(0)
             }
@@ -358,7 +326,9 @@ impl LinuxProcess {
             84 => self.files.unlink(CWD, a, true, sys),
             85 => self.files.open_at(CWD, a, 0o1101, sys), // creat
             87 => self.files.unlink(CWD, a, false, sys),
-            86 | 88 | 265 | 266 => Err(Perm), // atalhos: FAT não tem
+            86 => self.files.link([CWD, a, CWD, b], sys),
+            265 => self.files.link([a, b, c, d], sys),
+            88 | 266 => Err(Perm), // atalhos: FAT não tem
             89 => self.files.readlink(CWD, a, b, c, &self.program, sys),
             // chmod e chown: aceitas sem efeito, porque FAT não guarda donos nem
             // permissões.
@@ -516,7 +486,8 @@ impl LinuxProcess {
             316 => self.files.rename([a, b, c, d], r.r8, sys),
             267 => self.files.readlink(a, b, c, d, &self.program, sys),
             269 | 439 => self.files.exists(a, b, sys),
-            285 => Err(Opnotsupp), // fallocate
+            285 => self.files.allocate(a, b, c, d),
+            319 => self.files.memfd(a, b, sys),
             292 if a as u32 == b as u32 => Err(Inval),
             292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys),
             232 | 281 | 441 => self.epoll_wait(r, sys),
@@ -531,10 +502,10 @@ impl LinuxProcess {
             188..=199 => Err(Opnotsupp),
             // splice, tee e vmsplice: quem chama volta a ler e escrever.
             275 | 276 | 278 => Err(Inval),
-            // Conhecidas e propositalmente ausentes: capacidades, NUMA, memfd_create, io_uring,
+            // Conhecidas e propositalmente ausentes: capacidades, NUMA, io_uring,
             // landlock, timer_create, inotify, signalfd, mremap, sendfile,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
-            125 | 126 | 237..=239 | 319 | 425 | 444 | 222 | 253 | 294 | 282 | 289 | 25 | 40 | 326 | 332 | 334 | 435 => {
+            125 | 126 | 237..=239 | 425 | 444 | 222 | 253 | 294 | 282 | 289 | 25 | 40 | 326 | 332 | 334 | 435 => {
                 Err(Nosys)
             }
             n => {
@@ -547,6 +518,7 @@ impl LinuxProcess {
 
 impl Process for LinuxProcess {
     fn finish(&mut self, sys: &mut dyn Common) {
+        self.threads.forget();
         self.files.close_all(sys);
     }
 
@@ -657,43 +629,15 @@ pub fn optional(mem: &mut dyn Memory, addr: u64, data: &[u8]) -> Res {
     Ok(0)
 }
 
-fn page_len(len: u64) -> Result<u64, Errno> {
+pub fn page_len(len: u64) -> Result<u64, Errno> {
     if len > USER_TOP { Err(Nomem) } else { Ok(align_up(len, PAGE)) }
 }
 
-fn prot(bits: u64) -> Result<Prot, Errno> {
+pub fn prot(bits: u64) -> Result<Prot, Errno> {
     if bits & !7 != 0 {
         return Err(Inval);
     }
     Ok(Prot { read: bits != 0, write: bits & 2 != 0, exec: bits & 4 != 0 })
-}
-
-fn mmap(r: &SyscallRegs, mem: &mut dyn Memory) -> Res {
-    const FIXED: u64 = 0x10;
-    const ANONYMOUS: u64 = 0x20;
-    const FIXED_NOREPLACE: u64 = 0x10_0000;
-    let (addr, flags) = (r.rdi, r.r10);
-    if r.rsi == 0 {
-        return Err(Inval);
-    }
-    let (len, prot) = (page_len(r.rsi)?, prot(r.rdx)?);
-    if flags & ANONYMOUS == 0 {
-        return Err(Nodev);
-    }
-    if flags & (FIXED | FIXED_NOREPLACE) == 0 {
-        return Ok(mem.map_anywhere(len, prot)?);
-    }
-    if !addr.is_multiple_of(PAGE) {
-        return Err(Inval);
-    }
-    if prot.write && prot.exec {
-        return Err(Acces);
-    }
-    if flags & FIXED_NOREPLACE == 0 {
-        mem.unmap(addr, len).map_err(|_| Nomem)?;
-    }
-    mem.map(addr, len, prot).map_err(|e| if e == MemError::BadAddress { Nomem } else { e.into() })?;
-    Ok(addr)
 }
 
 /// `mincore`: toda página mapeada conta como presente.
@@ -718,23 +662,6 @@ fn sysinfo(out: u64, sys: &mut dyn Services) -> Res {
     put(80, sys.lives().len() as u64);
     put(104, 1); // unidade: bytes
     sys.memory().write(out, &b)?;
-    Ok(0)
-}
-
-/// `madvise`. Só MADV_DONTNEED muda algo: o conteúdo some, e a memória volta ao sistema.
-fn advise(addr: u64, len: u64, advice: u64, mem: &mut dyn Memory) -> Res {
-    const DONTNEED: u64 = 4;
-    if !addr.is_multiple_of(PAGE) {
-        return Err(Inval);
-    }
-    let end = addr.checked_add(page_len(len)?).filter(|&e| e <= USER_TOP).ok_or(Nomem)?;
-    if advice == DONTNEED {
-        for at in (addr..end).step_by(PAGE as usize) {
-            let prot = mem.query(at).ok_or(Nomem)?;
-            mem.unmap(at, PAGE)?;
-            mem.map(at, PAGE, prot)?;
-        }
-    }
     Ok(0)
 }
 
@@ -874,6 +801,97 @@ mod tests {
         assert!(s.write(at, &b).is_ok());
         assert_eq!(call(&mut p, &mut s, 11, [at, 1, 0, 0]), 0);
         assert!(s.read(at, &mut b).is_err());
+    }
+
+    fn map(p: &mut LinuxProcess, sys: &mut Fake, len: u64, prot: u64, flags: u64, fd: i64) -> i64 {
+        let r = SyscallRegs { rax: 9, rsi: len, rdx: prot, r10: flags, r8: fd as u64, ..Default::default() };
+        let Outcome::Return(v) = p.syscall(&r, sys) else { panic!() };
+        v as i64
+    }
+
+    #[test]
+    fn memory_files() {
+        let (mut p, mut s) = setup();
+        s.life = Life::new(7, 41, None);
+        let name = |s: &mut Fake, at: u64, n: &str| {
+            s.write(BUF + at, n.as_bytes()).unwrap();
+            s.write(BUF + at + n.len() as u64, &[0]).unwrap();
+            BUF + at
+        };
+        let byte = |s: &mut Fake, at: i64| {
+            let mut b = [0];
+            s.read(at as u64, &mut b).map(|()| b[0])
+        };
+        // memfd: tamanho, leitura, escrita e duas áreas que são a mesma memória.
+        let at = name(&mut s, 0, "x");
+        assert_eq!(call(&mut p, &mut s, 319, [at, 0x100, 0, 0]), err(Inval));
+        assert_eq!(call(&mut p, &mut s, 319, [at, 1, 0, 0]), 3);
+        assert_eq!(call(&mut p, &mut s, 77, [3, 5000, 0, 0]), 0);
+        let (a, b) = (map(&mut p, &mut s, 8192, 3, 1, 3), map(&mut p, &mut s, 8192, 1, 1, 3));
+        let own = map(&mut p, &mut s, 4096, 3, 2, 3);
+        s.write(a as u64, b"q").unwrap();
+        assert_eq!((byte(&mut s, b), byte(&mut s, own)), (Ok(b'q'), Ok(b'q')));
+        s.write(own as u64, b"z").unwrap();
+        s.write(a as u64 + 1, b"r").unwrap();
+        assert_eq!((byte(&mut s, a), byte(&mut s, own + 1)), (Ok(b'q'), Ok(0)));
+        assert_eq!(call(&mut p, &mut s, 17, [3, BUF + 100, 9999, 0]), 5000);
+        assert_eq!(byte(&mut s, BUF as i64 + 100), Ok(b'q'));
+        assert_eq!(call(&mut p, &mut s, 8, [3, 0, 2, 0]), 5000);
+        assert_eq!(call(&mut p, &mut s, 1, [3, BUF, 1, 0]), 1);
+        assert_eq!(byte(&mut s, b + 5000), Ok(b'x'));
+        assert_eq!(call(&mut p, &mut s, 285, [3, 0, 0, 9000]), 0);
+        assert_eq!(call(&mut p, &mut s, 5, [3, BUF, 0, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + 48).unwrap(), [9000]);
+        // Como `sem_open`: cria com um nome, liga ao definitivo e apaga o primeiro.
+        let (tmp, fin) = (name(&mut s, 0, "/dev/shm/tmp"), name(&mut s, 64, "/dev/shm/sem.a"));
+        assert_eq!(call(&mut p, &mut s, 2, [fin, 2, 0, 0]), err(Noent));
+        assert_eq!(call(&mut p, &mut s, 2, [tmp, 0o302, 0o600, 0]), 4);
+        assert_eq!(call(&mut p, &mut s, 2, [tmp, 0o302, 0o600, 0]), err(Exist));
+        assert_eq!(call(&mut p, &mut s, 1, [4, tmp, 3, 0]), 3);
+        assert_eq!(call(&mut p, &mut s, 86, [tmp, fin, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 86, [tmp, fin, 0, 0]), err(Exist));
+        assert_eq!(call(&mut p, &mut s, 87, [tmp, 0, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 4, [tmp, BUF + 200, 0, 0]), err(Noent));
+        assert_eq!(call(&mut p, &mut s, 4, [fin, BUF + 200, 0, 0]), 0);
+        assert_eq!(read_words::<1>(&mut s, BUF + 248).unwrap(), [3]);
+        // Só leitura não vira escrita compartilhada.
+        assert_eq!(call(&mut p, &mut s, 2, [fin, 0, 0, 0]), 5);
+        assert_eq!(map(&mut p, &mut s, 1, 3, 1, 5), err(Acces));
+        assert!(map(&mut p, &mut s, 1, 3, 2, 5) > 0);
+        // Outra sandbox não vê o nome, que some com a última pessoa desta.
+        s.life = Life::new(7, 42, None);
+        assert_eq!(call(&mut p, &mut s, 21, [fin, 0, 0, 0]), err(Noent));
+        s.life = Life::new(7, 41, None);
+        assert_eq!(call(&mut p, &mut s, 21, [fin, 0, 0, 0]), 0);
+        crate::memory::forget(41);
+        assert_eq!(call(&mut p, &mut s, 21, [fin, 0, 0, 0]), err(Noent));
+        let backing = s.backing;
+        p.finish(&mut s);
+        drop(s);
+        assert_eq!(backing.used(), 0);
+    }
+
+    #[test]
+    fn futex_in_shared_memory() {
+        let (mut p, mut s) = setup();
+        let at = map(&mut p, &mut s, 4096, 3, 0x21, -1) as u64;
+        let futex = |p: &mut LinuxProcess, s: &mut Fake, thread: u32, at: u64, op: u64, n: u64| {
+            s.thread = thread;
+            let r = SyscallRegs { rax: 202, rdi: at, rsi: op, rdx: n, ..Default::default() };
+            p.syscall(&r, s)
+        };
+        let mut other = LinuxProcess::new(0, Table::new("/", [None, None, None]), "/b");
+        assert_eq!(futex(&mut p, &mut s, 301, at, 0, 0), Outcome::wait(None));
+        // O mesmo endereço, mas só do processo, é outro futex.
+        assert_eq!(futex(&mut other, &mut s, 302, at, 0x81, 9), Outcome::Return(0));
+        assert_eq!(futex(&mut other, &mut s, 302, at, 1, 9), Outcome::Return(1));
+        assert_eq!(s.woken, [301]);
+        s.thread = 301;
+        assert_eq!(p.threads.resume(&mut s), Some(Outcome::Return(0)));
+        // Quem termina esperando deixa a lista.
+        assert_eq!(futex(&mut p, &mut s, 301, at, 0, 0), Outcome::wait(None));
+        p.threads.forget();
+        assert_eq!(futex(&mut other, &mut s, 302, at, 1, 9), Outcome::Return(0));
     }
 
     #[test]
@@ -1027,12 +1045,18 @@ mod tests {
         assert_eq!(call(&mut p, &mut s, 5, [5, BUF, 0, 0]), 0);
         assert_eq!(read_words::<1>(&mut s, BUF + 48).unwrap(), [12]);
         // `mmap` de arquivo, com o resto da página zerado.
+        let _alone = abi::testing::FILES.lock().unwrap();
+        let Kind::File(id) = p.files.open(3).unwrap().kind else { panic!() };
+        s.backing.put(id, b"012345678978".to_vec());
         let r = SyscallRegs { rax: 9, rsi: 5000, rdx: 1, r10: 2, r8: 3, ..Default::default() };
         let Outcome::Return(m) = p.syscall(&r, &mut s) else { panic!() };
         let mut b = [1; 13];
         s.read(m, &mut b).unwrap();
         assert_eq!(&b, b"012345678978\0");
         assert!(s.write(m, &[0]).is_err());
+        assert_eq!(call(&mut p, &mut s, 11, [m, 5000, 0, 0]), 0);
+        abi::section::settle();
+        assert_eq!(s.backing.opens(id), 0);
         // Apagado continua legível por quem o tem aberto.
         assert_eq!(at(&mut p, &mut s, 87, "a.txt", [0, 0]), 0);
         assert_eq!(at(&mut p, &mut s, 4, "a.txt", [BUF, 0]), err(Noent));

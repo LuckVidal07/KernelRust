@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod io;
 mod life;
 pub mod net;
+pub mod section;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod transfer;
@@ -21,7 +22,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use fs;
-use fs::Files;
+use fs::{Files, FsError};
 pub use life::{Launch, LaunchError, Life, lethal};
 pub use video::{MAX_SUBMIT, Shared, Video, VideoError};
 
@@ -72,6 +73,10 @@ pub enum MemError {
     OutOfMemory,
     /// Gravável e executável ao mesmo tempo.
     WritableCode,
+    /// Quem abriu o arquivo não pode gravar nele.
+    ReadOnly,
+    /// O disco falhou.
+    Disk,
 }
 
 /// Todos os registradores de uma thread que o programa pode ver e mudar.
@@ -116,6 +121,17 @@ pub enum Fault {
     },
 }
 
+/// Um pedido para mostrar uma `Section` na memória de um programa.
+pub struct Mapping {
+    pub view: section::View,
+    /// Onde começa dentro dela, em bytes. Múltiplo do tamanho de uma página.
+    pub offset: u64,
+    /// O que o programa mudar fica só com ele. Cada página é copiada no primeiro uso.
+    pub private: bool,
+    /// Pode vir a aceitar escrita, se não for `private`.
+    pub writable: bool,
+}
+
 /// Espaço de endereços de um processo. Endereços e tamanhos vêm do programa e
 /// não são confiáveis: a implementação confere todos.
 pub trait Memory {
@@ -133,6 +149,19 @@ pub trait Memory {
     fn is_free(&mut self, addr: u64, len: u64) -> bool;
     /// Permissões da página que contém `addr`, se estiver mapeada.
     fn query(&mut self, addr: u64) -> Option<Prot>;
+    /// Mostra uma `Section` em um endereço exato, sem substituir nada. Usar uma página depois
+    /// do fim dela é uma falha.
+    fn show(&mut self, addr: u64, len: u64, prot: Prot, mapping: Mapping) -> Result<(), MemError>;
+    /// Grava nos arquivos o que foi mudado pela memória nesta faixa. Pode ceder a vez.
+    fn flush(&mut self, addr: u64, len: u64) -> Result<(), FsError>;
+    /// Esquece o conteúdo da faixa: a memória volta a ser zero, e a de uma `Section`, o que
+    /// ela tem. Continua mapeada.
+    fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemError>;
+    /// Se `addr` está em memória dividida, o número da `Section` e a posição nela.
+    fn shared(&mut self, addr: u64) -> Option<(u64, u64)>;
+    /// Traz do disco o que faltar na faixa. Depois disso, e até o fim da chamada, usá-la não
+    /// cede a vez; sem isso, qualquer acesso à memória do programa pode ceder.
+    fn prepare(&mut self, _addr: u64, _len: u64) {}
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError>;
     fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError>;
     /// Lê com as permissões do programa.
@@ -171,6 +200,8 @@ pub trait Services: Host + Common {
     /// Placa de vídeo, para quem tiver permissão.
     fn video(&mut self) -> &mut dyn Video;
     fn windows(&mut self) -> &mut dyn window::Windows;
+    /// De onde vem a memória de uma `Section`.
+    fn backing(&self) -> &'static dyn section::Backing;
     fn pid(&self) -> u32;
     /// O processo atual.
     fn life(&self) -> Arc<Life>;
@@ -352,6 +383,8 @@ pub trait Subsystem: Sync {
     fn name(&self) -> &'static str;
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
+    /// O último programa da sandbox `number` terminou: o que só eles dividiam pode sumir.
+    fn emptied(&self, _number: u32) {}
     /// Caminho de outro executável que precisa ser carregado junto com `image`.
     fn interpreter(&self, _image: &[u8]) -> Result<Option<String>, LoadError> {
         Ok(None)

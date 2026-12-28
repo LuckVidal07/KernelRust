@@ -1,12 +1,14 @@
 //! Threads, futex e esperas com prazo.
 //!
-//! Os futex são sempre privados do processo: a chave é o endereço virtual. As listas de
-//! mutex robustos são aceitas e ignoradas, porque nenhuma thread pode ser encerrada
-//! sozinha por outra.
+//! A chave de um futex é o endereço virtual, ou o lugar na `Section` se a memória é dividida
+//! com outros processos. As listas de mutex robustos são aceitas e ignoradas: nenhuma thread
+//! pode ser encerrada sozinha por outra, mas um processo que termina com um mutex dividido
+//! preso não o solta.
 
 use crate::signals::Masks;
 use crate::syscall::{Errno, LinuxProcess, NS, Res, clock, read_words, realtime};
 use Errno::*;
+use abi::io::Locked;
 use abi::{Life, Memory, Outcome, Services, Start, SyscallRegs};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -35,18 +37,37 @@ pub struct Thread {
     pub deadline: Option<Option<u64>>,
 }
 
+/// Onde está um futex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Own(u64),
+    Shared(u64, u64),
+}
+
+impl Place {
+    /// `op` é a operação pedida, que pode dizer que só este processo o usa.
+    fn new(addr: u64, op: u32, mem: &mut dyn Memory) -> Self {
+        const PRIVATE: u32 = 0x80;
+        let shared = if op & PRIVATE == 0 { mem.shared(addr) } else { None };
+        shared.map_or(Self::Own(addr), |(section, at)| Self::Shared(section, at))
+    }
+}
+
 struct Waiter {
     thread: u32,
-    addr: u64,
+    place: Place,
     bits: u32,
 }
+
+/// Quem espera em memória dividida, de todos os processos.
+static SHARED: Locked<Vec<Waiter>> = Locked::new(Vec::new());
 
 #[derive(Default)]
 pub struct Threads {
     /// Estado da primeira thread, que ainda não tinha número ao ser preparada.
     first: Option<Thread>,
     list: BTreeMap<u32, Thread>,
-    /// Quem espera em um futex, na ordem de chegada.
+    /// Quem espera em um futex só deste processo, na ordem de chegada.
     waiters: Vec<Waiter>,
 }
 
@@ -98,7 +119,7 @@ impl Threads {
             return false;
         }
         self.of(sys).wait = None;
-        self.waiters.retain(|w| w.thread != me);
+        self.leave(me);
         true
     }
 
@@ -118,16 +139,42 @@ impl Threads {
         Ok(sys.thread().into())
     }
 
-    /// Acorda até `count` threads que esperam em `addr` com algum dos `bits`.
-    fn wake(&mut self, addr: u64, count: u32, bits: u32, sys: &mut dyn Services) -> u64 {
+    /// Tira uma thread da lista em que ela espera. `false` se não estava em nenhuma.
+    fn leave(&mut self, thread: u32) -> bool {
+        let remove = |list: &mut Vec<Waiter>| {
+            let i = list.iter().position(|w| w.thread == thread);
+            i.map(|i| list.remove(i)).is_some()
+        };
+        remove(&mut self.waiters) || SHARED.with(remove)
+    }
+
+    fn waits(&self, thread: u32) -> bool {
+        let here = |list: &Vec<Waiter>| list.iter().any(|w| w.thread == thread);
+        here(&self.waiters) || SHARED.with(|list| here(list))
+    }
+
+    /// O processo terminou: nenhuma thread dele espera mais nada.
+    pub fn forget(&mut self) {
+        SHARED.with(|list| list.retain(|w| !self.list.contains_key(&w.thread)));
+    }
+
+    /// Lista de quem espera em `place`.
+    fn queue<R>(&mut self, place: Place, f: impl FnOnce(&mut Vec<Waiter>) -> R) -> R {
+        if let Place::Own(_) = place { f(&mut self.waiters) } else { SHARED.with(f) }
+    }
+
+    /// Acorda até `count` threads que esperam em `place` com algum dos `bits`.
+    fn wake(&mut self, place: Place, count: u32, bits: u32, sys: &mut dyn Services) -> u64 {
         let mut woken = 0;
-        self.waiters.retain(|w| {
-            let hit = woken < u64::from(count) && w.addr == addr && w.bits & bits != 0;
-            if hit {
-                sys.wake(w.thread);
-                woken += 1;
-            }
-            !hit
+        self.queue(place, |list| {
+            list.retain(|w| {
+                let hit = woken < u64::from(count) && w.place == place && w.bits & bits != 0;
+                if hit {
+                    sys.wake(w.thread);
+                    woken += 1;
+                }
+                !hit
+            });
         });
         woken
     }
@@ -139,6 +186,7 @@ impl Threads {
             return Err(Inval);
         }
         let done = |n: u64| Ok(Outcome::Return(n));
+        let place = Place::new(addr, op, sys.memory());
         match op & 0x7f {
             // WAIT e WAIT_BITSET. O prazo do segundo é um instante, não uma duração.
             kind @ (0 | 9) => {
@@ -160,12 +208,13 @@ impl Threads {
                 if read_u32(sys.memory(), addr)? != value {
                     return Err(Again);
                 }
-                self.waiters.push(Waiter { thread: sys.thread(), addr, bits });
+                let me = Waiter { thread: sys.thread(), place, bits };
+                self.queue(place, |list| list.push(me));
                 Ok(self.wait(Wait::Futex(until), sys))
             }
-            1 => done(self.wake(addr, value, u32::MAX, sys)),
+            1 => done(self.wake(place, value, u32::MAX, sys)),
             10 if r.r9 as u32 == 0 => Err(Inval),
-            10 => done(self.wake(addr, value, r.r9 as u32, sys)),
+            10 => done(self.wake(place, value, r.r9 as u32, sys)),
             // REQUEUE e CMP_REQUEUE: acorda alguns e passa os demais a outro endereço.
             kind @ (3 | 4) => {
                 let (limit, to) = (r.r10 as u32, r.r8);
@@ -175,12 +224,21 @@ impl Threads {
                 if kind == 4 && read_u32(sys.memory(), addr)? != r.r9 as u32 {
                     return Err(Again);
                 }
-                let woken = self.wake(addr, value, u32::MAX, sys);
-                let mut moved = 0;
-                for w in self.waiters.iter_mut().filter(|w| w.addr == addr).take(limit as usize) {
-                    w.addr = to;
-                    moved += 1;
-                }
+                let woken = self.wake(place, value, u32::MAX, sys);
+                let to = Place::new(to, op, sys.memory());
+                let mut left = limit;
+                let mut chosen = self.queue(place, |list| {
+                    let mut chosen = Vec::new();
+                    while left > 0
+                        && let Some(i) = list.iter().position(|w| w.place == place)
+                    {
+                        chosen.push(Waiter { place: to, ..list.remove(i) });
+                        left -= 1;
+                    }
+                    chosen
+                });
+                let moved = chosen.len() as u64;
+                self.queue(to, |list| list.append(&mut chosen));
                 done(woken + if kind == 4 { moved } else { 0 })
             }
             _ => Err(Nosys),
@@ -215,14 +273,16 @@ impl Threads {
                 life.pid.into()
             }
             // Quem acorda tira da lista.
-            &Wait::Futex(until) => match self.waiters.iter().position(|w| w.thread == me) {
-                None => 0,
-                Some(i) if until.is_some_and(|t| now >= t) => {
-                    self.waiters.remove(i);
+            &Wait::Futex(until) => {
+                if !self.waits(me) {
+                    0
+                } else if until.is_some_and(|t| now >= t) {
+                    self.leave(me);
                     -(Timedout as i64) as u64
+                } else {
+                    return Some(Outcome::wait(until));
                 }
-                Some(_) => return Some(Outcome::wait(until)),
-            },
+            }
         };
         self.of(sys).wait = None;
         Some(Outcome::Return(result))
@@ -265,7 +325,8 @@ impl Threads {
     pub fn exit(&mut self, sys: &mut dyn Services) {
         let clear = self.list.remove(&sys.thread()).map_or(0, |t| t.clear);
         if clear != 0 && sys.memory().write(clear, &[0; 4]).is_ok() {
-            self.wake(clear, 1, u32::MAX, sys);
+            let place = Place::new(clear, 0, sys.memory());
+            self.wake(place, 1, u32::MAX, sys);
         }
     }
 }
