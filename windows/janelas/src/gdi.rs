@@ -1,6 +1,6 @@
 //! Objetos de desenho e contextos (DCs).
 
-use crate::bitmap::{Bitmap, View, describe, swap};
+use crate::bitmap::{Bitmap, View, default_palette, describe, swap};
 use crate::region::Region;
 use crate::text::Font;
 use crate::types::*;
@@ -14,6 +14,7 @@ pub enum Object {
     Font(Font),
     Region(Region),
     Palette,
+    Icon(icons::Icon),
     Dc(Box<Dc>),
 }
 
@@ -191,10 +192,10 @@ impl State {
             },
         }
     }
-    pub fn font(&self, h: usize) -> Font {
+    pub fn font(&mut self, h: usize) -> Font {
         match self.objects.get(&h) {
             Some(Object::Font(f)) => f.clone(),
-            _ => Font::system(),
+            _ => self.stock_font(h.wrapping_sub(STOCK)),
         }
     }
 
@@ -323,6 +324,7 @@ pub extern "system" fn GetObjectType(h: usize) -> u32 {
                 3
             }
         }
+        Some(Object::Icon(_)) => 0,
         Some(Object::Palette) => 5,
         Some(Object::Font(_)) => 6,
         Some(Object::Bitmap(_)) => 7,
@@ -339,7 +341,8 @@ pub extern "system" fn GetObjectType(h: usize) -> u32 {
 unsafe fn describe_object(h: usize, cap: i32, out: *mut u8, wide: bool) -> i32 {
     let mut bytes: Vec<u8> = Vec::new();
     {
-        let s = state();
+        let mut s = state();
+        let stock = is_stock_font(h).then(|| s.font(h));
         let mut put = |v: &[u32]| v.iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
         match s.objects.get(&h) {
             Some(Object::Bitmap(b)) => {
@@ -358,7 +361,7 @@ unsafe fn describe_object(h: usize, cap: i32, out: *mut u8, wide: bool) -> i32 {
             Some(Object::Pen(p)) => put(&[p.style, p.width as u32, 0, swap(p.color)]),
             Some(Object::Palette) => put(&[0]),
             Some(Object::Font(f)) => bytes = f.describe(wide),
-            None if is_stock_font(h) => bytes = Font::system().describe(wide),
+            None if stock.is_some() => bytes = stock.map(|f| f.describe(wide)).unwrap_or_default(),
             _ => match s.brush(h, None) {
                 Brush::Solid(c) => put(&[0, swap(c), 0, 0]),
                 Brush::Hatch(style, c) => put(&[2, swap(c), style, 0]),
@@ -534,6 +537,16 @@ pub unsafe extern "system" fn GetDIBits(
             let size = (v.stride * v.h as usize) as u32;
             info.add(16).cast::<[u32; 6]>().write_unaligned([0, size, 0, 0, 0, 0]);
             return v.h;
+        }
+        // As imagens de poucas cores saem com a tabela delas ou, vindas de outro formato, com a
+        // comum. Há programas que chamam a função só para receber essa tabela.
+        let bpp = u32::from(info.add(14).cast::<u16>().read_unaligned());
+        if info.cast::<u32>().read_unaligned() >= 40 && matches!(bpp, 1 | 4 | 8) && usage == 0 {
+            let own = state().bitmap(b).filter(|b| b.view.bpp == bpp).map(|b| b.view.palette.clone());
+            let table = own.unwrap_or_else(|| default_palette(bpp));
+            let to = info.add(info.cast::<u32>().read_unaligned() as usize).cast::<u32>();
+            table.iter().enumerate().for_each(|(i, &c)| to.add(i).write_unaligned(c));
+            info.add(32).cast::<u32>().write_unaligned(0);
         }
         if bits.is_null() {
             let Some((v, _)) = describe(info, usage, bits) else { return 0 };
@@ -845,6 +858,18 @@ pub extern "system" fn GetNearestColor(_: usize, color: u32) -> u32 {
     color & 0xff_ffff
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetDIBColorTable(hdc: usize, start: u32, n: u32, out: *mut u32) -> u32 {
+    let mut s = state();
+    let Some(Target::Bitmap(h)) = s.dc(hdc).map(|d| d.target) else { return 0 };
+    let Some(b) = s.bitmap(h) else { return 0 };
+    let colors = b.view.palette.iter().skip(start as usize).take(n as usize);
+    colors.clone().enumerate().for_each(|(i, &c)| {
+        // SAFETY: contrato da função.
+        unsafe { out.add(i).write(c) }
+    });
+    colors.count() as u32
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn SetDIBColorTable(hdc: usize, start: u32, n: u32, colors: *const u32) -> u32 {
     let mut s = state();
     let Some(Target::Bitmap(h)) = s.dc(hdc).map(|d| d.target) else { return 0 };
@@ -879,6 +904,47 @@ pub extern "system" fn CreateEllipticRgn(l: i32, t: i32, r: i32, b: i32) -> usiz
 pub extern "system" fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> usize {
     let region = draw::rounded(Rect::new(l, t, r, b).ordered(), w, h);
     state().add(Object::Region(region))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreatePolygonRgn(p: *const Point, n: i32, _: i32) -> usize {
+    // SAFETY: contrato da função.
+    let list = unsafe { draw::points(p, n) };
+    let list: Vec<_> = list.iter().map(|q| (sane(q.x), sane(q.y))).collect();
+    let top = list.iter().map(|q| q.1).min().unwrap_or(0);
+    let bottom = list.iter().map(|q| q.1).max().unwrap_or(0);
+    let region = Region::from_rows(draw::polygon_rows(&list, top, bottom));
+    state().add(Object::Region(region))
+}
+/// RGNDATA: cabeçalho de 32 bytes, com a quantidade em 8, e os retângulos.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ExtCreateRegion(_: *const u8, len: u32, data: *const u8) -> usize {
+    // SAFETY: contrato da função.
+    let rects = unsafe {
+        let n = data.add(8).cast::<u32>().read_unaligned().min(len.saturating_sub(32) / 16) as usize;
+        core::slice::from_raw_parts(data.add(32).cast::<Rect>(), n)
+    };
+    let region = rects.iter().fold(Region::default(), |all, r| all.join(&Region::new(Rect::new(r.l, r.t, r.r, r.b))));
+    state().add(Object::Region(region))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetRegionData(h: usize, cap: u32, out: *mut u8) -> u32 {
+    let s = state();
+    let Some(region) = s.region(h) else { return 0 };
+    let (n, b) = (region.rects().len(), region.bounds());
+    let need = 32 + n * 16;
+    if out.is_null() {
+        return need as u32;
+    }
+    if (cap as usize) < need {
+        return 0;
+    }
+    // SAFETY: contrato da função; coube.
+    unsafe {
+        out.cast::<[u32; 4]>().write_unaligned([32, 1, n as u32, n as u32 * 16]);
+        out.add(16).cast::<Rect>().write_unaligned(b);
+        out.add(32).cast::<Rect>().copy_from_nonoverlapping(region.rects().as_ptr(), n);
+    }
+    need as u32
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn SetRectRgn(h: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {

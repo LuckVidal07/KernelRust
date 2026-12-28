@@ -35,7 +35,8 @@ const CONTENDED: i32 = 1;
 /// CRITICAL_SECTION: recursiva, sem justiça entre as threads.
 #[repr(C)]
 pub struct Section {
-    debug: usize,
+    /// Endereço de um RTL_CRITICAL_SECTION_DEBUG, zero se não houver.
+    pub debug: usize,
     state: AtomicI32,
     recursion: UnsafeCell<i32>,
     owner: AtomicU64,

@@ -1,6 +1,7 @@
 //! Controles prontos: textos fixos, botões, caixas de marcar e de escolher.
 
 use crate::edit::{Edit, edit};
+use crate::lists::{Combo, List};
 use crate::types::*;
 use crate::*;
 
@@ -8,18 +9,29 @@ type Proc = extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
 /// Classes que existem em todo programa: nome, procedimento, estilo, bytes extras e ponteiro.
 /// A primeira é a dos diálogos.
-pub const CLASSES: [(&str, Proc, u32, i32, usize); 4] = [
+pub const CLASSES: [(&str, Proc, u32, i32, usize); 9] = [
     ("#32770", dialog::DefDlgProcW, class::DOUBLE_CLICKS, 48, misc::ARROW),
     ("Button", button, class::DOUBLE_CLICKS, 0, misc::ARROW),
     ("Static", label, class::DOUBLE_CLICKS, 0, misc::ARROW),
     ("Edit", edit, class::DOUBLE_CLICKS, 0, misc::TEXT),
+    ("ListBox", lists::list, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ComboBox", lists::combo_box, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ComboLBox", lists::list, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ScrollBar", scroll::bar, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("#32768", menu::popup, 0, 0, misc::ARROW),
 ];
+
+/// Números fixos das classes dos diálogos e dos menus.
+pub const DIALOG_ATOM: u16 = 0x8002;
+pub const MENU_ATOM: u16 = 0x8000;
 
 /// Estado próprio de um controle.
 pub enum Control {
     None,
     Button(Button),
     Edit(Edit),
+    List(List),
+    Combo(Combo),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -108,6 +120,107 @@ fn outline(dc: usize, r: &Rect, rgb: u32) {
     gdi::DeleteObject(b);
 }
 
+/// A marca redonda das opções que se excluem.
+fn circle(dc: usize, mark: &Rect, checked: bool) {
+    let (pen, white) = (gdi::CreatePen(0, 1, 0x0033_3333), gdi::GetSysColorBrush(5));
+    let old = (gdi::SelectObject(dc, pen), gdi::SelectObject(dc, white));
+    draw::Ellipse(dc, mark.l, mark.t, mark.r, mark.b);
+    if checked {
+        gdi::SelectObject(dc, gdi::GetStockObject(4));
+        let i = mark.shrink(mark.w() / 4);
+        draw::Ellipse(dc, i.l, i.t, i.r, i.b);
+    }
+    gdi::SelectObject(dc, old.0);
+    gdi::SelectObject(dc, old.1);
+    gdi::DeleteObject(pen);
+}
+
+/// Desenha uma peça de controle, para quem monta os seus próprios.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DrawFrameControl(dc: usize, r: *mut Rect, kind: u32, state: u32) -> i32 {
+    const CAPTION: u32 = 1;
+    const MENU: u32 = 2;
+    const SCROLL: u32 = 3;
+    const BUTTON: u32 = 4;
+    const PUSH: u32 = 0x10;
+    let (off, pressed, checked) = (state & 0x100 != 0, state & 0x200 != 0, state & 0x400 != 0);
+    let ink = if off { 0xa0_a0a0 } else { 0x33_3333 };
+    // SAFETY: contrato da função.
+    let all = unsafe { r.read() }.tame();
+    // As marcas são quadradas e ficam no meio.
+    let side = all.w().min(all.h());
+    let square = Rect::sized((all.l + all.r - side) / 2, (all.t + all.b - side) / 2, side, side);
+    let middle = ((all.l + all.r) / 2, (all.t + all.b) / 2);
+    let push = || {
+        color(dc, &all, if pressed || checked { 0xcc_e4f7 } else { 0xe1_e1e1 });
+        outline(dc, &all, if off { 0xcc_cccc } else { 0xad_adad });
+    };
+    match (kind, state & 0x1f) {
+        (SCROLL, 8 | 16) => {
+            // O canto que muda o tamanho da janela.
+            for i in 0..3 {
+                for j in 0..=i {
+                    color(dc, &Rect::sized(all.r - 4 - 4 * j, all.b - 12 + 4 * i, 2, 2), 0xa0_a0a0);
+                }
+            }
+        }
+        (SCROLL, what) => {
+            push();
+            // Aqui a ordem é cima, baixo, esquerda e direita.
+            scroll::triangle(dc, &all, [1, 3, 0, 2].get(what as usize).copied().unwrap_or(3), ink);
+        }
+        (CAPTION, what) => {
+            push();
+            let (x, y) = middle;
+            match what {
+                0 => (-4..=4).for_each(|i| {
+                    color(dc, &Rect::sized(x + i, y + i, 1, 1), ink);
+                    color(dc, &Rect::sized(x + i, y - i, 1, 1), ink);
+                }),
+                1 => color(dc, &Rect::sized(x - 4, y + 3, 9, 1), ink),
+                2 => outline(dc, &Rect::sized(x - 4, y - 4, 9, 9), ink),
+                3 => {
+                    outline(dc, &Rect::sized(x - 2, y - 4, 7, 7), ink);
+                    outline(dc, &Rect::sized(x - 4, y - 2, 7, 7), ink);
+                }
+                _ => write(dc, &[u16::from(b'?')], all, 0x25),
+            }
+        }
+        // Preto sobre branco: é usada como máscara.
+        (MENU, what) => {
+            color(dc, &all, 0xff_ffff);
+            match what {
+                1 => _ = tick(dc, square.l + (side - 13) / 2, square.t + (side - 13) / 2, 0),
+                2 => {
+                    let old = gdi::SelectObject(dc, gdi::GetStockObject(4));
+                    let i = square.shrink(side / 3);
+                    draw::Ellipse(dc, i.l, i.t, i.r, i.b);
+                    gdi::SelectObject(dc, old);
+                }
+                _ => scroll::triangle(dc, &all, 2, 0),
+            }
+        }
+        (BUTTON, what) if what & PUSH != 0 => push(),
+        (BUTTON, 1 | 2 | 4) => circle(dc, &square, checked),
+        (BUTTON, what) => {
+            color(dc, &square, if pressed { 0xcc_e4f7 } else { 0xff_ffff });
+            outline(dc, &square, ink);
+            if checked && what & 8 != 0 {
+                color(dc, &square.shrink(side / 4), ink);
+            } else if checked {
+                tick(dc, square.l + (side - 13) / 2, square.t + (side - 13) / 2, 0);
+            }
+        }
+        _ => return 0,
+    }
+    // DFCS_ADJUSTRECT
+    if state & 0x2000 != 0 {
+        // SAFETY: idem.
+        unsafe { r.write(all.shrink(2)) };
+    }
+    1
+}
+
 /// Mensagens comuns aos controles.
 pub fn common(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
     match m {
@@ -152,7 +265,7 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
                     6 => color(dc, &r, 0xff_ffff),
                     7..=9 | 0x10..=0x12 => outline(dc, &r, 0xa0_a0a0),
                     // Ícones e imagens.
-                    3 | 0xe | 0xf => {}
+                    3 | 0xe | 0xf => _ = image(h, dc, r, false, style(h) & 0x200 != 0),
                     _ => {
                         // Esquerda, centro e direita; SS_SIMPLE e SS_LEFTNOWORDWRAP não quebram.
                         let mut flags = match kind {
@@ -173,6 +286,10 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
             });
             0
         }
+        // STM_SETICON, GETICON, SETIMAGE e GETIMAGE
+        0x170 => set_image(h, true, w, true),
+        0x172 => set_image(h, w == 1, l as usize, true),
+        0x171 | 0x173 => state().windows.get(&h).map_or(0, |w| w.image.1 as isize),
         wm::NCHITTEST if style(h) & NOTIFY == 0 => -1,
         wm::LBUTTONDOWN if style(h) & NOTIFY != 0 => {
             notify(h, NOTIFY_CLICK);
@@ -181,6 +298,35 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
         wm::GETDLGCODE => 0x100,
         _ => common(h, m, w, l),
     }
+}
+
+/// Troca a imagem de um controle e devolve a anterior. `fit`: ele fica do tamanho dela.
+fn set_image(h: Hwnd, icon: bool, image: usize, fit: bool) -> isize {
+    const KEEP_SIZE: u32 = 0x40 | 0x200 | 0x800;
+    let old = {
+        let mut s = state();
+        let Some(w) = s.windows.get_mut(&h) else { return 0 };
+        core::mem::replace(&mut w.image, (icon, image)).1
+    };
+    if fit
+        && style(h) & KEEP_SIZE == 0
+        && let Some((w, height)) = image_size(icon, image)
+    {
+        window::SetWindowPos(h, 0, 0, 0, w, height, 0x16);
+    }
+    repaint(h);
+    old as isize
+}
+fn image_size(icon: bool, image: usize) -> Option<(i32, i32)> {
+    if icon { icons::size(image) } else { state().bitmap(image).map(|b| (b.view.w, b.view.h)) }
+}
+/// Desenha a imagem de um controle, se houver. `center`: no meio da área.
+fn image(h: Hwnd, dc: usize, r: Rect, off: bool, center: bool) -> bool {
+    let (icon, image) = state().windows.get(&h).map_or((false, 0), |w| w.image);
+    let Some((w, height)) = image_size(icon, image) else { return false };
+    let (x, y) = if center { (r.l + (r.w() - w) / 2, r.t + (r.h() - height) / 2) } else { (r.l, r.t) };
+    let kind = if icon { 3 } else { 4 } | if off { 0x20 } else { 0 };
+    draw::DrawStateW(dc, 0, 0, image as isize, 0, x, y, 0, 0, kind) != 0
 }
 
 /// Tipos de botão, no estilo.
@@ -196,6 +342,13 @@ mod bs {
     pub const OWNER_DRAW: u32 = 0xb;
 }
 
+/// Um visto, em traços de dois pontos.
+pub fn tick(dc: usize, x: i32, y: i32, ink: u32) {
+    for (dx, dy) in [(2, 5), (3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4), (10, 3)] {
+        color(dc, &Rect::sized(x + dx, y + dy, 1, 2), ink);
+    }
+}
+
 fn draw_button(h: Hwnd) {
     let style = style(h);
     let kind = style & 0xf;
@@ -208,7 +361,8 @@ fn draw_button(h: Hwnd) {
             draw_item(h, dc, r, b.pressed, focused, disabled);
             return;
         }
-        let is_push = !matches!(kind, 2..=7 | 9);
+        // BS_PUSHLIKE: um botão que fica apertado enquanto marcado.
+        let is_push = !matches!(kind, 2..=7 | 9) || style & 0x1000 != 0;
         let brush = background(h, dc, if is_push { wm::CTLCOLORBTN } else { wm::CTLCOLORSTATIC });
         if kind != bs::GROUP {
             fill(dc, &r, brush);
@@ -219,9 +373,11 @@ fn draw_button(h: Hwnd) {
         }
         if is_push {
             let blue = kind == bs::DEFAULT || focused;
-            color(dc, &r, if b.pressed { 0xcc_e4f7 } else { 0xe1_e1e1 });
+            color(dc, &r, if b.pressed || b.checked == 1 { 0xcc_e4f7 } else { 0xe1_e1e1 });
             outline(dc, &r, if blue && !disabled { 0x00_78d7 } else { 0xad_adad });
-            write(dc, &text, r, 0x25);
+            if !image(h, dc, r, disabled, true) {
+                write(dc, &text, r, if style & 0x2000 != 0 { 0x11 } else { 0x25 });
+            }
             if focused {
                 // SAFETY: variável local.
                 unsafe { draw::DrawFocusRect(dc, &r.shrink(3)) };
@@ -232,7 +388,7 @@ fn draw_button(h: Hwnd) {
         if kind == bs::GROUP {
             outline(dc, &Rect { t: r.t + line / 2, ..r }, 0xdc_dcdc);
             if !text.is_empty() {
-                let at = Rect::sized(r.l + 8, r.t, letter * (text.len() as i32 + 1), line).meet(&r);
+                let at = Rect::sized(r.l + 8, r.t, text::measure(dc, &text) + letter, line).meet(&r);
                 fill(dc, &at, brush);
                 write(dc, &text, Rect { l: at.l + letter / 2, ..at }, 0x20);
             }
@@ -242,26 +398,13 @@ fn draw_button(h: Hwnd) {
         let mark = Rect::sized(r.l, r.t + (r.h() - side) / 2, side, side);
         let round = matches!(kind, bs::RADIO | bs::AUTO_RADIO);
         if round {
-            let (pen, white) = (gdi::CreatePen(0, 1, 0x0033_3333), gdi::GetSysColorBrush(5));
-            let old = (gdi::SelectObject(dc, pen), gdi::SelectObject(dc, white));
-            draw::Ellipse(dc, mark.l, mark.t, mark.r, mark.b);
-            if b.checked != 0 {
-                gdi::SelectObject(dc, gdi::GetStockObject(4));
-                let i = mark.shrink(3);
-                draw::Ellipse(dc, i.l, i.t, i.r, i.b);
-            }
-            gdi::SelectObject(dc, old.0);
-            gdi::SelectObject(dc, old.1);
-            gdi::DeleteObject(pen);
+            circle(dc, &mark, b.checked != 0);
         } else {
             color(dc, &mark, if b.pressed { 0xcc_e4f7 } else { 0xff_ffff });
             outline(dc, &mark, 0x33_3333);
             match b.checked {
                 1 => {
-                    // Um visto, em traços de dois pontos.
-                    for (x, y) in [(2, 5), (3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4), (10, 3)] {
-                        color(dc, &Rect::sized(mark.l + x, mark.t + y, 1, 2), 0);
-                    }
+                    tick(dc, mark.l, mark.t, 0);
                 }
                 2 => color(dc, &mark.shrink(3), 0x33_3333),
                 _ => {}
@@ -270,7 +413,7 @@ fn draw_button(h: Hwnd) {
         let at = Rect { l: mark.r + 5, ..r };
         write(dc, &text, at, 0x24);
         if focused {
-            let wide = letter * text.len() as i32 + 2;
+            let wide = text::measure(dc, &text) + 2;
             let around = Rect::sized(at.l - 1, r.t + (r.h() - line) / 2 - 1, wide, line + 2).meet(&r);
             // SAFETY: variável local.
             unsafe { draw::DrawFocusRect(dc, &around) };
@@ -280,22 +423,10 @@ fn draw_button(h: Hwnd) {
 
 /// WM_DRAWITEM: a janela que contém o botão o desenha.
 fn draw_item(h: Hwnd, dc: usize, r: Rect, pressed: bool, focused: bool, disabled: bool) {
-    #[repr(C)]
-    struct Item {
-        kind: u32,
-        id: u32,
-        item: u32,
-        action: u32,
-        state: u32,
-        window: Hwnd,
-        dc: usize,
-        area: Rect,
-        data: usize,
-    }
     let id = state().windows.get(&h).map_or(0, |w| w.id);
     let state = u32::from(pressed) | u32::from(disabled) << 2 | u32::from(focused) << 4;
-    let item = Item { kind: 4, id: id as u32, item: 0, action: 1, state, window: h, dc, area: r, data: 0 };
-    send::send(window::GetParent(h), 0x2b, id, &raw const item as isize);
+    let item = menu::Drawn { kind: 4, id: id as u32, item: 0, action: 1, state, window: h, dc, area: r, data: 0 };
+    send::send(window::GetParent(h), wm::DRAWITEM, id, &raw const item as isize);
 }
 
 /// Aplica um clique ao estado do botão e avisa.
@@ -397,6 +528,8 @@ extern "system" fn button(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
             bs::GROUP => 0x100,
             _ => 0x2000,
         },
+        0xf7 => set_image(h, w == 1, l as usize, false),
+        0xf6 => state().windows.get(&h).map_or(0, |w| w.image.1 as isize),
         GET_CHECK => button_mut(h, |b| b.checked).unwrap_or(0) as isize,
         SET_CHECK => {
             let most = if matches!(kind, bs::THREE_STATE | bs::AUTO_THREE) { 2 } else { 1 };

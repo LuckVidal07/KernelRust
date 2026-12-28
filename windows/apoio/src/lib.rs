@@ -7,6 +7,7 @@
 pub mod args;
 pub mod date;
 pub mod lock;
+pub mod printf;
 pub mod seh;
 
 use core::arch::{asm, naked_asm};

@@ -44,19 +44,34 @@ constant! {
     FindVolumeClose(u64) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstChangeNotificationW(usize, i32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     WriteConsoleInputW(u64, usize, u32, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateHardLinkA(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateSymbolicLinkA(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     CreateHardLinkW(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     CreateSymbolicLinkW(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     ReadDirectoryChangesW(u64, usize, u32, i32, u32, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     GetLogicalProcessorInformationEx(u32, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    GlobalMemoryStatusEx(usize) -> i32 = fail(error::NOT_SUPPORTED);
     K32GetProcessMemoryInfo(u64, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateToolhelp32Snapshot(u32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
+    Module32FirstW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    Module32NextW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    AttachConsole(u32) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstVolumeW(usize, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
+    // Os arquivos só têm o conteúdo principal.
+    FindFirstStreamW(usize, u32, usize, u32) -> u64 = { fail(38); u64::MAX };
+    FindNextStreamW(u64, usize) -> i32 = fail(38);
+    GetProcessIoCounters(u64, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    Wow64DisableWow64FsRedirection(usize) -> i32 = fail(1);
+    Wow64RevertWow64FsRedirection(usize) -> i32 = fail(1);
     CreateThreadpoolWork(usize, usize, usize) -> usize = fail(error::NOT_SUPPORTED) as usize;
 }
 // Respostas fixas, verdadeiras neste sistema.
 constant! {
     GetActiveProcessorGroupCount() -> u16 = 1;
     GetLargePageMinimum() -> usize = 0;
+    // Os textos de 8 bits são sempre UTF-8.
+    SetFileApisToOEM() -> () = ();
+    SetFileApisToANSI() -> () = ();
+    SetThreadLocale(u32) -> i32 = TRUE;
     GetVersion() -> u32 = VERSION.0 | VERSION.1 << 8 | u32::from(VERSION.2) << 16;
     GetPriorityClass(u64) -> u32 = 0x20;
     SetPriorityClass(u64, u32) -> i32 = TRUE;
@@ -606,4 +621,227 @@ pub extern "system" fn GlobalUnlock(_: *mut u8) -> i32 {
 pub extern "system" fn DebugBreak() {
     // SAFETY: gera a exceção de ponto de parada, como no Windows.
     unsafe { core::arch::asm!("int3") }
+}
+/// Os blocos nunca se movem: o handle é o próprio endereço.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalSize(p: *mut u8) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: idem.
+    match unsafe { memory::HeapSize(memory::GetProcessHeap(), 0, p) } {
+        usize::MAX => 0,
+        n => n,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalReAlloc(p: *mut u8, size: usize, flags: u32) -> *mut u8 {
+    const MODIFY: u32 = 0x80;
+    if flags & MODIFY != 0 {
+        return p;
+    }
+    // SAFETY: idem. GMEM_ZEROINIT (0x40) vira HEAP_ZERO_MEMORY (8).
+    unsafe { memory::HeapReAlloc(memory::GetProcessHeap(), if flags & 0x40 != 0 { 8 } else { 0 }, p, size) }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GlobalHandle(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GlobalFlags(_: *mut u8) -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalLock(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalUnlock(_: *mut u8) -> i32 {
+    FALSE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalHandle(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalFlags(_: *mut u8) -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LocalSize(p: *mut u8) -> usize {
+    // SAFETY: idem.
+    unsafe { GlobalSize(p) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LocalReAlloc(p: *mut u8, size: usize, flags: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { GlobalReAlloc(p, size, flags) }
+}
+
+// ---- conferência de ponteiros, que o próprio Windows desaconselha ----
+
+/// Se a faixa toda está em páginas com uma destas permissões.
+fn allows(at: usize, len: usize, permissions: u32) -> bool {
+    let Some(end) = at.checked_add(len) else { return false };
+    let mut p = at;
+    while p < end {
+        let mut info = [0u64; 6];
+        // SAFETY: área local com o tamanho informado.
+        if unsafe { memory::VirtualQuery(p, info.as_mut_ptr().cast(), 48) } == 0 {
+            return false;
+        }
+        const COMMITTED: u32 = 0x1000;
+        const GUARD: u32 = 0x100;
+        let (state, protect) = (info[4] as u32, (info[4] >> 32) as u32);
+        if state != COMMITTED || protect & GUARD != 0 || protect & permissions == 0 {
+            return false;
+        }
+        p = info[0] as usize + info[3] as usize;
+    }
+    true
+}
+const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadReadPtr(p: usize, len: usize) -> i32 {
+    (len > 0 && !allows(p, len, READABLE)).into()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadWritePtr(p: usize, len: usize) -> i32 {
+    (len > 0 && !allows(p, len, WRITABLE)).into()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadCodePtr(p: usize) -> i32 {
+    (!allows(p, 1, READABLE)).into()
+}
+/// Confere só o começo: o resto do texto costuma estar na mesma página.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadStringPtrA(p: usize, max: usize) -> i32 {
+    IsBadReadPtr(p, max.min(1))
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadStringPtrW(p: usize, max: usize) -> i32 {
+    IsBadReadPtr(p, max.min(1) * 2)
+}
+
+// ---- DLLs que só são carregadas na primeira chamada ----
+
+/// ImgDelayDescr: marcas e, relativos à imagem que pede, o nome da DLL, o lugar do handle
+/// dela, a tabela de endereços e a de nomes.
+#[repr(C)]
+pub struct Delayed {
+    flags: u32,
+    dll: u32,
+    module: u32,
+    addresses: u32,
+    names: u32,
+}
+type Hook = extern "system" fn(u32, *const u8) -> usize;
+/// Acha a função de uma importação adiada e a guarda para as próximas chamadas.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ResolveDelayLoadedAPI(
+    base: *mut u8,
+    what: *const Delayed,
+    _: usize,
+    system_hook: Option<Hook>,
+    slot: *mut usize,
+    _: u32,
+) -> usize {
+    // SAFETY: contrato da função: a tabela é da imagem em `base`.
+    unsafe {
+        let d = &*what;
+        let name = base.add(d.dll as usize);
+        let handle = base.add(d.module as usize).cast::<usize>();
+        if handle.read() == 0 {
+            handle.write(module::LoadLibraryA(name));
+        }
+        let i = slot.offset_from(base.add(d.addresses as usize).cast()) as usize;
+        let entry = base.add(d.names as usize).cast::<u64>().add(i).read();
+        let function = if entry >> 63 != 0 {
+            core::ptr::without_provenance(usize::from(entry as u16))
+        } else {
+            base.add(entry as usize + 2).cast_const()
+        };
+        let found = if handle.read() == 0 { 0 } else { module::GetProcAddress(handle.read(), function) };
+        match (found, system_hook) {
+            (0, Some(hook)) => hook(name.addr() as u32, function),
+            (0, None) => 0,
+            (f, _) => {
+                slot.write(f);
+                f
+            }
+        }
+    }
+}
+const SELF: u64 = u64::MAX;
+/// Só a memória do próprio programa pode ser lida ou escrita por aqui.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ReadProcessMemory(p: u64, from: usize, to: usize, len: usize, done: *mut usize) -> i32 {
+    if p != SELF || IsBadReadPtr(from, len) != 0 {
+        return fail(if p == SELF { 299 } else { error::ACCESS_DENIED });
+    }
+    // SAFETY: a origem foi conferida, e o destino é contrato da função.
+    unsafe {
+        core::ptr::copy(from as *const u8, to as *mut u8, len);
+        if !done.is_null() {
+            done.write(len);
+        }
+    }
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WriteProcessMemory(p: u64, to: usize, from: usize, len: usize, done: *mut usize) -> i32 {
+    if p != SELF || IsBadWritePtr(to, len) != 0 {
+        return fail(if p == SELF { 299 } else { error::ACCESS_DENIED });
+    }
+    // SAFETY: idem, ao contrário.
+    unsafe { ReadProcessMemory(p, from, to, len, done) }
+}
+/// O que substitui uma função que não existe: a exceção que o Windows usa.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DelayLoadFailureHook(_: *const u8, _: *const u8) -> usize {
+    extern "system" fn absent() -> usize {
+        fail(error::PROC_NOT_FOUND);
+        0
+    }
+    absent as *const () as usize
+}
+
+/// MEMORYSTATUSEX, com a memória do computador e os endereços do processo.
+#[repr(C)]
+pub struct MemoryStatus {
+    size: u32,
+    load: u32,
+    total: u64,
+    free: u64,
+    page_total: u64,
+    page_free: u64,
+    virtual_total: u64,
+    virtual_free: u64,
+    extended: u64,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> i32 {
+    const ADDRESSES: u64 = 0x7fff_fffe_0000;
+    let mut ram = [0; 2];
+    // SAFETY: contrato da função; o resto são áreas locais.
+    let Some(out) = (unsafe { out.as_mut() }).filter(|o| o.size as usize == size_of::<MemoryStatus>()) else {
+        return fail(error::INVALID_PARAMETER);
+    };
+    // SAFETY: idem.
+    unsafe { nt::FusaoRam(&mut ram) };
+    let [total, free] = ram;
+    // Não há memória em disco: o limite é o da memória do computador.
+    *out = MemoryStatus {
+        size: out.size,
+        load: (total.saturating_sub(free) * 100 / total.max(1)) as u32,
+        total,
+        free,
+        page_total: total,
+        page_free: free,
+        virtual_total: ADDRESSES,
+        virtual_free: ADDRESSES,
+        extended: 0,
+    };
+    1
 }

@@ -12,21 +12,28 @@
 
 extern crate alloc;
 
+mod adapter;
 mod bitmap;
 mod class;
+mod common;
 mod controls;
 mod default;
 mod dialog;
 mod draw;
 mod edit;
+mod fonts;
 mod gdi;
+mod icons;
 mod input;
 mod kernel;
+mod lists;
+mod menu;
 mod misc;
 mod paint;
 mod queue;
 mod region;
 mod screen;
+mod scroll;
 mod send;
 mod text;
 mod types;
@@ -94,7 +101,9 @@ pub struct State {
     pub queues: BTreeMap<u32, queue::Queue>,
     pub objects: BTreeMap<usize, gdi::Object>,
     pub text: text::Cache,
+    pub fonts: fonts::Fonts,
     pub misc: misc::Misc,
+    pub menus: menu::Menus,
     /// Contador de onde saem os handles.
     pub last: usize,
 }
@@ -107,7 +116,9 @@ static STATE: Global<State> = Global::new(State {
     queues: BTreeMap::new(),
     objects: BTreeMap::new(),
     text: text::Cache::new(),
+    fonts: fonts::Fonts::new(),
     misc: misc::Misc::new(),
+    menus: menu::Menus::new(),
     last: 0,
 });
 static BUSY: Global<bool> = Global::new(false);

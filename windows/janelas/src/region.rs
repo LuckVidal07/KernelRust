@@ -67,6 +67,10 @@ impl Region {
             _ => 3,
         }
     }
+    /// Trechos de uma linha cada, que não se cruzam.
+    pub fn from_rows(rows: Vec<Rect>) -> Self {
+        Self(rows)
+    }
     /// Um círculo achatado, linha por linha.
     pub fn ellipse(r: Rect) -> Self {
         Self((r.t..r.b).filter_map(|y| ellipse_row(&r, y).map(|(l, x)| Rect { l, r: x, t: y, b: y + 1 })).collect())

@@ -6,7 +6,7 @@
 use crate::arch::{cores, input, timer};
 use crate::mm::space::AddressSpace;
 use crate::sync::Mutex;
-use crate::{console, process};
+use crate::{area, console, process};
 use abi::Memory;
 use abi::window::{Rect, WindowError};
 use alloc::vec::Vec;
@@ -65,6 +65,51 @@ pub fn with<R>(f: impl FnOnce(&mut Desktop) -> Res<R>) -> Res<R> {
     result
 }
 
+/// Põe ou tira a barra de tarefas. `false` se não há tela.
+pub fn set_bar(on: bool) -> bool {
+    console::reserve(if on { desktop::BAR as u32 } else { 0 });
+    with(|d| {
+        if on {
+            d.start_bar()
+        } else {
+            d.stop_bar()
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+/// Há alguma janela de programa à vista?
+pub fn any() -> bool {
+    with(|d| Ok(d.any())).unwrap_or(false)
+}
+
+pub fn notice_open() -> bool {
+    with(|d| Ok(d.notice_open())).unwrap_or(false)
+}
+
+pub fn close_notice() {
+    let _ = with(|d| {
+        d.close_notice();
+        Ok(())
+    });
+}
+
+/// A próxima janela deste processo recebe o teclado.
+pub fn expect(pid: u32) {
+    let _ = with(|d| {
+        d.expect(pid);
+        Ok(())
+    });
+}
+
+pub fn show_console() {
+    let _ = with(|d| {
+        d.show_console();
+        Ok(())
+    });
+}
+
 /// Uma thread vai terminar.
 pub fn end_thread(thread: u32) {
     let _ = with(|d| {
@@ -96,6 +141,7 @@ pub fn present(space: &mut AddressSpace, pid: u32, window: u32, area: Rect, from
 
 /// Entrega teclas e cliques e refaz o que mudou na tela. Chamada só pela tarefa 0.
 pub fn update() {
+    area::update();
     WAITING.store(false, Ordering::Relaxed);
     let _ = with(|d| {
         while let Some(event) = input::next_event() {
@@ -162,6 +208,15 @@ pub fn point(x: i32, y: i32, buttons: u8) {
         Ok(())
     });
     update();
+}
+
+pub fn menu_open() -> bool {
+    with(|d| Ok(d.menu_open())).unwrap_or(false)
+}
+
+/// A janela em uso tem este título?
+pub fn title_seen(title: &str) -> bool {
+    with(|d| Ok(d.focused_title() == Some(title))).unwrap_or(false)
 }
 
 pub fn count() -> usize {

@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod bar;
 mod canvas;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use abi::window::{Change, Desk, Event, Info, Options, Pointer, Show, WindowError
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use bar::{BAR, Entry, Request, Spot};
 pub use canvas::{Canvas, LETTER};
 
 type Res<T> = Result<T, WindowError>;
@@ -59,7 +61,7 @@ pub struct Owner {
     pub thread: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Client,
     Title,
@@ -68,6 +70,8 @@ enum Part {
     Close,
     /// Bordas presas ao mouse: esquerda, cima, direita e baixo.
     Edge([bool; 4]),
+    /// Algo do próprio sistema, com zero no lugar da janela.
+    System(Spot),
 }
 
 struct Window {
@@ -81,6 +85,8 @@ struct Window {
     frame: bool,
     resizable: bool,
     above: bool,
+    /// Não recebe o teclado: menus e listas abertas.
+    passive: bool,
     show: Show,
     /// Como estava antes de ser minimizada.
     previous: Show,
@@ -121,6 +127,8 @@ enum Grab {
     Button(u32, Part),
     /// Um clique fora das janelas.
     Desk,
+    /// A régua do volume.
+    Volume,
 }
 
 /// O que a camada de cima precisa fazer depois de uma tecla.
@@ -150,6 +158,9 @@ pub struct Desktop {
     modifiers: u8,
     /// Teclas apertadas entregues à janela com o teclado.
     held: Vec<u16>,
+    bar: Option<bar::Bar>,
+    /// Processo que quem usa acabou de abrir: a primeira janela dele recebe o teclado.
+    expected: Option<u32>,
 }
 
 impl Desktop {
@@ -169,6 +180,8 @@ impl Desktop {
             grab: None,
             modifiers: 0,
             held: Vec::new(),
+            bar: None,
+            expected: None,
         }
     }
 
@@ -176,9 +189,19 @@ impl Desktop {
         (self.screen.w, self.screen.h)
     }
 
-    /// Há alguma janela à vista? Sem nenhuma, a tela é toda do console.
+    /// Há algo além do console na tela?
     pub fn visible(&self) -> bool {
+        self.bar.is_some() || self.any()
+    }
+
+    /// Há alguma janela à vista?
+    pub fn any(&self) -> bool {
         self.windows.iter().any(|w| w.show != Show::Hidden)
+    }
+
+    /// Título da janela com o teclado.
+    pub fn focused_title(&self) -> Option<&str> {
+        self.window(self.focus?).map(|w| w.title.as_str())
     }
 
     pub fn count(&self) -> usize {
@@ -205,7 +228,7 @@ impl Desktop {
         // Um pedaço da barra de título fica sempre ao alcance do mouse.
         let x = r.x.clamp(80 - w, self.screen.w - 40);
         let top = if frame { TITLE } else { -h + 1 };
-        Rect::new(x, r.y.clamp(top, (self.screen.h - 1).max(top)), w, h)
+        Rect::new(x, r.y.clamp(top, (self.work().h - 1).max(top)), w, h)
     }
 
     fn room(&self, process: u32, except: u32, r: &Rect) -> Res<usize> {
@@ -242,6 +265,7 @@ impl Desktop {
             frame: o.frame,
             resizable: o.resizable,
             above: o.above,
+            passive: o.passive,
             show: Show::Hidden,
             previous: Show::Normal,
             pointer: Pointer::Arrow,
@@ -262,6 +286,7 @@ impl Desktop {
 
     fn remove(&mut self, i: usize) {
         self.dirty_window(i);
+        self.dirty_bar();
         let w = self.windows.remove(i);
         if let Some(q) = self.queues.get_mut(&w.owner.thread) {
             // Os recados do próprio programa continuam.
@@ -316,6 +341,7 @@ impl Desktop {
             }
             Change::Title(t) => {
                 self.windows[i].title = cut(t);
+                self.dirty_bar();
                 self.dirty_window(i);
             }
             Change::Show(show, activate) => self.show(id, show, activate)?,
@@ -357,7 +383,16 @@ impl Desktop {
         // As teclas apertadas em outro programa não são da conta deste.
         let modifiers = if focus != 0 { self.modifiers } else { 0 };
         let (x, y) = self.at;
-        Desk { width: self.screen.w, height: self.screen.h, x, y, buttons: self.buttons, modifiers, focus }
+        Desk {
+            width: self.screen.w,
+            height: self.screen.h,
+            x,
+            y,
+            buttons: self.buttons,
+            modifiers,
+            focus,
+            work: self.work().h,
+        }
     }
 
     /// Recebe pontos novos. `row` preenche cada linha: recebe o número dela em `area` e onde
@@ -500,7 +535,7 @@ impl Desktop {
                 if old != Show::Minimized {
                     self.windows[i].restored = self.windows[i].area;
                 }
-                let s = self.screen;
+                let s = if framed { self.work() } else { self.screen };
                 let full = if framed { Rect::new(BORDER, TITLE, s.w - 2 * BORDER, s.h - TITLE - BORDER) } else { s };
                 self.place(i, full)?;
             } else if show == Show::Normal && matches!(old, Show::Maximized | Show::Minimized) {
@@ -510,6 +545,7 @@ impl Desktop {
             self.windows[i].show = show;
             self.dirty_window(i);
             self.dirty_chips();
+            self.dirty_bar();
             self.push(id, Event::Show(show));
         }
         if !self.windows[i].on_screen() {
@@ -525,12 +561,20 @@ impl Desktop {
 
     // ---- teclado ----
 
-    /// Um programa pede o teclado. Só o recebe do console ou de outra janela sua: um que
-    /// está em segundo plano não pode capturar o que se digita em outro.
+    /// Quem usa abriu este processo agora. A espera pela janela dele acaba se a pessoa
+    /// continuar o que estava fazendo.
+    pub fn expect(&mut self, process: u32) {
+        self.expected = Some(process);
+    }
+
+    /// Um programa pede o teclado. Só o recebe do console, de outra janela sua ou logo
+    /// depois de ser aberto: um que está em segundo plano não pode capturar o que se digita
+    /// em outro.
     fn request_focus(&mut self, id: u32) {
         let Some(process) = self.window(id).map(|w| w.owner.process) else { return };
         let allowed = self.focus.and_then(|f| self.window(f)).is_none_or(|w| w.owner.process == process);
-        if allowed {
+        if allowed || self.expected == Some(process) {
+            self.expected = None;
             self.set_focus(Some(id));
         }
     }
@@ -539,15 +583,11 @@ impl Desktop {
         if self.focus == id {
             return;
         }
+        // Quem perde o teclado não fica com uma tecla presa.
+        self.release_keys();
         if let Some(old) = self.focus {
-            // Quem perde o teclado não fica com uma tecla presa.
-            for code in core::mem::take(&mut self.held) {
-                let modifiers = self.modifiers;
-                self.push(old, Event::Key { code, down: false, repeat: false, ch: None, modifiers });
-            }
             self.push(old, Event::Focus(false));
         }
-        self.held.clear();
         let old = core::mem::replace(&mut self.focus, id);
         if let Some(new) = id {
             self.push(new, Event::Focus(true));
@@ -555,9 +595,23 @@ impl Desktop {
         for i in [old, id].into_iter().flatten().filter_map(|w| self.find(w)).collect::<Vec<_>>() {
             self.dirty_window(i);
         }
+        self.dirty_bar();
+    }
+
+    /// Solta, para a janela com o teclado, as teclas que ela viu serem apertadas.
+    fn release_keys(&mut self) {
+        let modifiers = self.modifiers;
+        for code in core::mem::take(&mut self.held) {
+            if let Some(id) = self.focus {
+                self.push(id, Event::Key { code, down: false, repeat: false, ch: None, modifiers });
+            }
+        }
     }
 
     pub fn key(&mut self, code: u16, down: bool, ch: Option<char>) -> Key {
+        if down {
+            self.expected = None;
+        }
         let bit = match code & !EXTENDED {
             0x2a | 0x36 if code < EXTENDED => modifiers::SHIFT,
             0x1d => modifiers::CONTROL,
@@ -581,6 +635,9 @@ impl Desktop {
                 _ => {}
             }
         }
+        if self.bar_key(code, down, ch) {
+            return Key::Done;
+        }
         let Some(id) = self.focus else { return Key::Console };
         let held = self.held.iter().position(|&c| c == code);
         match (down, held) {
@@ -598,7 +655,7 @@ impl Desktop {
     /// Alt+Tab: percorre as janelas e o console, da menos recente para a mais recente.
     fn next_window(&mut self) {
         let mut order: Vec<Option<u32>> =
-            self.windows.iter().filter(|w| w.show != Show::Hidden).map(|w| Some(w.id)).collect();
+            self.windows.iter().filter(|w| w.show != Show::Hidden && !w.passive).map(|w| Some(w.id)).collect();
         order.sort_by_key(|&id| id);
         order.insert(0, None);
         let now = order.iter().position(|&o| o == self.focus).unwrap_or(0);
@@ -627,7 +684,9 @@ impl Desktop {
     /// Janelas minimizadas e o lugar de cada barra.
     fn chips(&self) -> impl Iterator<Item = (usize, Rect)> {
         let right = self.screen.w - CHIP - 8;
-        let hidden = self.windows.iter().enumerate().filter(|w| w.1.show == Show::Minimized);
+        // Com a barra de tarefas, é nela que ficam.
+        let none = self.bar.is_some();
+        let hidden = self.windows.iter().enumerate().filter(move |w| w.1.show == Show::Minimized && !none);
         // A ordem de criação não muda, para as barras não trocarem de lugar.
         let mut list: Vec<_> = hidden.map(|(i, w)| (w.id, i)).collect();
         list.sort_unstable();
@@ -638,6 +697,9 @@ impl Desktop {
 
     fn hit(&self) -> Option<(u32, Part)> {
         let (x, y) = self.at;
+        if let Some(spot) = self.bar_hit() {
+            return Some((0, Part::System(spot)));
+        }
         if let Some((i, _)) = self.chips().find(|c| c.1.contains(x, y)) {
             return Some((self.windows[i].id, Part::Title));
         }
@@ -673,6 +735,7 @@ impl Desktop {
             Some(Grab::Move(id, ..)) => Some((id, Part::Title)),
             Some(Grab::Resize(id, edges, ..)) => Some((id, Part::Edge(edges))),
             Some(Grab::Desk) => None,
+            Some(Grab::Volume) => Some((0, Part::System(Spot::Volume))),
             Some(Grab::Button(..)) | None => self.hit(),
         };
         if hit != self.hover {
@@ -683,7 +746,9 @@ impl Desktop {
                 self.push(id, Event::Leave);
             }
             for (id, part) in [old, hit].into_iter().flatten() {
-                if !matches!(part, Part::Client)
+                if let Part::System(spot) = part {
+                    self.dirty_spot(spot);
+                } else if !matches!(part, Part::Client)
                     && let Some(i) = self.find(id)
                 {
                     self.dirty_title(i);
@@ -717,7 +782,9 @@ impl Desktop {
         if pressed != 0 && self.grab.is_none() {
             self.press(pressed);
         }
-        self.tell_client(dx, dy, wheel);
+        if !self.wheel_menu(wheel) && !self.wheel_sound(wheel) {
+            self.tell_client(dx, dy, wheel);
+        }
         if now == 0
             && let Some(grab) = self.grab.take()
         {
@@ -738,13 +805,28 @@ impl Desktop {
     }
 
     fn press(&mut self, pressed: u8) {
+        let system = match self.hover {
+            Some((_, Part::System(spot))) => Some(spot),
+            _ => None,
+        };
+        self.expected = None;
+        self.bar_press(system, pressed & buttons::LEFT != 0);
+        if system.is_some() {
+            let slide = system == Some(Spot::Volume) && pressed & buttons::LEFT != 0;
+            self.grab = Some(if slide { Grab::Volume } else { Grab::Desk });
+            return;
+        }
         let Some((id, part)) = self.hover else {
             self.grab = Some(Grab::Desk);
             self.set_focus(None);
             return;
         };
         let minimized = self.window(id).is_some_and(|w| w.show == Show::Minimized);
-        self.activate(Some(id));
+        if self.window(id).is_some_and(|w| w.passive) {
+            self.raise(id);
+        } else {
+            self.activate(Some(id));
+        }
         if minimized {
             self.grab = Some(Grab::Desk);
             return;
@@ -764,6 +846,7 @@ impl Desktop {
     fn drag(&mut self) {
         let (x, y) = self.at;
         let (id, area) = match self.grab {
+            Some(Grab::Volume) => return self.slide(),
             Some(Grab::Move(id, dx, dy)) => {
                 let Some(w) = self.window(id) else { return };
                 (id, Rect { x: x - dx, y: y - dy, ..w.area })
@@ -876,6 +959,7 @@ impl Desktop {
                 let w = &self.windows[i];
                 self.paint_title(&mut c, w, &r, 0);
             }
+            self.paint_bar(&mut c);
             c.pointer(self.shape, self.at.0, self.at.1);
         }
         damage

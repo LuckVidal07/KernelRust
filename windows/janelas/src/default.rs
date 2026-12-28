@@ -3,6 +3,9 @@
 use crate::types::*;
 use crate::*;
 
+/// SC_KEYMENU.
+const KEY_MENU: usize = 0xf100;
+
 fn size_of(h: Hwnd) -> Option<(Rect, u32)> {
     state().windows.get(&h).map(|w| (w.inner, w.style))
 }
@@ -66,6 +69,14 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
             0
         }
         wm::NCACTIVATE | wm::MOUSEACTIVATE => 1,
+        // Um controle pergunta se o programa quer os avisos dele em ANSI (1) ou em UTF-16 (2).
+        wm::NOTIFYFORMAT if l == 3 => {
+            if state().windows.get(&h).is_some_and(|w| w.ansi) {
+                1
+            } else {
+                2
+            }
+        }
         wm::CLOSE => {
             window::DestroyWindow(h);
             0
@@ -76,6 +87,7 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
                 0xf020 => _ = window::ShowWindow(h, 6),
                 0xf030 => _ = window::ShowWindow(h, 3),
                 0xf120 => _ = window::ShowWindow(h, 9),
+                KEY_MENU => menu::from_keyboard(h, char::from_u32(l as u32).filter(|&c| c != '\0')),
                 _ => {}
             }
             0
@@ -102,8 +114,8 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
                 // O programa pode já ter escolhido um controle, ao criar a janela.
                 let chosen = {
                     let mut s = state();
-                    let f = s.mine().focus;
-                    if s.is_inside(f, h) { core::mem::take(&mut s.mine().focus) } else { h }
+                    let f = s.mine().next_focus;
+                    if s.is_inside(f, h) { core::mem::take(&mut s.mine().next_focus) } else { h }
                 };
                 window::SetFocus(chosen);
             }
@@ -115,15 +127,74 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
             let (x, y) = (low(l), high(l));
             if Rect::sized(origin.x, origin.y, inner.w(), inner.h()).contains(x, y) {
                 1
+            } else if let Some(bar) = state().bar_under(h, x, y) {
+                bar
             } else if o.contains(x, y) {
-                18 // HTBORDER
+                let s = state();
+                match s.windows.get(&h).filter(|w| w.parent == 0) {
+                    Some(w) if w.canvas.contains(x, y) => 5, // HTMENU
+                    Some(w) if y < w.canvas.t => 2,          // HTCAPTION
+                    _ => 18,                                 // HTBORDER
+                }
             } else {
                 0
             }
         }
-        wm::NCLBUTTONDOWN if w == 2 => {
-            drag(h);
+        wm::NCLBUTTONDOWN | wm::NCLBUTTONDBLCLK => {
+            let at = Point { x: low(l), y: high(l) };
+            match w {
+                2 if m == wm::NCLBUTTONDOWN => drag(h),
+                5 => menu::from_mouse(h, at),
+                6 => scroll::follow(h, 0, at),
+                7 => scroll::follow(h, 1, at),
+                _ => {}
+            }
             0
+        }
+        // Alt sozinho, ou F10, leva à barra de menus; com uma letra, abre um deles.
+        wm::SYSKEYDOWN => {
+            const F10: u8 = 0x79;
+            let mut s = state();
+            s.misc.alone = l >> 30 & 1 == 0 && w == vk::MENU.into() || s.misc.alone && w == vk::MENU.into();
+            drop(s);
+            if w == F10.into() {
+                let shift = misc::GetKeyState(vk::SHIFT.into()) < 0;
+                if shift {
+                    send::send(h, wm::CONTEXTMENU, h, -1);
+                } else {
+                    send::send(window::GetAncestor(h, 2), wm::SYSCOMMAND, KEY_MENU, 0);
+                }
+            }
+            0
+        }
+        wm::KEYUP | wm::SYSKEYUP => {
+            const MENU_KEY: u8 = 0x5d;
+            let alone = core::mem::take(&mut state().misc.alone);
+            if w == MENU_KEY.into() {
+                send::send(h, wm::CONTEXTMENU, h, -1);
+            } else if w == vk::MENU.into() && alone {
+                send::send(window::GetAncestor(h, 2), wm::SYSCOMMAND, KEY_MENU, 0);
+            }
+            0
+        }
+        wm::SYSCHAR => {
+            if w >= 32 {
+                send::send(window::GetAncestor(h, 2), wm::SYSCOMMAND, KEY_MENU, w as isize);
+            }
+            0
+        }
+        wm::RBUTTONUP => {
+            let o = state().client_origin(h);
+            send::send(h, wm::CONTEXTMENU, h, pack(o.x + low(l), o.y + high(l)));
+            0
+        }
+        wm::NCRBUTTONUP => {
+            send::send(h, wm::CONTEXTMENU, h, l);
+            0
+        }
+        wm::CONTEXTMENU => {
+            let parent = state().windows.get(&h).map_or(0, |w| w.parent);
+            if parent != 0 { send::send(parent, m, w, l) } else { 0 }
         }
         wm::SETCURSOR => {
             if low(l) != 1 {
@@ -187,14 +258,20 @@ fn erase(h: Hwnd, dc: usize) -> isize {
     1
 }
 
-/// Borda de uma janela filha.
+/// Tudo o que fica em volta do conteúdo: borda, menu e barras de rolagem.
 fn border(h: Hwnd) {
-    let Some((outer, inner)) = state().windows.get(&h).map(|w| (w.outer, w.inner)) else { return };
-    let n = inner.l - outer.l;
-    if n <= 0 {
+    let Some((outer, inner, canvas, top)) =
+        state().windows.get(&h).map(|w| (w.outer, w.inner, w.canvas, w.parent == 0))
+    else {
+        return;
+    };
+    if inner == canvas {
         return;
     }
+    let n = if top { 0 } else { inner.l - outer.l };
     let dc = paint::GetWindowDC(h);
+    menu::paint_bar(h, dc);
+    scroll::paint_bars(h, dc);
     let all = Rect::sized(0, 0, outer.w(), outer.h());
     let line = gdi::CreateSolidBrush(0x00a0_a0a0);
     let light = gdi::GetSysColorBrush(5);

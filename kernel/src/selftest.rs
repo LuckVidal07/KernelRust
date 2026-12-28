@@ -4,11 +4,12 @@ use crate::arch::{cpu, input, timer, trap};
 use crate::disk::{self, Shared};
 use crate::gpu::{Client, Error};
 use crate::virtio::CLIENTS;
-use crate::{console, gpu, mm, net, print, println, process, vulkan, windows};
+use crate::{area, console, gpu, mm, net, print, println, process, vulkan, windows};
 use ::sandbox::{Access, Rules, private_name};
 use abi::Life;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,7 +17,7 @@ use base::layout::{BOOT_STACK, PAGE, SCRATCH};
 use base::paging::{NO_EXEC, WRITE};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
-use fs::{Files, FsError};
+use fs::{Files, FsError, OpenOptions};
 
 type Test = (&'static str, fn() -> bool);
 
@@ -47,6 +48,10 @@ const VULKAN_TESTS: &[Test] = &[
     ("programa sem permissão vê um computador sem Vulkan", || run_program("triangulo.exe negado") == Some(0)),
     ("vulkan-1.dll: desenho, contas e esperas", || run_video("triangulo.exe") == Some(0)),
     ("Vulkan desenha em uma janela, que muda de tamanho", vulkan_window),
+    ("DirectX 12: desenho conferido ponto a ponto", || directx("directx.exe")),
+    ("DirectX 12: sombreadores modernos (DXIL)", || directx("directx.exe dxil")),
+    ("DirectX 12 é negado a programa sem permissão", || run_program("directx.exe") == Some(1)),
+    ("DirectX 12 em uma janela", || directx("directx.exe janela 30")),
     ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
     ("um programa não alcança o vídeo de outro", video_isolation),
     ("programa que trava o próprio Vulkan não trava os outros", video_stuck),
@@ -81,6 +86,8 @@ const TESTS: &[Test] = &[
     ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
     ("janelas: mensagens, desenho e controles", || run_program("janela.exe teste") == Some(0)),
     ("janela obedece ao mouse e ao teclado", window),
+    ("menus, listas, fontes e texto em várias linhas", || run_program("controles.exe teste") == Some(0)),
+    ("registro do Windows, também entre processos", || run_program("registro.exe teste") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
@@ -94,19 +101,55 @@ const LIBRARY_TESTS: &[Test] = &[
     ("programas dinâmicos devolvem toda a memória", library_leaks),
 ];
 
+/// Só na máquina virtual, que grava o que toca: num PC de verdade as notas incomodariam.
+const SOUND_TESTS: &[Test] =
+    &[("som de programas Windows, por todos os caminhos", || run_program("som.exe teste") == Some(0))];
+const SILENT_TESTS: &[Test] = &[("programa vê um computador sem som", || run_program("som.exe nenhum") == Some(0))];
+
+/// Só com a biblioteca de controles do Wine no disco.
+const CONTROL_TESTS: &[Test] = &[
+    ("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0)),
+    ("programa de outra pasta acha as DLLs do Wine", elsewhere),
+    ("barra de tarefas: abre programas, e o gerenciador muda arquivos", desktop),
+];
+
 /// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
 /// `complete` isso conta como falha.
 pub fn run(complete: bool) -> bool {
+    // Os testes de janelas contam com a tela só para eles.
+    let bar = area::set(false);
+    windows::update();
+    let ok = run_all(complete);
+    area::set(bar);
+    ok
+}
+
+fn run_all(complete: bool) -> bool {
     crate::sandbox::QUIET.store(true, Ordering::Relaxed);
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
     let libraries = Shared.stat("/lib64/ld-linux-x86-64.so.2").is_ok();
     let library_tests = if libraries { LIBRARY_TESTS } else { &[] };
+    let controls = Shared.stat("/windows/system32/comctl32.dll").is_ok();
+    let control_tests = if controls { CONTROL_TESTS } else { &[] };
     let screen_tests = if gpu::present() { SCREEN_TESTS } else { &[] };
     let vulkan_tests = if gpu::has_vulkan() { VULKAN_TESTS } else { &[] };
     let network_tests = if complete && net::linked() { NETWORK_TESTS } else { &[] };
+    let sound_tests = match crate::sound::present() {
+        true if complete => SOUND_TESTS,
+        true => &[],
+        false => SILENT_TESTS,
+    };
     let tests = || {
-        TESTS.iter().chain(disk_tests).chain(library_tests).chain(screen_tests).chain(vulkan_tests).chain(network_tests)
+        TESTS
+            .iter()
+            .chain(disk_tests)
+            .chain(library_tests)
+            .chain(control_tests)
+            .chain(screen_tests)
+            .chain(vulkan_tests)
+            .chain(network_tests)
+            .chain(sound_tests)
     };
     let mut passed = 0;
     for (name, test) in tests() {
@@ -254,10 +297,20 @@ fn run_video(line: &str) -> Option<i32> {
     spawn_video(line).and_then(|life| finish(&life))
 }
 
+/// As bibliotecas do DirectX vêm do Wine, e o disco pode ter sido feito sem elas.
+fn directx(line: &str) -> bool {
+    if Shared.stat("/windows/system32/d3d12.dll").is_err() {
+        println!("         sem as bibliotecas do DirectX no disco");
+        return true;
+    }
+    run_video(line) == Some(0)
+}
+
 fn spawn_video(line: &str) -> Option<Arc<Life>> {
     let mut rules = Rules::default();
     rules.allow_video("/windows/system32/video.exe");
     rules.allow_video("/windows/system32/triangulo.exe");
+    rules.allow_video("/windows/system32/directx.exe");
     process::spawn(line, "/", &rules).ok()
 }
 
@@ -369,6 +422,61 @@ fn window() -> bool {
         crate::log!("janela: {shown} {drawn} {moved} {closed}");
     }
     shown && drawn && moved && closed
+}
+
+/// Usa a barra, o menu e o gerenciador de arquivos como uma pessoa usaria.
+fn desktop() -> bool {
+    const CLICK: &str = "/documentos/teste-da-barra";
+    const TYPED: &str = "/documentos/teste-da-barra/abc";
+    let Some(height) = console::screen_size().map(|s| s.1 as i32) else { return true };
+    let tap = |codes: &[u16]| codes.iter().for_each(|&c| press(&[(c, true), (c, false)]));
+    let click = |x, y| (0..3).for_each(|i| windows::point(x, y, i % 2));
+    let gone = || until(|| windows::count() == 0 && process::running().is_empty());
+    let clean = || {
+        let _ = Shared.remove_dir(TYPED);
+        let _ = Shared.remove_dir(CLICK);
+    };
+    clean();
+    if Shared.create_dir(CLICK).is_err() {
+        return false;
+    }
+    area::set(true);
+    windows::update();
+    // O botão da barra abre o menu, e o que se digita escolhe o programa.
+    click(40, height - 18);
+    let menu = until(windows::menu_open);
+    tap(&[0x24, 0x1e, 0x31, 0x12, 0x26, 0x1e, 0x1c]); // janelaEnter
+    let opened = until(|| windows::count() == 1);
+    press(&ALT_F4);
+    let closed = gone();
+    // O gerenciador recebe o teclado ao abrir: Ctrl+Shift+N cria uma pasta, e o nome vem depois.
+    let ordered = area::order(format!("gerente.exe C:{}", CLICK.replace('/', "\\")), "/".into()).is_ok();
+    let ready = until(|| windows::title_seen("teste-da-barra - Arquivos"));
+    press(&[(0x1d, true), (0x2a, true), (0x31, true), (0x31, false), (0x2a, false), (0x1d, false)]);
+    let made = until(|| list_len(CLICK) == 1);
+    process::pause(timer::HZ / 2, || false);
+    tap(&[0x1e, 0x30, 0x2e, 0x1c]); // abcEnter
+    let named = until(|| Shared.stat(TYPED).is_ok());
+    press(&ALT_F4);
+    let left = gone();
+    area::set(false);
+    windows::update();
+    clean();
+    let steps = [menu, opened, closed, ordered, ready, made, named, left];
+    let ok = !steps.contains(&false) && !windows::active();
+    if !ok {
+        println!("         barra: {steps:?}");
+    }
+    ok
+}
+
+/// Itens em uma pasta.
+fn list_len(path: &str) -> usize {
+    let Ok(dir) = Shared.open(path, OpenOptions::default()) else { return 0 };
+    let mut position = 0;
+    let n = core::iter::from_fn(|| Shared.next_entry(dir, &mut position).ok().flatten()).count();
+    Shared.close(dir);
+    n
 }
 
 fn thread_exit() -> bool {
@@ -520,11 +628,25 @@ fn vulkan_leaks() -> bool {
             && run_video("video.exe desenhar") == Some(0)
             && run_video("video.exe limites") == Some(0)
             && run_video("triangulo.exe") == Some(0)
+            && directx("directx.exe")
             && gpu::usage() == (0, 0);
         (ok, mm::stats().free_frames, mm::stats().heap_free)
     };
     let first = free();
     first.0 && first == free()
+}
+
+/// O mesmo programa dos controles, mas instalado longe da pasta do sistema.
+fn elsewhere() -> bool {
+    const FOLDER: &str = "/tmp/longe";
+    const PROGRAM: &str = "/tmp/longe/controles.exe";
+    temporary();
+    let _ = Shared.create_dir(FOLDER);
+    let copy = process::programs().find(|p| p.0 == "controles.exe").map_or(&[][..], |p| p.1);
+    let ok =
+        disk::write_file(PROGRAM, copy).is_ok() && run_program(&alloc::format!("{PROGRAM} teste comctl32")) == Some(0);
+    let clean = Shared.remove_file(PROGRAM, true).is_ok() && Shared.remove_dir(FOLDER).is_ok();
+    ok && clean
 }
 
 fn temporary() {

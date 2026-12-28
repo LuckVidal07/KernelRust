@@ -8,6 +8,7 @@
 mod exceptions;
 mod heap;
 mod loader;
+mod text;
 mod threads;
 mod unwind;
 
@@ -45,6 +46,7 @@ calls! {
     NtDelayExecution = DelayExecution(alertable: u8, interval: *const i64);
     NtYieldExecution = YieldExecution();
     NtQuerySystemTime = QuerySystemTime(out: *mut u64);
+    FusaoRam = Ram(out: *mut [u64; 2]);
     NtQueryPerformanceCounter = QueryPerformanceCounter(counter: *mut u64, frequency: *mut u64);
     NtClose = Close(h: u64);
     NtCreateFile = CreateFile(out: *mut u64, access: u32, object: *const [usize; 6], iosb: *mut [u64; 2], size: *const u64, attributes: u32, share: u32, disposition: u32, options: u32, ea: usize, ea_len: u32);
@@ -114,6 +116,7 @@ calls! {
     FusaoSetDispatcher = SetDispatcher(function: usize);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
+    FusaoSound = Sound(op: u32, a: u64, b: u64, c: u64);
     FusaoConsoleSize = ConsoleSize(out: *mut u32);
 }
 

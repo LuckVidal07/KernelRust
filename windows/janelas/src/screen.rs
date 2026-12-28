@@ -17,6 +17,13 @@ pub fn size() -> Rect {
     Rect::sized(0, 0, (v >> 32) as i32, v as i32)
 }
 
+/// A tela sem a barra de tarefas.
+pub fn work() -> Rect {
+    let s = size();
+    let h = kernel::desk().map_or(s.h(), |d| d[7]);
+    Rect::sized(0, 0, s.w(), h)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemMetrics(i: i32) -> i32 {
     let s = size();
@@ -24,7 +31,7 @@ pub extern "system" fn GetSystemMetrics(i: i32) -> i32 {
         0 | 61 | 78 => s.w(),
         1 | 62 | 79 => s.h(),
         16 => s.w() - 2,
-        17 => s.h() - 29,
+        17 => work().h() - 29,
         2 | 3 | 9 | 10 | 20 | 21 => 17,
         4 | 51 => 27,
         5 | 6 | 32 | 33 | 7 | 8 => 1,
@@ -86,7 +93,7 @@ unsafe fn monitor(out: *mut u8, wide: bool) -> i32 {
     // SAFETY: contrato das funções que chamam esta.
     unsafe {
         let room = out.cast::<u32>().read();
-        out.add(4).cast::<[Rect; 2]>().write([s, s]);
+        out.add(4).cast::<[Rect; 2]>().write([s, work()]);
         out.add(36).cast::<u32>().write(1); // MONITORINFOF_PRIMARY
         if wide && room >= 104 {
             let name: Vec<u16> = DEVICE.encode_utf16().collect();
@@ -244,7 +251,7 @@ const ICON_FONT: u32 = 0x1f;
 /// NONCLIENTMETRICS: medidas e cinco fontes. O tamanho vem no primeiro campo, e o de quem foi
 /// feito para versões antigas não tem o último.
 unsafe fn non_client(out: *mut u8, wide: bool) {
-    let font = text::Font::system().describe(wide);
+    let font = state().interface_font().describe(wide);
     let mut m = Vec::new();
     let mut put = |numbers: &[i32], fonts: usize| {
         m.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
@@ -266,10 +273,10 @@ pub unsafe extern "system" fn SystemParametersInfoW(what: u32, _: u32, out: *mut
     // SAFETY: contrato da função: a área serve ao valor pedido.
     unsafe {
         match what {
-            0x30 => out.cast::<Rect>().write(size()), // SPI_GETWORKAREA
+            0x30 => out.cast::<Rect>().write(work()), // SPI_GETWORKAREA
             NONCLIENT_METRICS => non_client(out, true),
             ICON_FONT => {
-                let font = text::Font::system().describe(true);
+                let font = state().interface_font().describe(true);
                 out.copy_from_nonoverlapping(font.as_ptr(), font.len());
             }
             0x68 | 0x6c => out.cast::<u32>().write(3), // linhas por passo da roda
@@ -294,7 +301,7 @@ pub unsafe extern "system" fn SystemParametersInfoA(what: u32, n: u32, out: *mut
             // As fontes têm outro formato na versão ANSI.
             NONCLIENT_METRICS => non_client(out, false),
             ICON_FONT => {
-                let font = text::Font::system().describe(false);
+                let font = state().interface_font().describe(false);
                 out.copy_from_nonoverlapping(font.as_ptr(), font.len());
             }
             _ => return SystemParametersInfoW(what, n, out, flags),
@@ -351,6 +358,20 @@ pub unsafe extern "system" fn DwmGetColorizationColor(color: *mut u32, blend: *m
 }
 constant! {
     SetProcessDpiAwareness(u32) -> u32 = 0;
+    // Os controles só têm um visual.
+    SetWindowTheme(usize, usize, usize) -> u32 = 0;
+    IsThemeActive() -> i32 = 0;
+    IsAppThemed() -> i32 = 0;
+    OpenThemeData(usize, usize) -> usize = 0;
+    CloseThemeData(usize) -> u32 = 0x8007_0006;
+    // Não há OpenGL: quem o procura encontra a DLL, mas nenhum contexto.
+    wglCreateContext(usize) -> usize = 0;
+    wglDeleteContext(usize) -> i32 = 0;
+    wglGetCurrentContext() -> usize = 0;
+    wglGetCurrentDC() -> usize = 0;
+    wglGetProcAddress(usize) -> usize = 0;
+    wglMakeCurrent(usize, usize) -> i32 = 0;
+    wglShareLists(usize, usize) -> i32 = 0;
     DwmFlush() -> u32 = 0;
     DwmSetWindowAttribute(usize, u32, usize, u32) -> u32 = 0;
     DwmGetWindowAttribute(usize, u32, usize, u32) -> u32 = E_INVALIDARG;

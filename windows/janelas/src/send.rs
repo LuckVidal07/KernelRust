@@ -26,8 +26,38 @@ fn carries_text(m: u32) -> bool {
 /// Chama um procedimento convertendo os textos, se ele e quem chama usam codificações
 /// diferentes.
 pub fn convert(proc: usize, to_ansi: bool, from_ansi: bool, h: Hwnd, m: u32, w: usize, l: isize) -> isize {
-    if to_ansi == from_ansi || l == 0 && m != wm::CHAR {
+    if to_ansi == from_ansi || l == 0 && !matches!(m, wm::CHAR | 0x149 | 0x18a) {
         return call(proc, h, m, w, l);
+    }
+    if (0x140..=0x1a2).contains(&m) {
+        let style = controls::style(h);
+        // SAFETY: nestas mensagens de lista, `l` aponta para um texto ou para onde gravá-lo.
+        unsafe {
+            if lists::takes_text(style, m) {
+                return if to_ansi {
+                    call(proc, h, m, w, narrow_ended(apoio::wstr(l as *const u16)).as_ptr() as isize)
+                } else {
+                    call(proc, h, m, w, ended(&widen(l as *const u8)).as_ptr() as isize)
+                };
+            }
+            if let Some(length) = lists::gives_text(style, m) {
+                let n = call(proc, h, length, w, 0).clamp(0, 1 << 20) as usize;
+                return if to_ansi {
+                    let mut text = alloc::vec![0u8; n + 1];
+                    let r = call(proc, h, m, w, text.as_mut_ptr() as isize);
+                    let out = widen(text.as_ptr());
+                    if r < 0 { r } else { copy(&out, l as *mut u16, i32::MAX) as isize }
+                } else {
+                    let mut text = alloc::vec![0u16; n + 1];
+                    let r = call(proc, h, m, w, text.as_mut_ptr() as isize);
+                    let out = narrow(apoio::wstr(text.as_ptr()));
+                    if r < 0 { r } else { copy(&out, l as *mut u8, i32::MAX) as isize }
+                };
+            }
+        }
+        // Quem mede em ANSI precisa de uma área onde o texto caiba em UTF-8.
+        let r = call(proc, h, m, w, l);
+        return if matches!(m, 0x149 | 0x18a) && !to_ansi && r > 0 { r * 3 } else { r };
     }
     // SAFETY: nestas mensagens, `l` aponta para um texto na codificação de quem chama, ou para
     // uma área com `w` caracteres.

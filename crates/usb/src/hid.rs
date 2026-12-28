@@ -21,6 +21,9 @@ const MODIFIERS: [u16; 8] = [0x1d, 0x2a, 0x38, 0xe05b, 0xe01d, 0x36, 0xe038, 0xe
 fn code(usage: u8) -> Option<u16> {
     match usage {
         0x04..=0x65 => Some(CODES[usize::from(usage - 4)]),
+        0x7f => Some(0xe020), // mudo
+        0x80 => Some(0xe030), // volume mais e menos
+        0x81 => Some(0xe02e),
         0x85 => Some(0x7e), // ponto do bloco numérico, no ABNT2
         0x87 => Some(0x73), // / ? no ABNT2
         _ => None,

@@ -271,7 +271,11 @@ fn set_key(keys: &mut [u8; 256], vk: u8, side: u8, down: bool, repeat: bool) {
 /// Procura a janela sob o ponteiro, perguntando a cada uma. Devolve também a parte dela.
 fn hit(root: Hwnd, x: i32, y: i32, at: Point) -> (Hwnd, i32) {
     const TRANSPARENT: i32 = -1;
-    let candidates = state().under(root, x, y);
+    let candidates = {
+        let s = state();
+        let inset = s.windows.get(&root).map_or((0, 0), |w| (w.inner.l - w.canvas.l, w.inner.t - w.canvas.t));
+        s.under(root, x - inset.0, y - inset.1)
+    };
     for h in candidates {
         let r = send::send(h, wm::NCHITTEST, 0, pack(at.x, at.y)) as i32;
         if r != TRANSPARENT {
@@ -287,7 +291,7 @@ fn mouse(root: Hwnd, e: &[i32; k::EVENT]) {
     let (before, at, capture) = {
         let mut s = state();
         let Some(w) = s.windows.get(&root) else { return };
-        let at = Point { x: w.inner.l + x, y: w.inner.t + y };
+        let at = Point { x: w.canvas.l + x, y: w.canvas.t + y };
         let q = s.mine();
         q.at = at;
         let capture = q.capture;

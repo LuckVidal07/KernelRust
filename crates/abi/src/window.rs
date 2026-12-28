@@ -69,6 +69,8 @@ pub struct Options {
     pub resizable: bool,
     /// Fica acima das comuns.
     pub above: bool,
+    /// Nunca recebe o teclado: menus e listas abertas.
+    pub passive: bool,
     pub show: Show,
     /// Recebe o teclado ao aparecer, se quem o tem agora permitir.
     pub activate: bool,
@@ -177,6 +179,8 @@ pub enum WindowError {
     NoMemory,
     /// Os pontos não estão na memória do programa.
     BadAddress,
+    /// Só as ferramentas do sistema podem.
+    Denied,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -199,6 +203,8 @@ pub struct Desk {
     pub modifiers: u8,
     /// Janela deste programa que tem o teclado, ou zero.
     pub focus: u32,
+    /// Altura da tela sem a barra de tarefas.
+    pub work: i32,
 }
 
 /// Um programa só alcança as próprias janelas, e só recebe teclas e cliques feitos nelas.
@@ -218,4 +224,6 @@ pub trait Windows {
     fn pending(&self) -> bool;
     /// Põe um recado na fila de uma thread deste programa.
     fn post(&mut self, thread: u32, window: u32, event: Event) -> Result<(), WindowError>;
+    /// Abre um programa como o menu do sistema faria. Só para as ferramentas do sistema.
+    fn open(&mut self, line: String, folder: String) -> Result<(), WindowError>;
 }

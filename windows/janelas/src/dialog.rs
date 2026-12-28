@@ -173,7 +173,7 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
     };
     let count = r.u16();
     let [x, y, w, height] = [r.i16(), r.i16(), r.i16(), r.i16()];
-    let _menu = r.name();
+    let mut menu = r.name();
     let mut class = r.name();
     let mut title = r.name();
     let mut font = 0;
@@ -186,17 +186,27 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             Name::Text(t) => t,
             Name::Number(_) => Vec::new(),
         };
-        let f = text::Font::new([-(size * 96 / 72), 0, 0, 0, 400], [0; 8], face);
-        font = state().add(gdi::Object::Font(f));
+        let mut s = state();
+        // Pontos tipográficos, arredondados como em MulDiv.
+        let f = s.new_font([-((size * 96 + 36) / 72), 0, 0, 0, 400], [0; 8], face);
+        font = s.add(gdi::Object::Font(f));
     }
     let (bx, by) = units(font);
     let (ux, uy) = (move |v: i32| v * bx / 4, move |v: i32| v * by / 8);
     let mut area = Rect::sized(ux(x), uy(y), ux(w), uy(height));
-    let framed = window::frame(style, ex);
+    let mut framed = window::frame(style, ex);
+    let menu = match &mut menu {
+        Name::Number(0) => 0,
+        Name::Text(t) if t.is_empty() => 0,
+        name => menu::LoadMenuW(instance, name.ended()),
+    };
+    if menu != 0 {
+        framed.t += menu::BAR;
+    }
     area = Rect { l: area.l, t: area.t, r: area.r + framed.l + framed.r, b: area.b + framed.t + framed.b };
     if style & ws::CHILD == 0 {
         let base = state().screen_area(owner).filter(|_| owner != 0);
-        let screen = screen::size();
+        let screen = screen::work();
         // No meio de quem o abriu, ou da tela.
         let around = base.unwrap_or(screen);
         let (x, y) = if style & CENTER != 0 || base.is_some() || (area.l, area.t) == (0, 0) {
@@ -224,7 +234,7 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             area.w(),
             area.h(),
             owner,
-            0,
+            menu,
             instance,
             0,
         )
@@ -263,16 +273,14 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             r.p = r.p.byte_add(extra.into());
             at
         };
-        let title = match &mut title {
-            Name::Number(_) => core::ptr::null(),
-            t => t.ended(),
-        };
+        let is_static = matches!(&class, Name::Text(t) if same_text(t, &wide(b"Static")));
+        let title = title.ended();
         // SAFETY: idem.
         let c = unsafe {
             window::CreateWindowExW(
                 ex | 4,
                 class.ended(),
-                title,
+                if title.addr() < 0x1_0000 { core::ptr::null() } else { title },
                 style | ws::CHILD,
                 ux(x),
                 uy(y),
@@ -295,6 +303,18 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
         }
         if font != 0 {
             send::send(c, wm::SETFONT, font, 0);
+        }
+        // Num controle de imagem, o texto é o nome dela nos recursos.
+        let picture = match style & 0x1f {
+            3 => Some(1),
+            0xe => Some(0),
+            _ => None,
+        };
+        if let (Some(kind), true) = (picture, is_static) {
+            // SAFETY: um nome ou um número, tirado do modelo.
+            let icon = || unsafe { icons::LoadIconW(instance, title) };
+            let image = if kind == 1 { icon() } else { misc::LoadBitmapW(instance, title) };
+            send::send(c, 0x172, kind, image as isize);
         }
         // BS_DEFPUSHBUTTON
         if send::send(c, wm::GETDLGCODE, 0, 0) & 0x10 != 0 {
@@ -456,6 +476,50 @@ pub extern "system" fn GetNextDlgGroupItem(_: Hwnd, from: Hwnd, back: i32) -> Hw
     let Some(i) = list.iter().position(|&c| c == from) else { return from };
     list[if back != 0 { (i + n - 1) % n } else { (i + 1) % n }]
 }
+/// Usa o controle que tem `c` sublinhado: aperta um botão, ou passa o teclado ao que vem
+/// depois de um texto. Devolve se achou algum.
+fn letter(h: Hwnd, c: u16) -> bool {
+    const LABEL: isize = 0x100;
+    const BUTTON: isize = 0x2000;
+    const RADIO: isize = 0x40;
+    const NO_PREFIX: u32 = 0x80;
+    let lower = |c: u16| char::from_u32(c.into()).and_then(|c| c.to_lowercase().next());
+    let list = {
+        let s = state();
+        let mut list = Vec::new();
+        controls(&s, h, &mut list);
+        list
+    };
+    // A partir do que está com o teclado, para alternar entre os de mesma letra.
+    let from = list.iter().position(|&c| c == window::GetFocus()).map_or(0, |i| i + 1);
+    for i in 0..list.len() {
+        let at = list[(from + i) % list.len()];
+        let code = send::send(at, wm::GETDLGCODE, 0, 0);
+        if code & (LABEL | BUTTON) == 0 && code & 0x30 == 0 {
+            continue;
+        }
+        let hit = {
+            let s = state();
+            s.windows.get(&at).is_some_and(|w| {
+                (code & LABEL == 0 || w.style & NO_PREFIX == 0)
+                    && menu::mnemonic(&w.title).is_some_and(|m| lower(m) == lower(c))
+            })
+        };
+        if !hit {
+            continue;
+        }
+        if code & LABEL != 0 {
+            focus(GetNextDlgTabItem(h, at, 0));
+        } else {
+            window::SetFocus(at);
+            if code & RADIO == 0 || send::send(at, 0xf0, 0, 0) == 0 {
+                send::send(at, 0xf5, 0, 0);
+            }
+        }
+        return true;
+    }
+    false
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
     const ARROWS: isize = 1;
@@ -464,6 +528,7 @@ pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
     const BUTTON: isize = 0x2000;
     const DEFAULT: isize = 0x10;
     const RADIO: isize = 0x40;
+    const TEXT: isize = 0x80;
     // SAFETY: contrato da função.
     let msg = unsafe { m.read() };
     if h == 0 || msg.hwnd != h && !state().is_inside(msg.hwnd, h) {
@@ -511,6 +576,13 @@ pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
             }
             _ => {}
         }
+    }
+    // Alt e uma letra, ou só a letra quando o controle não recebe texto.
+    if matches!(msg.message, wm::CHAR | wm::SYSCHAR)
+        && (msg.message == wm::SYSCHAR || send::send(msg.hwnd, wm::GETDLGCODE, msg.w, m as isize) & (TEXT | ALL) == 0)
+        && letter(h, msg.w as u16)
+    {
+        return 1;
     }
     // SAFETY: idem.
     unsafe {
@@ -656,14 +728,9 @@ fn message(owner: Hwnd, text: &[u16], title: &[u16], kind: u32) -> i32 {
         _ => &[1],
     };
     let chosen = buttons[(kind >> 8 & 3) as usize % buttons.len()];
-    let sign = match kind & 0xf0 {
-        0x10 => Some("x"),
-        0x20 => Some("?"),
-        0x30 => Some("!"),
-        0x40 => Some("i"),
-        _ => None,
-    };
-    let screen = screen::size();
+    // IDI_ERROR, QUESTION, WARNING e INFORMATION.
+    let sign = Some(kind as usize >> 4 & 0xf).filter(|n| (1..=4).contains(n)).map(|n| 32512 + n);
+    let screen = screen::work();
     let left = if sign.is_some() { 64 } else { 20 };
     let mut r = Rect::sized(0, 0, (screen.w() * 2 / 3).min(640) - left, 0);
     let dc = paint::GetDC(0);
@@ -698,9 +765,8 @@ fn message(owner: Hwnd, text: &[u16], title: &[u16], kind: u32) -> i32 {
             window::CreateWindowExW(4, class.as_ptr(), t.as_ptr(), style, r.l, r.t, r.w(), r.h(), d, id, 0, 0)
         };
         if let Some(mark) = sign {
-            let big = text::CreateFontW(-32, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, core::ptr::null());
-            let c = child(&label, &name(mark)[..1], 1, Rect::sized(16, 18, 32, 34), 0xffff);
-            send::send(c, wm::SETFONT, big, 0);
+            let c = child(&label, &[], 3, Rect::sized(16, 18, 32, 34), 0xffff);
+            send::send(c, 0x170, icons::LoadIconW(0, core::ptr::without_provenance(mark)), 0);
         }
         child(&label, text, 0x80, Rect::sized(left, 20, r.w() + 4, tall), 0xfffe);
         let mut x = w - f.l - f.r - buttons.len() as i32 * (each + 10) - 4;

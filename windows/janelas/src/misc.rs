@@ -20,9 +20,10 @@ pub struct Misc {
     /// Quantas vezes o ponteiro foi mostrado, menos quantas foi escondido.
     shown: i32,
     /// Ponteiros criados pelo programa que não têm nada para mostrar.
-    blank_cursors: Vec<usize>,
+    pub blank_cursors: Vec<usize>,
     caret: (Hwnd, i32, i32),
-    menus: BTreeMap<usize, Vec<(usize, u32)>>,
+    /// Alt foi apertado e nada mais, até agora.
+    pub alone: bool,
     tables: BTreeMap<usize, Vec<Accelerator>>,
 }
 impl Misc {
@@ -38,7 +39,7 @@ impl Misc {
             shown: 0,
             blank_cursors: Vec::new(),
             caret: (0, 0, 0),
-            menus: BTreeMap::new(),
+            alone: false,
             tables: BTreeMap::new(),
         }
     }
@@ -144,19 +145,15 @@ pub unsafe extern "system" fn CreateCursor(
     unsafe { blank(c, w, h, and, xor) };
     c
 }
-/// ICONINFO: ícone ou ponteiro, dois inteiros, máscara e cores.
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateIconIndirect(_info: usize) -> usize {
-    state().handle()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn LoadImageW(module: usize, name: *const u16, kind: u32, _w: i32, _h: i32, flags: u32) -> usize {
+pub extern "system" fn LoadImageW(module: usize, name: *const u16, kind: u32, w: i32, _h: i32, flags: u32) -> usize {
     const FROM_FILE: u32 = 0x10;
     match kind {
         0 if flags & FROM_FILE == 0 => draw::load_bitmap(module, name),
         0 => fail(NOT_SUPPORTED) as usize,
         2 => LoadCursorW(module, name.addr()),
-        _ => state().handle(),
+        // SAFETY: contrato da função: um nome ou um número.
+        _ => unsafe { icons::load_image(module, name, w, flags, false) },
     }
 }
 #[unsafe(no_mangle)]
@@ -176,27 +173,13 @@ pub unsafe extern "system" fn LoadBitmapA(module: usize, name: *const u8) -> usi
     draw::load_bitmap(module, name.ended())
 }
 constant! {
-    // Os ícones existem como handles, mas ainda não são desenhados em lugar algum.
-    LoadIconW(usize, usize) -> usize = state().handle();
-    LoadIconA(usize, usize) -> usize = state().handle();
-    CreateIcon(usize, i32, i32, u8, u8, usize, usize) -> usize = state().handle();
-    CreateIconFromResource(usize, u32, i32, u32) -> usize = state().handle();
-    CreateIconFromResourceEx(usize, u32, i32, u32, i32, i32, u32) -> usize = state().handle();
-    LookupIconIdFromDirectory(usize, i32) -> i32 = 0;
-    LookupIconIdFromDirectoryEx(usize, i32, i32, i32, u32) -> i32 = 0;
-    CopyIcon(usize) -> usize = state().handle();
-    DestroyIcon(usize) -> i32 = 1;
-    DestroyCursor(usize) -> i32 = 1;
-    DrawIcon(usize, i32, i32, usize) -> i32 = 1;
-    DrawIconEx(usize, i32, i32, usize, i32, i32, u32, usize, u32) -> i32 = 1;
-    GetIconInfo(usize, usize) -> i32 = fail(NOT_SUPPORTED);
     LoadCursorFromFileW(usize) -> usize = 0;
     SetSystemCursor(usize, u32) -> i32 = 0;
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CopyImage(h: usize, kind: u32, _: i32, _: i32, _: u32) -> usize {
+pub extern "system" fn CopyImage(h: usize, kind: u32, w: i32, height: i32, _: u32) -> usize {
     if kind != 0 {
-        return h;
+        return icons::copy_image(h, w, height);
     }
     let mut s = state();
     let Some(v) = s.bitmap(h).map(|b| b.view.clone()) else { return 0 };
@@ -748,137 +731,6 @@ constant! {
     TranslateMDISysAccel(Hwnd, usize) -> i32 = 0;
 }
 
-// ---- menus ----
-
-// Os menus guardam os itens e o estado deles, mas ainda não aparecem na tela.
-fn new_menu() -> usize {
-    let mut s = state();
-    let h = s.handle();
-    s.misc.menus.insert(h, Vec::new());
-    h
-}
-constant! {
-    CreateMenu() -> usize = new_menu();
-    CreatePopupMenu() -> usize = new_menu();
-    LoadMenuW(usize, usize) -> usize = new_menu();
-    LoadMenuA(usize, usize) -> usize = new_menu();
-    DrawMenuBar(Hwnd) -> i32 = 1;
-    TrackPopupMenu(usize, u32, i32, i32, i32, Hwnd, usize) -> i32 = 0;
-    TrackPopupMenuEx(usize, u32, i32, i32, Hwnd, usize) -> i32 = 0;
-    EndMenu() -> i32 = 1;
-    HiliteMenuItem(Hwnd, usize, u32, u32) -> i32 = 0;
-    SetMenuDefaultItem(usize, u32, u32) -> i32 = 1;
-    SetMenuInfo(usize, usize) -> i32 = 1;
-    GetMenuInfo(usize, usize) -> i32 = 0;
-    GetMenuItemInfoW(usize, u32, i32, usize) -> i32 = 0;
-    SetMenuItemInfoW(usize, u32, i32, usize) -> i32 = 1;
-    GetMenuBarInfo(Hwnd, i32, i32, usize) -> i32 = 0;
-    GetMenuItemRect(Hwnd, usize, u32, usize) -> i32 = 0;
-    GetMenuStringW(usize, u32, usize, i32, u32) -> i32 = 0;
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn DestroyMenu(h: usize) -> i32 {
-    state().misc.menus.remove(&h).is_some().into()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn IsMenu(h: usize) -> i32 {
-    state().misc.menus.contains_key(&h).into()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn AppendMenuW(h: usize, flags: u32, id: usize, _: usize) -> i32 {
-    match state().misc.menus.get_mut(&h) {
-        Some(m) => {
-            m.push((id, flags));
-            1
-        }
-        None => fail(1401), // ERROR_INVALID_MENU_HANDLE
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn AppendMenuA(h: usize, flags: u32, id: usize, text: usize) -> i32 {
-    AppendMenuW(h, flags, id, text)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn InsertMenuW(h: usize, _: u32, flags: u32, id: usize, text: usize) -> i32 {
-    AppendMenuW(h, flags, id, text)
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn InsertMenuItemW(h: usize, _: u32, _: i32, item: *const [u32; 5]) -> i32 {
-    // SAFETY: MENUITEMINFO: tamanho, campos presentes, tipo, estado e número.
-    let v = unsafe { item.read() };
-    AppendMenuW(h, v[3], v[4] as usize, 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuItemCount(h: usize) -> i32 {
-    state().misc.menus.get(&h).map_or(-1, |m| m.len() as i32)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuItemID(h: usize, i: i32) -> u32 {
-    state().misc.menus.get(&h).and_then(|m| m.get(i as usize)).map_or(u32::MAX, |m| m.0 as u32)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetSubMenu(h: usize, i: i32) -> usize {
-    let s = state();
-    let item = s.misc.menus.get(&h).and_then(|m| m.get(i as usize)).copied();
-    item.filter(|i| s.misc.menus.contains_key(&i.0)).map_or(0, |i| i.0)
-}
-/// Estado antigo de um item; muda os bits de `mask` para os de `new`.
-fn mark(h: usize, id: u32, new: u32, mask: u32, by_position: bool) -> u32 {
-    let mut s = state();
-    let Some(m) = s.misc.menus.get_mut(&h) else { return u32::MAX };
-    let item = if by_position { m.get_mut(id as usize) } else { m.iter_mut().find(|i| i.0 == id as usize) };
-    let Some(i) = item else { return u32::MAX };
-    let old = i.1;
-    i.1 = old & !mask | new & mask;
-    old
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn CheckMenuItem(h: usize, id: u32, flags: u32) -> u32 {
-    match mark(h, id, flags, 8, flags & 0x400 != 0) {
-        u32::MAX => u32::MAX,
-        old => old & 8,
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn EnableMenuItem(h: usize, id: u32, flags: u32) -> i32 {
-    match mark(h, id, flags, 3, flags & 0x400 != 0) {
-        u32::MAX => -1,
-        old => (old & 3) as i32,
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuState(h: usize, id: u32, flags: u32) -> u32 {
-    mark(h, id, 0, 0, flags & 0x400 != 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn DeleteMenu(h: usize, id: u32, flags: u32) -> i32 {
-    let mut s = state();
-    let Some(m) = s.misc.menus.get_mut(&h) else { return 0 };
-    let at = if flags & 0x400 != 0 { Some(id as usize) } else { m.iter().position(|i| i.0 == id as usize) };
-    let Some(i) = at.filter(|&i| i < m.len()) else { return 0 };
-    m.remove(i);
-    1
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn RemoveMenu(h: usize, id: u32, flags: u32) -> i32 {
-    DeleteMenu(h, id, flags)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn SetMenu(h: Hwnd, menu: usize) -> i32 {
-    let mut s = state();
-    let Some(w) = s.windows.get_mut(&h).filter(|w| w.parent == 0) else { return fail(INVALID_WINDOW) };
-    w.id = menu;
-    1
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenu(h: Hwnd) -> usize {
-    state().windows.get(&h).filter(|w| w.parent == 0).map_or(0, |w| w.id)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetSystemMenu(_: Hwnd, revert: i32) -> usize {
-    if revert != 0 { 0 } else { new_menu() }
-}
-
 // ---- área de transferência ----
 
 // Vale dentro do programa: o que um copia não chega aos outros.
@@ -1000,6 +852,7 @@ constant! {
     ChangeClipboardChain(Hwnd, Hwnd) -> i32 = 1;
     AddClipboardFormatListener(Hwnd) -> i32 = 1;
     RemoveClipboardFormatListener(Hwnd) -> i32 = 1;
+    GetClipboardFormatNameA(u32, usize, i32) -> i32 = 0;
     GetClipboardFormatNameW(u32, usize, i32) -> i32 = 0;
 }
 
@@ -1210,25 +1063,11 @@ pub unsafe extern "system" fn DrawEdge(dc: usize, r: *mut Rect, edge: u32, flags
     }
     1
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn DrawFrameControl(dc: usize, r: *mut Rect, _kind: u32, _state: u32) -> i32 {
-    // SAFETY: idem.
-    unsafe { DrawEdge(dc, r, 5, 0x80f) }
-}
 constant! {
     DrawCaption(Hwnd, usize, usize, u32) -> i32 = 0;
     DrawAnimatedRects(Hwnd, i32, usize, usize) -> i32 = 1;
     GrayStringW(usize, usize, usize, isize, i32, i32, i32, i32, i32) -> i32 = 0;
     // Não há barras de rolagem fora do conteúdo.
-    SetScrollInfo(Hwnd, i32, usize, i32) -> i32 = 0;
-    GetScrollInfo(Hwnd, i32, usize) -> i32 = 0;
-    SetScrollPos(Hwnd, i32, i32, i32) -> i32 = 0;
-    GetScrollPos(Hwnd, i32) -> i32 = 0;
-    SetScrollRange(Hwnd, i32, i32, i32, i32) -> i32 = 1;
-    GetScrollRange(Hwnd, i32, usize, usize) -> i32 = 0;
-    ShowScrollBar(Hwnd, i32, i32) -> i32 = 1;
-    EnableScrollBar(Hwnd, u32, u32) -> i32 = 0;
-    GetScrollBarInfo(Hwnd, i32, usize) -> i32 = 0;
 }
 
 // ---- textos ----
@@ -1307,6 +1146,30 @@ pub unsafe extern "system" fn CharNextA(p: *const u8) -> *const u8 {
         q
     }
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharPrevA(start: *const u8, p: *const u8) -> *const u8 {
+    let mut q = p;
+    // SAFETY: idem.
+    unsafe {
+        while q > start {
+            q = q.sub(1);
+            if q.read() & 0xc0 != 0x80 {
+                break;
+            }
+        }
+    }
+    q
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharNextExA(_page: u16, p: *const u8, _: u32) -> *const u8 {
+    // SAFETY: idem.
+    unsafe { CharNextA(p) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharPrevExA(_page: u16, start: *const u8, p: *const u8, _: u32) -> *const u8 {
+    // SAFETY: idem.
+    unsafe { CharPrevA(start, p) }
+}
 fn class(c: u16, f: fn(char) -> bool) -> i32 {
     char::from_u32(c.into()).is_some_and(f).into()
 }
@@ -1364,139 +1227,44 @@ pub unsafe extern "system" fn LoadStringA(module: usize, id: u32, out: *mut u8, 
     resource_text(module, id).map_or(0, |t| unsafe { copy(&narrow(t), out, cap) })
 }
 
-/// O `printf` simples da `user32`: até 1023 caracteres, sem números com vírgula.
-unsafe fn format(f: &[u16], mut args: *const u64, wide_default: bool) -> Vec<u16> {
+/// O texto de `wsprintf`, que nunca passa de 1023 caracteres.
+unsafe fn format<U: apoio::printf::Unit>(f: &[U], args: *const u64) -> Vec<U> {
     let mut out = Vec::new();
-    let mut i = 0;
-    let at = |i: usize| f.get(i).and_then(|&c| u8::try_from(c).ok()).unwrap_or(0);
-    while i < f.len() {
-        if at(i) != b'%' {
-            out.push(f[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let (mut left, mut zero, mut alt) = (false, false, false);
-        loop {
-            match at(i) {
-                b'-' => left = true,
-                b'0' => zero = true,
-                b'#' => alt = true,
-                _ => break,
-            }
-            i += 1;
-        }
-        let number = |i: &mut usize| {
-            let mut n = 0usize;
-            while at(*i).is_ascii_digit() {
-                n = (n * 10 + usize::from(at(*i) - b'0')).min(1023);
-                *i += 1;
-            }
-            n
-        };
-        let width = number(&mut i);
-        let mut precision = None;
-        if at(i) == b'.' {
-            i += 1;
-            precision = Some(number(&mut i));
-        }
-        let (mut long, mut short, mut big) = (false, false, false);
-        loop {
-            match at(i) {
-                b'l' | b'w' => long = true,
-                b'h' => short = true,
-                b'I' if at(i + 1) == b'6' => {
-                    big = true;
-                    i += 2;
-                }
-                b'I' => big = true,
-                _ => break,
-            }
-            i += 1;
-        }
-        let kind = at(i);
-        i += 1;
-        if kind == b'%' {
-            out.push(kind.into());
-            continue;
-        }
-        // SAFETY: contrato das funções que chamam esta: há um argumento para cada formato.
-        let v = unsafe {
-            let v = args.read();
-            args = args.add(1);
-            v
-        };
-        let narrower = if big { v } else { v & 0xffff_ffff };
-        let digits = |t: alloc::string::String| -> Vec<u16> {
-            let missing = precision.unwrap_or(1).saturating_sub(t.len());
-            core::iter::repeat_n(u16::from(b'0'), missing).chain(t.encode_utf16()).collect()
-        };
-        let mut sign: Vec<u16> = Vec::new();
-        let body: Vec<u16> = match kind {
-            b'd' | b'i' => {
-                let n = if big { v as i64 } else { i64::from(v as i32) };
-                if n < 0 {
-                    sign.push(b'-'.into());
-                }
-                digits(alloc::format!("{}", n.unsigned_abs()))
-            }
-            b'u' => digits(alloc::format!("{narrower}")),
-            b'x' | b'X' => {
-                if alt {
-                    sign.extend([u16::from(b'0'), kind.into()]);
-                }
-                digits(if kind == b'x' { alloc::format!("{narrower:x}") } else { alloc::format!("{narrower:X}") })
-            }
-            b'p' => alloc::format!("{v:016X}").encode_utf16().collect(),
-            b'c' | b'C' => alloc::vec![v as u16],
-            b's' | b'S' => {
-                let wide_text = if long || short { long } else { (kind == b's') == wide_default };
-                // SAFETY: idem: o argumento é um texto terminado em zero.
-                let mut t =
-                    unsafe { if wide_text { apoio::wstr(v as *const u16).to_vec() } else { widen(v as *const u8) } };
-                t.truncate(precision.unwrap_or(usize::MAX));
-                t
-            }
-            _ => Vec::new(),
-        };
-        let missing = width.saturating_sub(sign.len() + body.len());
-        let fill = |c: u8| core::iter::repeat_n(u16::from(c), missing);
-        match (left, zero) {
-            (true, _) => out.extend(sign.into_iter().chain(body).chain(fill(b' '))),
-            (_, true) => out.extend(sign.into_iter().chain(fill(b'0')).chain(body)),
-            _ => out.extend(fill(b' ').chain(sign).chain(body)),
-        }
-    }
+    // SAFETY: contrato das funções que chamam esta.
+    unsafe { apoio::printf::format(f, args, &mut |c| out.push(c)) };
     out.truncate(1023);
     out
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn wvsprintfW(out: *mut u16, f: *const u16, args: *const u64) -> i32 {
     // SAFETY: contrato da função: `out` tem 1024 caracteres.
-    unsafe { copy(&format(apoio::wstr(f), args, true), out, 1024) }
+    unsafe { copy(&format(apoio::wstr(f), args), out, 1024) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn wvsprintfA(out: *mut u8, f: *const u8, args: *const u64) -> i32 {
     // SAFETY: idem.
-    unsafe { copy(&narrow(&format(&widen(f), args, false)), out, 1024) }
+    unsafe { copy(&format(apoio::cstr(f), args), out, 1024) }
 }
-/// Junta os argumentos dos registradores aos da pilha, na área que quem chama reserva.
-macro_rules! variadic {
-    ($($name:ident => $to:ident;)*) => {$(
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "mov [rsp + 24], r8",
-                "mov [rsp + 32], r9",
-                "lea r8, [rsp + 24]",
-                "jmp {}",
-                sym $to,
-            )
-        }
-    )*};
-}
-variadic! {
+apoio::variadic! {
     wsprintfW => wvsprintfW;
     wsprintfA => wvsprintfA;
+}
+
+constant! {
+    // Não há metarquivos.
+    CreateMetaFileW(usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CloseMetaFile(usize) -> usize = 0;
+    DeleteMetaFile(usize) -> i32 = 1;
+    GetMetaFileW(usize) -> usize = 0;
+    PlayMetaFile(usize, usize) -> i32 = 0;
+    SetMetaFileBitsEx(u32, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CreateEnhMetaFileW(usize, usize, usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CloseEnhMetaFile(usize) -> usize = 0;
+    DeleteEnhMetaFile(usize) -> i32 = 1;
+    GetEnhMetaFileW(usize) -> usize = 0;
+    GetEnhMetaFileBits(usize, u32, usize) -> u32 = 0;
+    GetEnhMetaFileHeader(usize, u32, usize) -> u32 = 0;
+    SetEnhMetaFileBits(u32, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    SetWinMetaFileBits(u32, usize, usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    PlayEnhMetaFile(usize, usize, usize) -> i32 = 0;
 }
