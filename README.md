@@ -3,7 +3,7 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.12.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
+**Situação (0.13.0):** o kernel inicia por UEFI, de um disco SATA ou NVMe ou de um pendrive, passa no
 próprio autoteste em máquinas virtuais e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
 leem e gravam os mesmos arquivos. Um programa pode iniciar outro, também

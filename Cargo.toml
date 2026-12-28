@@ -5,7 +5,7 @@ members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/nta
 default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "crates/fs", "crates/sandbox", "crates/cmd", "crates/venus", "crates/desktop", "crates/usb", "crates/acpi", "crates/net", "xtask"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 publish = false
 
