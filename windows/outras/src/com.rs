@@ -1,12 +1,12 @@
 //! O que há de COM no Fusao.
 //!
-//! - A lista de aparelhos de som (`IMMDeviceEnumerator`, em `wasapi`), a única classe que
-//!   `CoCreateInstance` cria.
+//! - A lista de aparelhos de som (`IMMDeviceEnumerator`, em `wasapi`), a única classe que o
+//!   Fusao tem; as outras que `CoCreateInstance` conhece vêm das DLLs de som do disco.
 //! - A memória do COM como objeto (`IMalloc`), a mesma de `CoTaskMemAlloc`.
 //!
 //! Os objetos que não guardam nada são fixos, e não precisam ser contados.
 
-use super::{CoTaskMemAlloc, CoTaskMemFree, CoTaskMemRealloc, RtlSizeHeap};
+use super::{CoTaskMemAlloc, CoTaskMemFree, CoTaskMemRealloc, GetProcAddress, LoadLibraryA, RtlSizeHeap};
 use core::ptr::from_ref;
 
 pub const NO_INTERFACE: u32 = 0x8000_4002;
@@ -90,7 +90,7 @@ pub unsafe fn give<T>(out: *mut T, value: T, code: u32) -> u32 {
     code
 }
 
-/// Só a classe acima existe.
+/// Só existem a lista de aparelhos de som e as classes de [`LIBRARIES`].
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CoCreateInstance(class: Id, outer: usize, _context: u32, id: Id, out: *mut usize) -> u32 {
     if out.is_null() || class.is_null() || id.is_null() {
@@ -102,8 +102,43 @@ pub unsafe extern "system" fn CoCreateInstance(class: Id, outer: usize, _context
         match *class {
             ENUMERATOR_CLASS if outer != 0 => NO_AGGREGATION,
             ENUMERATOR_CLASS => query(crate::wasapi::enumerator(), &ENUMERATOR, id, out),
-            _ => CLASS_NOT_REGISTERED,
+            _ => from_library(class, outer, id, out),
         }
+    }
+}
+
+/// Classes de som mais antigas, com a DLL que faz os objetos.
+const LIBRARIES: [([u8; 16], &core::ffi::CStr); 3] = [
+    (guid(0x5a508685_a254_4fba_9b82_9a24b00306af), c"xaudio2_7.dll"),
+    (guid(0x47d4d946_62e8_11cf_93bc_444553540000), c"dsound.dll"),
+    (guid(0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b), c"dsound.dll"),
+];
+#[repr(C)]
+struct Factory {
+    base: Unknown,
+    create: unsafe extern "system" fn(This, usize, Id, *mut usize) -> u32,
+}
+/// # Safety
+/// Contrato de `CoCreateInstance`, com ponteiros já conferidos.
+unsafe fn from_library(class: Id, outer: usize, id: Id, out: *mut usize) -> u32 {
+    const FACTORY: [u8; 16] = guid(0x00000001_0000_0000_c000_000000000046);
+    type GetClass = unsafe extern "system" fn(Id, Id, *mut *const Object<Factory>) -> u32;
+    // SAFETY: garantido por quem chama; as assinaturas são as que o COM define.
+    unsafe {
+        let Some((_, name)) = LIBRARIES.iter().find(|l| l.0 == *class) else { return CLASS_NOT_REGISTERED };
+        let entry = GetProcAddress(LoadLibraryA(name.as_ptr().cast()), c"DllGetClassObject".as_ptr().cast());
+        if entry == 0 {
+            return CLASS_NOT_REGISTERED;
+        }
+        let mut factory = core::ptr::null();
+        let code = core::mem::transmute::<usize, GetClass>(entry)(class, &FACTORY, &mut factory);
+        if code != 0 || factory.is_null() {
+            return code;
+        }
+        let table = (*factory).0;
+        let code = (table.create)(factory.cast(), outer, id, out);
+        (table.base.release)(factory.cast());
+        code
     }
 }
 

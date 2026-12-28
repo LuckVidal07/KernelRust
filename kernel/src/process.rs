@@ -1325,6 +1325,9 @@ impl Services for Sys<'_> {
     fn uptime_ns(&self) -> u64 {
         timer::uptime_ns()
     }
+    fn after(&self, ns: u64) -> u64 {
+        timer::after(ns)
+    }
     fn boot_time(&self) -> u64 {
         boot_time()
     }

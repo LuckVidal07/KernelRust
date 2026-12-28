@@ -196,8 +196,11 @@ unsafe extern "system" fn pump(_: usize) -> u32 {
                 }
             }
         }
+        // Metade do período: acorda no próximo tique do relógio, que anda de 10 em 10 ms. Com
+        // o período inteiro perderia um a cada dois, e quem entrega um pedaço por aviso (o
+        // SDL, por exemplo) tocaria pela metade.
         // SAFETY: chamada simples.
-        unsafe { Sleep(10) };
+        unsafe { Sleep(5) };
     }
 }
 
