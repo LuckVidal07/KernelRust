@@ -207,6 +207,8 @@ impl Table {
         if len < 8 {
             return Err(Inval);
         }
+        // Entre ler e descontar, ninguém mais pode mexer no contador.
+        sys.memory().prepare(addr, 8);
         let now = sys.uptime_ns();
         let c = counter(o)?;
         let value = c.with(|c| match c.next {
@@ -273,7 +275,7 @@ impl Table {
         if Arc::ptr_eq(&epoll, &open) {
             return Err(Inval);
         }
-        if let Kind::File(_) | Kind::Directory(_) = open.kind {
+        if let Kind::File(_) | Kind::Directory(_) | Kind::Memory(_) = open.kind {
             return Err(Perm);
         }
         // Erro e fim são sempre relatados.

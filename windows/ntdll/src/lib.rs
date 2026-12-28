@@ -105,6 +105,12 @@ calls! {
     FusaoQueueApc = QueueApc(thread: u64, routine: usize, context: usize);
     FusaoNextApc = NextApc(out: *mut [usize; 3]);
     FusaoConsoleMode = ConsoleMode(mode: u32);
+    NtCreateSection = CreateSection(out: *mut u64, access: u32, object: usize, size: *const u64, protect: u32,
+        options: u32, file: u64);
+    NtMapViewOfSection = MapView(section: u64, process: u64, base: *mut usize, zero_bits: usize, commit: usize,
+        offset: *const i64, len: *mut usize, inherit: u32, options: u32, protect: u32);
+    NtUnmapViewOfSection = UnmapView(process: u64, base: usize);
+    NtFlushVirtualMemory = FlushView(process: u64, base: *mut usize, len: *mut usize, iosb: *mut [u64; 2]);
     FusaoCreateTimer = CreateTimer(out: *mut u64, kind: u32, object: *const [usize; 6]);
     FusaoSetTimer = SetTimer(timer: u64, due: *const i64, period: u32, old: *mut u32);
     FusaoSetDispatcher = SetDispatcher(function: usize);
@@ -154,7 +160,12 @@ pub extern "system" fn RtlNtStatusToDosError(s: u32) -> u32 {
         status::INVALID_PARAMETER => 87,
         status::NO_MEMORY => 8,
         status::CONFLICTING_ADDRESSES => 487,
-        status::ACCESS_DENIED => 5,
+        status::ACCESS_DENIED | status::INVALID_VIEW_SIZE => 5,
+        status::NOT_MAPPED_VIEW => 487,
+        status::INVALID_FILE_FOR_SECTION => 193,
+        status::SECTION_TOO_BIG => 8,
+        status::MAPPED_FILE_SIZE_ZERO => 1006,
+        status::MAPPED_ALIGNMENT => 1132,
         status::OBJECT_NAME_NOT_FOUND => 2,
         status::INVALID_IMAGE_FORMAT => 193,
         status::DLL_NOT_FOUND => 126,

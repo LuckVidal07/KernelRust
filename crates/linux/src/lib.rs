@@ -8,6 +8,7 @@ mod events;
 mod files;
 mod load;
 mod locks;
+mod memory;
 mod processes;
 mod signals;
 mod sockets;
@@ -28,6 +29,9 @@ impl Subsystem for Linux {
     }
     fn ready(&self) -> bool {
         true
+    }
+    fn emptied(&self, sandbox: u32) {
+        memory::forget(sandbox);
     }
     fn interpreter(&self, image: &[u8]) -> Result<Option<String>, LoadError> {
         load::interpreter(image)

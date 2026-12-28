@@ -660,6 +660,7 @@ open_named! {
     OpenSemaphoreW OpenSemaphoreA SEMAPHORE;
     OpenJobObjectW OpenJobObjectA JOB;
     OpenWaitableTimerW OpenWaitableTimerA TIMER;
+    OpenFileMappingW OpenFileMappingA SECTION;
 }
 
 #[unsafe(no_mangle)]

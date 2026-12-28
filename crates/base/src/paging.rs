@@ -1,6 +1,7 @@
 //! Tabelas de páginas x86_64 de quatro níveis.
 
 use crate::layout::{PAGE, PAGE_2M};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub const PRESENT: u64 = 1;
 pub const WRITE: u64 = 1 << 1;
@@ -10,12 +11,17 @@ pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
 /// Escrita combinada, para a memória de vídeo: muito mais rápida que sem cache. Vale
 /// depois que o kernel ajusta a PAT; antes disso, é só um cache comum.
 pub const COMBINED: u64 = 1 << 3;
+/// O próprio processador liga este bit quando alguém escreve na página.
+pub const DIRTY: u64 = 1 << 6;
 const HUGE: u64 = 1 << 7;
 /// Página prometida, mas ainda sem quadro. É um dos bits que o processador ignora.
 const LAZY: u64 = 1 << 9;
 /// O endereço não é de um quadro de RAM: é memória de um dispositivo, que nunca volta ao
 /// alocador. Outro bit que o processador ignora.
 pub const FOREIGN: u64 = 1 << 10;
+/// O quadro é de RAM, mas o dono dele não são estas tabelas, que nunca o devolvem. Outro bit
+/// que o processador ignora.
+pub const SHARED: u64 = 1 << 11;
 pub const NO_EXEC: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
@@ -39,6 +45,20 @@ pub enum MapError {
 pub struct Mapper<P> {
     pub root: u64,
     pub phys: P,
+}
+
+/// Uma página que deixou de ter quadro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cleared {
+    pub frame: u64,
+    /// O quadro tem outro dono.
+    pub shared: bool,
+    pub dirty: bool,
+}
+
+fn atomic(e: &mut u64) -> &AtomicU64 {
+    // SAFETY: mesmo tamanho e alinhamento, e o empréstimo é exclusivo.
+    unsafe { AtomicU64::from_ptr(e) }
 }
 
 fn index(virt: u64, level: u32) -> usize {
@@ -116,11 +136,23 @@ impl<P: Phys> Mapper<P> {
         self.leaf(virt).filter(|e| **e & (PRESENT | LAZY) == LAZY).map(|e| *e & !LAZY)
     }
 
-    /// Entrega o quadro de uma página prometida.
-    pub fn fill(&mut self, virt: u64, phys: u64) {
+    /// Entrega o quadro de uma página prometida. `extra` é zero ou `SHARED`.
+    pub fn fill(&mut self, virt: u64, phys: u64, extra: u64) {
         if let Some(e) = self.leaf(virt).filter(|e| **e & (PRESENT | LAZY) == LAZY) {
-            *e = *e & !LAZY | phys | PRESENT;
+            *e = *e & !LAZY | phys | PRESENT | extra;
         }
+    }
+
+    /// Marca uma página presente como escrita, para quem escreve por outro endereço.
+    pub fn touch(&mut self, virt: u64) {
+        if let Some(e) = self.leaf(virt).filter(|e| **e & PRESENT != 0) {
+            atomic(e).fetch_or(DIRTY, Relaxed);
+        }
+    }
+
+    /// A página foi escrita? Volta a contar do zero depois que quem chama invalidar a TLB.
+    pub fn take_dirty(&mut self, virt: u64) -> bool {
+        self.leaf(virt).is_some_and(|e| *e & PRESENT != 0 && atomic(e).fetch_and(!DIRTY, Relaxed) & DIRTY != 0)
     }
 
     fn descend(&mut self, table: u64, i: usize, user: u64) -> Result<u64, MapError> {
@@ -140,14 +172,26 @@ impl<P: Phys> Mapper<P> {
     /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um e ele é de RAM. Quem
     /// chama deve invalidar a TLB.
     pub fn unmap(&mut self, virt: u64) -> Option<u64> {
-        let e = core::mem::take(self.leaf(virt)?);
-        (e & (PRESENT | FOREIGN) == PRESENT).then_some(e & ADDR)
+        self.clear(virt, false).map(|c| c.frame)
+    }
+
+    /// Como `unmap`, com mais detalhes. Com `keep`, a página volta a ser só prometida, com as
+    /// mesmas permissões.
+    pub fn clear(&mut self, virt: u64, keep: bool) -> Option<Cleared> {
+        let e = self.leaf(virt)?;
+        let promise = if keep && *e != 0 { *e & (USER | WRITE | NO_EXEC) | LAZY } else { 0 };
+        // Um programa em outro núcleo pode estar escrevendo na página neste instante.
+        let old = atomic(e).swap(promise, Relaxed);
+        let (shared, dirty) = (old & (SHARED | FOREIGN) != 0, old & DIRTY != 0);
+        (old & PRESENT != 0).then_some(Cleared { frame: old & ADDR, shared, dirty })
     }
 
     /// Troca os bits de permissão de uma página de 4 KiB já mapeada.
     pub fn protect(&mut self, virt: u64, flags: u64) -> bool {
         let Some(e) = self.leaf(virt).filter(|e| **e != 0) else { return false };
-        *e = *e & (ADDR | PRESENT | LAZY | FOREIGN) | flags;
+        // Só o processador mexe nela ao mesmo tempo, e só para ligar bits.
+        let new = |e| Some(e & (ADDR | PRESENT | LAZY | SHARED | FOREIGN | DIRTY) | flags);
+        let _ = atomic(e).try_update(Relaxed, Relaxed, new);
         if flags & USER != 0 {
             // Uma área criada sem acesso tem tabelas que também o negam.
             let mut table = self.root;
@@ -184,8 +228,8 @@ impl<P: Phys> Mapper<P> {
         None
     }
 
-    /// Desfaz a metade baixa inteira, entregando a `free` cada quadro de dados e
-    /// de tabela. Só vale para espaços de processo, que não usam páginas de 2 MiB.
+    /// Desfaz a metade baixa inteira, entregando a `free` cada quadro de dados que é destas
+    /// tabelas e os delas mesmas. Só vale para espaços de processo, que não usam páginas de 2 MiB.
     pub fn clear_low_half(&mut self, free: &mut impl FnMut(u64)) {
         for i in 0..256 {
             let e = core::mem::take(self.entry(self.root, i));
@@ -202,7 +246,7 @@ impl<P: Phys> Mapper<P> {
                 continue;
             }
             if level == 0 {
-                if e & FOREIGN == 0 {
+                if e & (SHARED | FOREIGN) == 0 {
                     free(e & ADDR);
                 }
             } else {
@@ -317,7 +361,7 @@ mod tests {
             table = e & ADDR;
         }
         m.unmap(0x4000_0000);
-        m.fill(0x5000, 0x9000);
+        m.fill(0x5000, 0x9000, 0);
         assert_eq!(m.lookup(0x5001), Some((0x9001, USER | NO_EXEC | PRESENT)));
         assert_eq!((m.lazy(0x5000), m.unmap(0x5000)), (None, Some(0x9000)));
         m.map_lazy(0x7000, USER).unwrap();
@@ -336,7 +380,30 @@ mod tests {
         }
         assert!(m.protect(0x1000, USER | NO_EXEC));
         assert_eq!(m.lookup(0x1000), Some((0x9000_1000, USER | NO_EXEC | PRESENT | FOREIGN)));
-        assert_eq!((m.unmap(0x1000), m.lookup(0x1000)), (None, None));
+        let gone = Cleared { frame: 0x9000_1000, shared: true, dirty: false };
+        assert_eq!((m.clear(0x1000, false), m.lookup(0x1000)), (Some(gone), None));
+        let mut freed = 0;
+        m.clear_low_half(&mut |_| freed += 1);
+        assert_eq!(freed, 3); // só as tabelas
+    }
+
+    #[test]
+    fn shared_pages_are_not_owned() {
+        let mut m = mapper(10);
+        for v in [0x1000, 0x2000, 0x3000] {
+            m.map_lazy(v, USER | WRITE | NO_EXEC).unwrap();
+            m.fill(v, v + 0x9000, SHARED);
+        }
+        assert!(!m.take_dirty(0x1000));
+        m.touch(0x1000);
+        assert!(m.protect(0x1000, USER | NO_EXEC));
+        assert_eq!(m.lookup(0x1000), Some((0xa000, USER | NO_EXEC | PRESENT | SHARED | DIRTY)));
+        assert!(m.take_dirty(0x1000) && !m.take_dirty(0x1000));
+        m.touch(0x2000);
+        let gone = Cleared { frame: 0xb000, shared: true, dirty: true };
+        assert_eq!(m.clear(0x2000, true), Some(gone));
+        assert_eq!((m.lazy(0x2000), m.clear(0x2000, true)), (Some(USER | WRITE | NO_EXEC), None));
+        assert!(m.lazy(0x2000).is_some() && m.clear(0x2000, false).is_none() && m.lazy(0x2000).is_none());
         let mut freed = 0;
         m.clear_low_half(&mut |_| freed += 1);
         assert_eq!(freed, 3); // só as tabelas
