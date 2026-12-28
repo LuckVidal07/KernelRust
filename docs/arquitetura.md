@@ -161,6 +161,17 @@ tela vira uma área da memória do kernel, e o relógio envia ao hospedeiro só 
 mudaram. Com um hospedeiro que ofereça Vulkan, cada programa com permissão de vídeo
 pode ter um contexto próprio nele.
 
+A barra de tarefas, o menu e as perguntas do sistema são desenhados pelo próprio kernel
+(`crates/desktop/src/bar.rs`, com as ações em `kernel/src/area.rs`): nenhum programa os vê, os cobre
+ou clica neles. Um aviso só aceita cliques um segundo depois de aparecer, para não receber o que era
+para a janela de baixo. A exceção é uma janela sem moldura do tamanho da tela, como a de um jogo,
+que cobre a barra enquanto tem o teclado.
+
+O gerenciador de arquivos (`gerente.exe`) é um programa comum, mas uma ferramenta do sistema, como o
+`cmd.exe`: roda fora de sandbox. O que ele abre, por `ShellExecuteW`, passa pelo kernel e começa na
+sandbox do próprio programa. Escolher um arquivo vale como permissão para o editor mudar só aquele
+arquivo, só daquela vez.
+
 Enquanto há janelas, a tela é montada em memória comum, com o console no fundo, e só o que
 mudou vai ao vídeo, qualquer que seja ele. Ver [graficos.md](graficos.md).
 

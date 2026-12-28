@@ -242,6 +242,10 @@ impl Windows for Fake {
         self.events.push_back((window, event));
         Ok(())
     }
+    fn open(&mut self, line: String, folder: String) -> Result<(), WindowError> {
+        self.windows.push(format!("{line} em {folder}"));
+        Ok(())
+    }
 }
 
 impl Services for Fake {

@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod ahci;
 mod arch;
+mod area;
 mod console;
 mod device;
 mod disk;
@@ -27,7 +28,11 @@ mod virtio;
 mod vulkan;
 mod windows;
 
+use alloc::format;
 use base::bootinfo::{BootInfo, MAGIC};
+
+/// Versão e processador em que o autoteste passou por último.
+const TESTED: &str = "/sistema/autoteste.txt";
 
 /// Chamado pelo carregador já com as tabelas de páginas definitivas.
 #[unsafe(no_mangle)]
@@ -91,7 +96,17 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     let exit = option("selftest-exit");
     // Sem isto, um teste que devia usar a placa passaria mesmo sem encontrá-la.
     let expected = (!option("exigir-placa") || gpu::present()) && (!option("exigir-vulkan") || gpu::has_vulkan());
-    let ok = selftest::run(exit) && expected;
+    // Já passou neste computador: não precisa atrasar o início toda vez.
+    let known = format!("{} em {}\n", env!("CARGO_PKG_VERSION"), arch::cpu::brand());
+    let tested = |data: &[u8]| data == known.as_bytes();
+    let skip = !exit && disk::read_file(&mut disk::Shared, TESTED, 256).is_ok_and(|d| tested(&d));
+    let ok = skip || selftest::run(exit) && expected;
+    if skip {
+        println!("O autoteste já passou neste computador. Para repetir, digite \"testes\".");
+    } else if ok && !exit {
+        // Sem conseguir gravar, ele só roda de novo na próxima vez.
+        let _ = disk::write_file(TESTED, known.as_bytes());
+    }
     if exit {
         // Conferido depois, de fora da máquina, por `cargo xtask testar`.
         let ok = ok

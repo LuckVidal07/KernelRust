@@ -73,6 +73,7 @@ mod com;
 mod devices;
 mod registry;
 mod sddl;
+mod shell;
 
 // ---- bytes aleatórios ----
 
@@ -684,7 +685,6 @@ pub unsafe extern "system" fn CommandLineToArgvW(line: *const u16, count: *mut i
 }
 constant! {
     SHGetFolderPathW(usize, i32, u64, u32, usize) -> u32 = E_FAIL;
-    ShellExecuteW(usize, usize, usize, usize, usize, i32) -> usize = 31;
     // Não há área de notificação.
     Shell_NotifyIconW(u32, usize) -> i32 = 0;
     Shell_NotifyIconA(u32, usize) -> i32 = 0;

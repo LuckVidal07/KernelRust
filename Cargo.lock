@@ -505,6 +505,7 @@ name = "outras"
 version = "0.14.0"
 dependencies = [
  "apoio",
+ "ntabi",
  "registro",
 ]
 

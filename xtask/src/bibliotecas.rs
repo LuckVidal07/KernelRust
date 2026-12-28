@@ -75,7 +75,7 @@ const WINE: (&str, &str) = (
     "5fa58f821aac76ecb538051c98e67adbdf05e570d8a0985e79803592b8c720de",
 );
 /// Caminho no pacote, caminho no disco e SHA-256.
-const FROM_WINE: [(&str, &str, &str); 8] = [
+const FROM_WINE: [(&str, &str, &str); 11] = [
     (
         "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3d12.dll",
         "/windows/system32/d3d12.dll",
@@ -115,6 +115,21 @@ const FROM_WINE: [(&str, &str, &str); 8] = [
         "usr/share/doc/libwine/copyright",
         "/usr/share/doc/libwine/copyright",
         "77af9cbd93466bb69bf0db844a94f65c2c9beda78009905dc617eade1a951ba2",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/notepad.exe",
+        "/windows/system32/notepad.exe",
+        "d81cfbe2a9c1e1e54a72ca69f2fc8000612a14e8da186fa347ededdc6a0b5f0f",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/winemine.exe",
+        "/windows/system32/winemine.exe",
+        "fb9d5ab8d10633726094c657e1d030b8aa8b2c0f6ddd7fd711615dc849f0b813",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/clock.exe",
+        "/windows/system32/clock.exe",
+        "2da3e738544a23efc06f761ad0e70e237972dc8a9e8074a5472c8a1eeb1e4011",
     ),
 ];
 

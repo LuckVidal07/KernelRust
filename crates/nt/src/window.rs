@@ -13,6 +13,7 @@ fn refusal(e: WindowError) -> u32 {
         WindowError::Limit => status::QUOTA_EXCEEDED,
         WindowError::NoMemory => status::NO_MEMORY,
         WindowError::BadAddress => status::ACCESS_VIOLATION,
+        WindowError::Denied => status::ACCESS_DENIED,
     }
 }
 
@@ -36,7 +37,10 @@ fn rect([x, y, w, h]: [i32; 4]) -> Rect {
 }
 
 fn title(at: u64, len: i32, mem: &mut dyn Memory) -> Result<String, u32> {
-    let mut raw = alloc::vec![0; usize::try_from(len).map_err(|_| status::INVALID_PARAMETER)?.min(w::MAX_TITLE) * 2];
+    text(at, usize::try_from(len).map_err(|_| status::INVALID_PARAMETER)?.min(w::MAX_TITLE), mem)
+}
+fn text(at: u64, len: usize, mem: &mut dyn Memory) -> Result<String, u32> {
+    let mut raw = alloc::vec![0; len * 2];
     mem.read(at, &mut raw).map_err(code)?;
     let units = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
     Ok(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect())
@@ -92,7 +96,7 @@ pub fn call(a: &Args, sys: &mut dyn Services) -> Res {
     let done = match op {
         w::DESK => {
             let d = sys.windows().desk().map_err(refusal)?;
-            let values = [d.width, d.height, d.x, d.y, d.buttons.into(), d.modifiers.into(), d.focus as i32];
+            let values = [d.width, d.height, d.x, d.y, d.buttons.into(), d.modifiers.into(), d.focus as i32, d.work];
             return put(id, &values, sys.memory());
         }
         w::CREATE => {
@@ -148,6 +152,15 @@ pub fn call(a: &Args, sys: &mut dyn Services) -> Res {
             let [window, message, a0, a1, b0, b1] = words(x, sys.memory())?;
             let event = Event::Posted { message: message as u32, a: wide(a0, a1), b: wide(b0, b1) };
             sys.windows().post(id as u32, window as u32, event)
+        }
+        w::OPEN => {
+            let [l0, l1, line, f0, f1, folder] = words(id, sys.memory())?;
+            let mut read = |at, len| {
+                let len = usize::try_from(len).ok().filter(|&n| n <= w::MAX_LINE).ok_or(status::INVALID_PARAMETER)?;
+                text(at, len, sys.memory())
+            };
+            let (line, folder) = (read(wide(l0, l1), line)?, read(wide(f0, f1), folder)?);
+            sys.windows().open(line, folder)
         }
         _ => return Err(status::INVALID_PARAMETER),
     };

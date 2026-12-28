@@ -4,11 +4,12 @@ use crate::arch::{cpu, input, timer, trap};
 use crate::disk::{self, Shared};
 use crate::gpu::{Client, Error};
 use crate::virtio::CLIENTS;
-use crate::{console, gpu, mm, net, print, println, process, vulkan, windows};
+use crate::{area, console, gpu, mm, net, print, println, process, vulkan, windows};
 use ::sandbox::{Access, Rules, private_name};
 use abi::Life;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,7 +17,7 @@ use base::layout::{BOOT_STACK, PAGE, SCRATCH};
 use base::paging::{NO_EXEC, WRITE};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
-use fs::{Files, FsError};
+use fs::{Files, FsError, OpenOptions};
 
 type Test = (&'static str, fn() -> bool);
 
@@ -103,11 +104,21 @@ const LIBRARY_TESTS: &[Test] = &[
 const CONTROL_TESTS: &[Test] = &[
     ("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0)),
     ("programa de outra pasta acha as DLLs do Wine", elsewhere),
+    ("barra de tarefas: abre programas, e o gerenciador muda arquivos", desktop),
 ];
 
 /// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
 /// `complete` isso conta como falha.
 pub fn run(complete: bool) -> bool {
+    // Os testes de janelas contam com a tela só para eles.
+    let bar = area::set(false);
+    windows::update();
+    let ok = run_all(complete);
+    area::set(bar);
+    ok
+}
+
+fn run_all(complete: bool) -> bool {
     crate::sandbox::QUIET.store(true, Ordering::Relaxed);
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
@@ -399,6 +410,61 @@ fn window() -> bool {
         crate::log!("janela: {shown} {drawn} {moved} {closed}");
     }
     shown && drawn && moved && closed
+}
+
+/// Usa a barra, o menu e o gerenciador de arquivos como uma pessoa usaria.
+fn desktop() -> bool {
+    const CLICK: &str = "/documentos/teste-da-barra";
+    const TYPED: &str = "/documentos/teste-da-barra/abc";
+    let Some(height) = console::screen_size().map(|s| s.1 as i32) else { return true };
+    let tap = |codes: &[u16]| codes.iter().for_each(|&c| press(&[(c, true), (c, false)]));
+    let click = |x, y| (0..3).for_each(|i| windows::point(x, y, i % 2));
+    let gone = || until(|| windows::count() == 0 && process::running().is_empty());
+    let clean = || {
+        let _ = Shared.remove_dir(TYPED);
+        let _ = Shared.remove_dir(CLICK);
+    };
+    clean();
+    if Shared.create_dir(CLICK).is_err() {
+        return false;
+    }
+    area::set(true);
+    windows::update();
+    // O botão da barra abre o menu, e o que se digita escolhe o programa.
+    click(40, height - 18);
+    let menu = until(windows::menu_open);
+    tap(&[0x24, 0x1e, 0x31, 0x12, 0x26, 0x1e, 0x1c]); // janelaEnter
+    let opened = until(|| windows::count() == 1);
+    press(&ALT_F4);
+    let closed = gone();
+    // O gerenciador recebe o teclado ao abrir: Ctrl+Shift+N cria uma pasta, e o nome vem depois.
+    let ordered = area::order(format!("gerente.exe C:{}", CLICK.replace('/', "\\")), "/".into()).is_ok();
+    let ready = until(|| windows::title_seen("teste-da-barra - Arquivos"));
+    press(&[(0x1d, true), (0x2a, true), (0x31, true), (0x31, false), (0x2a, false), (0x1d, false)]);
+    let made = until(|| list_len(CLICK) == 1);
+    process::pause(timer::HZ / 2, || false);
+    tap(&[0x1e, 0x30, 0x2e, 0x1c]); // abcEnter
+    let named = until(|| Shared.stat(TYPED).is_ok());
+    press(&ALT_F4);
+    let left = gone();
+    area::set(false);
+    windows::update();
+    clean();
+    let steps = [menu, opened, closed, ordered, ready, made, named, left];
+    let ok = !steps.contains(&false) && !windows::active();
+    if !ok {
+        println!("         barra: {steps:?}");
+    }
+    ok
+}
+
+/// Itens em uma pasta.
+fn list_len(path: &str) -> usize {
+    let Ok(dir) = Shared.open(path, OpenOptions::default()) else { return 0 };
+    let mut position = 0;
+    let n = core::iter::from_fn(|| Shared.next_entry(dir, &mut position).ok().flatten()).count();
+    Shared.close(dir);
+    n
 }
 
 fn thread_exit() -> bool {

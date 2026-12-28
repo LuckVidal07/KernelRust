@@ -30,7 +30,26 @@ Windows foi usado ou consultado.
 e use `dist/fusao.vhd` como disco existente. Lá não há rede: ela só oferece placas de outras
 marcas.
 
-No console, digite `ajuda`. Para começar:
+## Usar
+
+Embaixo fica a barra de tarefas. O botão **Fusao**, ou a tecla Windows, abre o menu: digite parte
+do nome de um programa para achá-lo, e Enter o abre. Win+E abre os arquivos, e Win+D minimiza tudo
+e mostra o console, que é o fundo da tela.
+
+- **Arquivos** abre, copia, move, renomeia e apaga. Não há lixeira: o que é apagado não volta.
+- Um arquivo de texto abre no **Bloco de notas**, que pode mudar aquele arquivo e a pasta
+  `Documentos`.
+- Programas de janela guardados em `C:\programas\NOME`, ou em uma pasta na raiz do disco, aparecem
+  sozinhos no menu. Os de console, de Windows ou de Linux, rodam no console.
+- Quando um programa aberto assim tenta usar a rede, a placa de vídeo ou uma pasta sem poder, o
+  sistema impede e pergunta se você quer permitir. A permissão vale da próxima vez que ele abrir.
+
+O autoteste roda no primeiro início de cada versão em cada computador. Para repeti-lo, digite
+`testes`.
+
+### No console
+
+Digite `ajuda`. Para começar:
 
     ola Maria
     ola.exe Maria

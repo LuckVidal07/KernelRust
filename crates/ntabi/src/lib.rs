@@ -472,7 +472,8 @@ pub mod video {
 /// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
 /// valores dos recados ocupam dois, primeiro a metade baixa.
 pub mod window {
-    /// Onde gravar: largura, altura, x, y, botões, teclas de combinação e janela com o teclado.
+    /// Onde gravar: largura, altura, x, y, botões, teclas de combinação, janela com o teclado e
+    /// altura sem a barra de tarefas.
     pub const DESK: u32 = 0;
     /// Pedido (área, opções, estado, endereço e tamanho do título) e onde gravar o número.
     pub const CREATE: u32 = 1;
@@ -487,6 +488,9 @@ pub mod window {
     pub const NEXT: u32 = 6;
     /// Thread e recado: janela, mensagem e dois valores de 64 bits.
     pub const POST: u32 = 7;
+    /// Abre um programa como o menu do sistema faria: linha e pasta, cada uma com endereço e
+    /// tamanho. Só para as ferramentas do sistema.
+    pub const OPEN: u32 = 8;
 
     /// Opções de uma janela.
     pub const FRAME: i32 = 1;
@@ -529,6 +533,7 @@ pub mod window {
     pub const POSTED: i32 = 8;
 
     pub const MAX_TITLE: usize = 512;
+    pub const MAX_LINE: usize = 2048;
     /// Em uma espera por objetos: a fila de eventos desta thread.
     pub const EVENTS: u64 = 0xffff_ffff_ffff_ff00;
 }

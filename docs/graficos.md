@@ -27,7 +27,8 @@ DirectX 12 para Vulkan continua existindo.
 | 4 | **Pronta.** Janelas, mouse, `user32`, `gdi32` e `VK_KHR_swapchain` | `cargo xtask testar`: `janela.exe`, com cliques e teclas; `cargo xtask testar vulkan`: `triangulo.exe janela` |
 | 5 | **Pronta.** O que os programas comuns pedem: fontes, menus, listas, ícones, abrir e salvar arquivo, `comctl32` | `cargo xtask testar`: `controles.exe` |
 | 6 | **Começou.** `d3d12.dll` e `dxgi.dll` do Wine sobre a nossa `vulkan-1.dll`. Desenha fora da tela e em janela; falta exercitar o resto da interface | `cargo xtask testar vulkan`: `directx.exe` e `directx.exe janela` |
-| 7 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
+| 7 | **Pronta.** Área de trabalho: barra de tarefas, menu, gerenciador de arquivos e perguntas de permissão | `cargo xtask testar`: o teste usa a barra, o menu e o gerenciador pelo teclado e pelo mouse |
+| 8 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
 | 8 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
 Programas Linux que usam Vulkan carregam bibliotecas dinâmicas, que o Fusao ainda não

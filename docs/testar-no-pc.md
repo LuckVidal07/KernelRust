@@ -42,8 +42,9 @@ ligar por alguns segundos, retire o pendrive e ligue de novo.
 3. Se a placa recusar por segurança, o Secure Boot está ligado. Leia o risco acima antes de
    desligá-lo na BIOS, em "Boot". Religue-o depois do teste.
 
-Aparecem o autoteste, que leva alguns segundos, e o console `fusao>`. O teclado começa como
-Estados Unidos (Internacional), com teclas mortas. Experimente:
+Na primeira vez aparece o autoteste, que leva alguns segundos. Depois vêm o console `fusao>` e a
+barra de tarefas: clique em **Fusao** ou aperte a tecla Windows para abrir o menu. O teclado começa
+como Estados Unidos (Internacional), com teclas mortas. No console, experimente:
 
     hardware
     ola João
