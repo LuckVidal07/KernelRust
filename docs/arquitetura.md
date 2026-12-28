@@ -17,8 +17,8 @@ Nada depende das peças antigas do PC, que placas atuais podem trazer desligadas
 - **Relógio:** o temporizador do APIC local, 100 vezes por segundo, acertado pelo temporizador
   do ACPI ou, na falta dele, por HPET, 8254 ou CPUID, nesta ordem. São cinco medidas e vale a
   do meio, porque o firmware pode interromper uma delas.
-- **Núcleos:** só um é usado. Os outros recebem um INIT e ficam à espera, porque o laço em que
-  alguns firmwares os deixam gasta energia sem parar.
+- **Núcleos:** todos os que a máquina anuncia, até 64. Se um não responder à chamada, o sistema
+  segue com os que já tiver.
 - **ACPI:** só as tabelas fixas. O AML não é executado; o estado de desligamento é procurado
   no DSDT pelo nome `_S5_`.
 - **USB:** driver xHCI próprio, por consulta a cada tique, com hubs, teclados e mouses no
@@ -46,9 +46,20 @@ especulativa e Secure Boot.
 ## Processos
 
 Cada programa tem seu espaço de endereços, que todas as suas threads compartilham.
-Cada thread tem sua pilha de kernel. O relógio troca de thread cem vezes por segundo;
+Cada thread tem sua pilha de kernel. O relógio de cada núcleo troca de thread cem vezes por segundo;
 o código do kernel não é interrompido por outra tarefa. Uma falha em qualquer thread
 encerra o programa inteiro, e só ele. O limite é de 512 threads por programa.
+
+Programas rodam em todos os núcleos ao mesmo tempo, mas o código do kernel, em um por vez: quem
+chega de um programa espera a vez, e ela acaba quando o núcleo volta a um programa, dorme ou
+espera um aparelho. É a forma mais simples de estar certo, e custa pouco a programas que fazem
+contas. Muitos programas presos a chamadas de sistema disputam essa vez, e aí mais núcleos não
+ajudam; dividi-la fica para quando uma medida mostrar que é preciso.
+
+Quando um programa devolve ou protege memória, os núcleos que o estão rodando recebem uma
+interrupção e esquecem as traduções de endereços antes de a chamada voltar. O teste `nucleos`
+confere isso. O console, os aparelhos e o relógio são do primeiro núcleo. Uma thread pode ficar só
+nos núcleos que escolher (`sched_setaffinity`, `SetThreadAffinityMask`).
 
 As chamadas de sistema de um mesmo programa são atendidas uma por vez. Uma chamada que
 precisa esperar não bloqueia dentro da camada: ela devolve `Outcome::Wait`, o kernel
@@ -305,7 +316,7 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 ## Limites atuais
 
-Um só núcleo, sem discos IDE. Discos USB e NVMe só com setores de 512 bytes. O driver NVMe só
+Sem discos IDE. O kernel roda em um núcleo por vez e só rodou com vários em máquinas virtuais. Discos USB e NVMe só com setores de 512 bytes. O driver NVMe só
 rodou em máquinas virtuais.
 O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
@@ -319,7 +330,6 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
-4. Vários núcleos.
-5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
+4. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.
-6. Programas de 32 bits.
+5. Programas de 32 bits.

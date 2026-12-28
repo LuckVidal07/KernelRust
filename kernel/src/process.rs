@@ -1002,11 +1002,8 @@ pub fn idle() {
     sweep();
     alarms();
     cpu::disable_interrupts();
-    if yield_now() {
-    } else if net::hot() {
-        cores::give_way();
-    } else {
-        cores::sleep();
+    if !yield_now() {
+        if net::hot() { cores::give_way() } else { cores::sleep() }
     }
     cpu::enable_interrupts();
 }

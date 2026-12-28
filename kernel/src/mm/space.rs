@@ -283,9 +283,7 @@ impl Memory for AddressSpace {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemError> {
         let src = data.as_ptr();
         // SAFETY: idem, com `data`.
-        self.access(addr, data.len(), USER | WRITE, |p, done, n| unsafe {
-            put(src.add(done), p, n)
-        })
+        self.access(addr, data.len(), USER | WRITE, |p, done, n| unsafe { put(src.add(done), p, n) })
     }
 }
 

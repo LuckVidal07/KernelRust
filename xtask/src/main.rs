@@ -387,10 +387,8 @@ fn firmware_variables() -> Res<PathBuf> {
 }
 
 /// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
-/// teclado atrás de um hub, com 16 núcleos e placa de rede.
-const MODERN: [&str; 16] = [
-    "-smp",
-    "16",
+/// teclado atrás de um hub, com placa de rede.
+const MODERN: [&str; 14] = [
     "-machine",
     "i8042=off,pit=off,pic=off,hpet=off",
     "-device",
@@ -460,7 +458,7 @@ fn qemu(disk: &Path, variables: Option<&Path>, bus: Bus) -> Res<Command> {
 fn run() -> Res<()> {
     image()?;
     qemu(Path::new("dist/fusao.img"), None, Bus::Sata)?
-        .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
+        .args(["-cpu", "max", "-m", "512", "-smp", "4", "-serial", "stdio"])
         .args(NETWORK)
         .status()?;
     Ok(())
@@ -471,13 +469,13 @@ fn run() -> Res<()> {
 fn test() -> Res<()> {
     let programs = build()?;
     let configs = [
-        ("basica", "qemu64", "128", Bus::Sata),
-        ("completa", "max", "512", Bus::Sata),
-        ("6gib", "max", "6144", Bus::Nvme),
-        ("pendrive", "max", "512", Bus::Usb),
+        ("basica", "qemu64", "128", "1", Bus::Sata),
+        ("completa", "max", "512", "4", Bus::Sata),
+        ("6gib", "max", "6144", "2", Bus::Nvme),
+        ("pendrive", "max", "512", "16", Bus::Usb),
     ];
     let mut running = vec![];
-    for (name, cpu, mem, bus) in configs {
+    for (name, cpu, mem, cores, bus) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
         let log = PathBuf::from(format!("target/teste-{name}.log"));
         write_disk(&disk, &programs, "selftest-exit")?;
@@ -511,7 +509,7 @@ fn test() -> Res<()> {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
         }
         let child = machine
-            .args(["-cpu", cpu, "-m", mem, "-display", "none", "-no-reboot"])
+            .args(["-cpu", cpu, "-m", mem, "-smp", cores, "-display", "none", "-no-reboot"])
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .arg("-serial")
             .arg(format!("file:{}", log.display()))

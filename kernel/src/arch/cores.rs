@@ -207,7 +207,8 @@ pub fn uses(root: u64) -> bool {
 /// inteira, na troca de tarefas, ou de a criar, com `mm::map_page`.
 pub fn flush_others(root: u64) {
     let me = me();
-    let others = || CORES[..count()].iter().enumerate().filter(|&(i, c)| i != me && c.root.load(Ordering::Relaxed) == root);
+    let others =
+        || CORES[..count()].iter().enumerate().filter(|&(i, c)| i != me && c.root.load(Ordering::Relaxed) == root);
     // As tabelas já alteradas ficam visíveis antes dos pedidos.
     fence(Ordering::SeqCst);
     for (_, c) in others() {

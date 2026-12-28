@@ -534,23 +534,9 @@ impl LinuxProcess {
             // Conhecidas e propositalmente ausentes: capacidades, NUMA, memfd_create, io_uring,
             // landlock, timer_create, inotify, signalfd, mremap, sendfile,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
-            125
-            | 126
-            | 237..=239
-            | 319
-            | 425
-            | 444
-            | 222
-            | 253
-            | 294
-            | 282
-            | 289
-            | 25
-            | 40
-            | 326
-            | 332
-            | 334
-            | 435 => Err(Nosys),
+            125 | 126 | 237..=239 | 319 | 425 | 444 | 222 | 253 | 294 | 282 | 289 | 25 | 40 | 326 | 332 | 334 | 435 => {
+                Err(Nosys)
+            }
             n => {
                 sys.log_unknown(n);
                 Err(Nosys)

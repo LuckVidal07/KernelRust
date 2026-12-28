@@ -126,7 +126,8 @@ impl Low {
         let next = |n: u64| (self.0 + n * PAGE) | PRESENT | WRITE;
         // SAFETY: idem; a tabela do kernel é só lida.
         unsafe {
-            (&mut *table(1))[256..].copy_from_slice(&(&*mm::phys_to_virt(mm::kernel_root()).cast::<[u64; 512]>())[256..]);
+            (&mut *table(1))[256..]
+                .copy_from_slice(&(&*mm::phys_to_virt(mm::kernel_root()).cast::<[u64; 512]>())[256..]);
             (*table(1))[0] = next(2);
             (*table(2))[0] = next(3);
             (*table(3))[0] = next(4);

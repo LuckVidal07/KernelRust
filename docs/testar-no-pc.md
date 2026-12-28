@@ -67,6 +67,7 @@ O registro traz os modelos das peças e dos dispositivos USB, e o que os program
 | Tela parada em "carregando o kernel" | Falha antes de o kernel assumir a tela: mande uma foto |
 | O console aparece, mas o teclado não responde | Tente outra porta USB e, se tiver, um teclado com fio |
 | `rede` diz que não há placa, ou fica sem endereço | O driver nunca rodou nesta placa: grave o `registro` e mande o arquivo |
+| Para logo depois da linha "Relógio" | Um dos núcleos parou o sistema ao ser ligado: mande uma foto |
 | "nenhum disco de dados" | O driver não leu o pendrive: tente outra porta |
 
 Para usar o pendrive normalmente de novo, apague as partições dele no Gerenciamento de Disco
@@ -74,8 +75,9 @@ do Windows ou formate-o com o próprio Rufus.
 
 ## O que esperar nesta versão
 
-- Só um núcleo do processador é usado, e a placa de vídeo só mostra a imagem que o firmware
-  preparou, sem aceleração.
+- Todos os núcleos do processador são usados: a linha "Núcleos" do início diz quantos, e
+  `nucleos medir` mostra o ganho. Isso só foi testado em máquinas virtuais.
+- A placa de vídeo só mostra a imagem que o firmware preparou, sem aceleração.
 - A rede funciona só por cabo e com placas Realtek, como a da B550M AORUS ELITE. O driver dela foi
   escrito pela documentação e testado só com a placa parecida que a máquina virtual oferece.
 - Não há Wi-Fi, som nem janelas.
