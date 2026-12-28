@@ -84,7 +84,7 @@ pub fn ready(o: &Open, alarm: &Cell<Option<u64>>, depth: u32, sys: &mut dyn Serv
                 write: st.write,
                 ended: st.ended,
                 closed: st.closed,
-                broken: st.failed,
+                broken: st.error.is_some(),
                 changes: st.changes,
             }
         }

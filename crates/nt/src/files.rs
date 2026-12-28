@@ -6,6 +6,7 @@
 
 use crate::handles::{Item, drop_item};
 use crate::io::FILE_CHUNK;
+use crate::sockets::DEVICE;
 use crate::syscall::{Args, EPOCH_1601, NtProcess, Res, code, finish_io, read_u64};
 use crate::world::Object;
 use abi::fs::{DirEntry, FileId, FsError, Info, OpenOptions, path};
@@ -147,6 +148,8 @@ pub enum Target {
     Pipe(String),
     /// A própria pasta dos canos.
     Pipes,
+    /// O dispositivo da rede.
+    Network,
 }
 
 impl NtProcess {
@@ -213,6 +216,11 @@ impl NtProcess {
             }
             (base.as_str(), name)
         } else {
+            if let Some(rest) = name.strip_prefix(DEVICE)
+                && (rest.is_empty() || rest.starts_with('\\'))
+            {
+                return Ok(Target::Network);
+            }
             let device = match name.strip_prefix(r"\Device\NamedPipe\") {
                 Some(rest) => {
                     pipes = alloc::format!("pipe\\{rest}");
@@ -284,6 +292,9 @@ impl NtProcess {
             Target::Path(p, slash) => Err((p, slash)),
             Target::Device(kind, r, w) => Ok(Open::new(kind, r && reads, w && writes, at_device(&at))),
             Target::Pipes => Ok(Open::new(Kind::Null, false, false, Position { path: PIPES.into(), ..at_device(&at) })),
+            Target::Network => {
+                Ok(Open::new(Kind::Null, true, true, Position { path: DEVICE.into(), ..at_device(&at) }))
+            }
             Target::Pipe(name) => Ok(self.connect(&name, reads, writes, at_device(&at), sys)?),
         };
         let (path, slash) = match special {
@@ -680,7 +691,7 @@ impl NtProcess {
                 let device: u32 = match open.kind {
                     Kind::Console => 0x50,
                     Kind::Null | Kind::Zero | Kind::Random => 0x15,
-                    Kind::Pipe(_) => 0x11,
+                    Kind::Pipe(_) | Kind::Socket(_) => 0x11,
                     _ => 7,
                 };
                 // FILE_READ_ONLY_DEVICE distingue os dois lados do console.

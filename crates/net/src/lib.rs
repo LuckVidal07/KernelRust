@@ -416,6 +416,14 @@ impl Stack {
         self.clean();
     }
 
+    /// `id` passa a ser a conexão que `new` era, e a que ele tinha se fecha.
+    pub fn replace(&mut self, id: SocketId, new: SocketId) {
+        if let Some(e) = self.entries.remove(&new.0) {
+            self.close(id);
+            self.entries.insert(id.0, e);
+        }
+    }
+
     /// Retira as conexões largadas que já terminaram e as pontas sem uso.
     fn clean(&mut self) {
         let now = self.now;
@@ -873,7 +881,7 @@ impl Stack {
     fn look(&mut self, id: SocketId) -> Option<(Seen, Status)> {
         let e = self.entries.get(&id.0)?;
         let failed = e.error.is_some();
-        let mut st = Status { failed, changes: e.changes, ..Status::default() };
+        let mut st = Status { error: e.error, changes: e.changes, ..Status::default() };
         let mut ready_count = 0;
         match &e.kind {
             // Como no Linux, um soquete sem conexão se diz pronto e encerrado.

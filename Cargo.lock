@@ -862,6 +862,7 @@ name = "ws2_32"
 version = "0.12.0"
 dependencies = [
  "apoio",
+ "ntabi",
 ]
 
 [[package]]

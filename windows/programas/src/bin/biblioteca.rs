@@ -103,11 +103,6 @@ unsafe extern "system" {
     fn MapViewOfFile(h: usize, acesso: u32, alto: u32, baixo: u32, n: usize) -> *mut u8;
     fn UnmapViewOfFile(p: *const u8) -> i32;
 }
-#[link(name = "ws2_32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn WSAStartup(versao: u16, dados: *mut [u64; 51]) -> i32;
-    fn socket(familia: i32, tipo: i32, protocolo: i32) -> usize;
-}
 
 // Uma função em C++ equivaleria a:
 //
@@ -550,11 +545,6 @@ fn fibras() -> bool {
         volta && PASSOS.load(SeqCst) == 150 && FlsGetValue(local) == 99 && FlsFree(local) != 0
     }
 }
-fn sem_rede() -> bool {
-    // SAFETY: área do tamanho da estrutura.
-    unsafe { WSAStartup(0x202, &mut [0; 51]) == 0 && socket(2, 1, 0) == usize::MAX && GetLastError() == 10050 }
-}
-
 fn arquivos() -> bool {
     let nome = w(b"C:\\tmp\\biblioteca.txt\0");
     let nome = nome.as_ptr();
@@ -605,7 +595,7 @@ fn arquivos() -> bool {
 #[unsafe(no_mangle)]
 extern "system" fn mainCRTStartup() -> u32 {
     type Teste = (&'static str, fn() -> bool);
-    const TESTES: [Teste; 12] = [
+    const TESTES: [Teste; 11] = [
         ("catch no formato compacto", catch_compacto),
         ("tipos em tempo de execução", tipos),
         ("printf", formatar),
@@ -616,7 +606,6 @@ extern "system" fn mainCRTStartup() -> u32 {
         ("datas", datas),
         ("memória e contas", memoria_e_contas),
         ("fibras", fibras),
-        ("sem rede", sem_rede),
         ("arquivos", arquivos),
     ];
     let disco = "disco".encode_utf16().eq(arguments().iter().copied());

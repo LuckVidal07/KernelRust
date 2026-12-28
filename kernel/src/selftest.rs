@@ -56,6 +56,7 @@ const TESTS: &[Test] = &[
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
     ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
     ("exceções em programa Windows", exception_program),
+    ("conexões em programa Windows, sem sair da sandbox", || run_program("conexoes.exe") == Some(0)),
     ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),

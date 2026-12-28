@@ -6,15 +6,13 @@ use crate::syscall::Errno::{self, *};
 use crate::syscall::{LinuxProcess, NS, Res, read_words};
 use abi::io::{Kind, Open, Position, Socket};
 use abi::net::{NetError, Setting, SocketAddr};
+use abi::transfer::{self, Got, Parts, Stop};
 use abi::{Memory, Outcome, Services, SyscallRegs};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::net::{Ipv4Addr, Ipv6Addr};
 
 const INET: u64 = 2;
 const INET6: u64 = 10;
-/// Maior trecho copiado por vez entre o programa e a rede. Cabe qualquer mensagem.
-const PART: usize = 64 << 10;
 const MAX_PARTS: u64 = 1024;
 /// Bytes que esperam pelo programa ou pela rede, como `getsockopt` os relata.
 const BUFFER: u32 = 128 << 10;
@@ -58,26 +56,25 @@ impl From<NetError> for Errno {
     }
 }
 
+impl From<Stop> for Errno {
+    fn from(e: Stop) -> Self {
+        match e {
+            Stop::Wait => Again,
+            Stop::Net(e) => e.into(),
+            Stop::Memory(e) => e.into(),
+        }
+    }
+}
+
 /// Lê um endereço. `None` para a família que significa "nenhum".
 fn read_address(mem: &mut dyn Memory, at: u64, len: u64) -> Result<Option<SocketAddr>, Errno> {
-    let mut b = [0; 28];
     if !(2..=128).contains(&len) {
         return Err(Inval);
     }
-    let n = (len as usize).min(b.len());
-    mem.read(at, &mut b[..n])?;
-    let port = u16::from_be_bytes([b[2], b[3]]);
-    match u64::from(u16::from_le_bytes([b[0], b[1]])) {
-        0 => Ok(None),
-        INET if n >= 16 => Ok(Some(SocketAddr::new(Ipv4Addr::new(b[4], b[5], b[6], b[7]).into(), port))),
-        // O escopo pode faltar.
-        INET6 if n >= 24 => {
-            let ip = Ipv6Addr::from(core::array::from_fn::<u8, 16, _>(|i| b[8 + i]));
-            Ok(Some(SocketAddr::new(ip.into(), port)))
-        }
-        INET | INET6 => Err(Inval),
-        _ => Err(Afnosupport),
-    }
+    let mut b = [0; transfer::ADDRESS];
+    let b = &mut b[..(len as usize).min(transfer::ADDRESS)];
+    mem.read(at, b)?;
+    Ok(transfer::read_address(b, INET6 as u16)?)
 }
 
 /// Escreve um endereço no espaço que o programa ofereceu, e o tamanho dele inteiro.
@@ -91,86 +88,25 @@ fn write_address(mem: &mut dyn Memory, a: Option<SocketAddr>, out: u64, len_at: 
     if room > i32::MAX as u32 {
         return Err(Inval);
     }
-    let bytes = a.map_or(Vec::new(), encode);
+    let bytes = a.map_or(Vec::new(), |a| transfer::write_address(a, INET6 as u16));
     mem.write(out, &bytes[..bytes.len().min(room as usize)])?;
     mem.write(len_at, &(bytes.len() as u32).to_le_bytes())?;
     Ok(())
 }
 
-fn encode(a: SocketAddr) -> Vec<u8> {
-    let mut b = Vec::with_capacity(28);
-    let family = if a.is_ipv4() { INET } else { INET6 };
-    b.extend((family as u16).to_le_bytes());
-    b.extend(a.port().to_be_bytes());
-    match a {
-        SocketAddr::V4(a) => {
-            b.extend(a.ip().octets());
-            b.extend([0; 8]);
-        }
-        SocketAddr::V6(a) => {
-            b.extend([0; 4]);
-            b.extend(a.ip().octets());
-            b.extend(a.scope_id().to_le_bytes());
-        }
+/// `iovec` do programa.
+fn vector(mem: &mut dyn Memory, iov: u64, count: u64) -> Result<Parts, Errno> {
+    if count > MAX_PARTS {
+        return Err(Msgsize);
     }
-    b
-}
-
-/// Trechos da memória do programa que uma chamada lê ou escreve como um só.
-struct Parts(Vec<(u64, u64)>);
-
-impl Parts {
-    fn vector(mem: &mut dyn Memory, iov: u64, count: u64) -> Result<Self, Errno> {
-        if count > MAX_PARTS {
-            return Err(Msgsize);
-        }
-        let mut all = Vec::new();
-        let mut total = 0u64;
-        for i in 0..count {
-            let [base, len] = read_words(mem, iov.checked_add(i * 16).ok_or(Fault)?)?;
-            total = total.checked_add(len).filter(|&t| t <= i64::MAX as u64).ok_or(Inval)?;
-            all.push((base, len));
-        }
-        Ok(Self(all))
+    let mut all = Vec::new();
+    let mut total = 0u64;
+    for i in 0..count {
+        let [base, len] = read_words(mem, iov.checked_add(i * 16).ok_or(Fault)?)?;
+        total = total.checked_add(len).filter(|&t| t <= i64::MAX as u64).ok_or(Inval)?;
+        all.push((base, len));
     }
-    fn len(&self) -> u64 {
-        self.0.iter().map(|p| p.1).sum()
-    }
-    /// Os trechos a partir de `skip`, com no máximo `most` bytes ao todo.
-    fn after(&self, mut skip: u64, most: usize) -> impl Iterator<Item = (u64, usize)> {
-        let mut left = most as u64;
-        self.0.iter().filter_map(move |&(base, len)| {
-            let cut = skip.min(len);
-            skip -= cut;
-            let n = (len - cut).min(left);
-            left -= n;
-            (n > 0).then_some((base.wrapping_add(cut), n as usize))
-        })
-    }
-    fn gather(&self, mem: &mut dyn Memory, skip: u64, most: usize) -> Result<Vec<u8>, Errno> {
-        let mut out = Vec::new();
-        for (at, n) in self.after(skip, most) {
-            let start = out.len();
-            out.resize(start + n, 0);
-            mem.read(at, &mut out[start..])?;
-        }
-        Ok(out)
-    }
-    fn scatter(&self, mem: &mut dyn Memory, skip: u64, mut data: &[u8]) -> Result<(), Errno> {
-        for (at, n) in self.after(skip, data.len()) {
-            let (now, rest) = data.split_at(n);
-            mem.write(at, now)?;
-            data = rest;
-        }
-        Ok(())
-    }
-}
-
-/// Resultado de uma leitura: bytes, tamanho inteiro da mensagem e remetente.
-struct Got {
-    len: u64,
-    full: u64,
-    from: Option<SocketAddr>,
+    Ok(Parts(all))
 }
 
 fn setting(level: u64, name: u64) -> Option<Setting> {
@@ -260,11 +196,11 @@ impl LinuxProcess {
         let one = || Parts(alloc::vec![(b, c)]);
         match r.rax {
             0 | 19 => {
-                let parts = if r.rax == 0 { one() } else { Parts::vector(sys.memory(), b, c)? };
+                let parts = if r.rax == 0 { one() } else { vector(sys.memory(), b, c)? };
                 Ok(self.receive_from(s, &parts, 0, nonblocking, sys)?.len)
             }
             1 | 20 => {
-                let parts = if r.rax == 1 { one() } else { Parts::vector(sys.memory(), b, c)? };
+                let parts = if r.rax == 1 { one() } else { vector(sys.memory(), b, c)? };
                 self.send_to(s, &parts, None, 0, nonblocking, sys)
             }
             42 => {
@@ -363,29 +299,20 @@ impl LinuxProcess {
         if flags & !(flags::DONT_WAIT | flags::NO_SIGNAL | flags::MORE) != 0 {
             return Err(Opnotsupp);
         }
-        let len = parts.len();
-        if !s.stream && len > PART as u64 {
-            return Err(Msgsize);
-        }
         let mut done = self.threads.of(sys).progress;
-        loop {
-            let result = parts
-                .gather(sys.memory(), done, PART)
-                .and_then(|data| sys.net().send(s.id, &data, to).map_err(Errno::from));
-            match result {
-                Ok(n) if s.stream && done + (n as u64) < len => done += n as u64,
-                Ok(n) => return Ok(done + n as u64),
-                Err(Again) if !nonblocking && flags & flags::DONT_WAIT == 0 => {
-                    self.threads.of(sys).progress = done;
-                    return Err(Blocked);
+        let result = transfer::send(s, parts, to, &mut done, sys);
+        match result {
+            Ok(n) => Ok(n),
+            Err(Stop::Wait) if !nonblocking && flags & flags::DONT_WAIT == 0 => {
+                self.threads.of(sys).progress = done;
+                Err(Blocked)
+            }
+            Err(Stop::Wait) if done > 0 => Ok(done),
+            Err(e) => {
+                if e == Stop::Net(NetError::Closed) && s.stream && flags & flags::NO_SIGNAL == 0 {
+                    self.raise(signals::PIPE, sys);
                 }
-                Err(_) if done > 0 => return Ok(done),
-                Err(e) => {
-                    if e == Pipe && s.stream && flags & flags::NO_SIGNAL == 0 {
-                        self.raise(signals::PIPE, sys);
-                    }
-                    return Err(e);
-                }
+                Err(e.into())
             }
         }
     }
@@ -405,26 +332,14 @@ impl LinuxProcess {
         if flags & !(PEEK | TRUNCATED | DONT_WAIT | WAIT_ALL | NO_SIGNAL | CLOEXEC) != 0 {
             return Err(Opnotsupp);
         }
-        let len = parts.len();
-        let all = s.stream && flags & WAIT_ALL != 0 && flags & PEEK == 0;
         let mut done = self.threads.of(sys).progress;
-        loop {
-            let mut buf = alloc::vec![0; (len - done).min(PART as u64) as usize];
-            let (n, full, from) = match sys.net().receive(s.id, &mut buf, flags & PEEK != 0) {
-                Ok(g) => (g.len, g.full, g.from),
-                Err(NetError::Again) if !nonblocking && flags & DONT_WAIT == 0 => {
-                    self.threads.of(sys).progress = done;
-                    return Err(Blocked);
-                }
-                Err(_) if done > 0 => (0, 0, None),
-                Err(e) => return Err(e.into()),
-            };
-            parts.scatter(sys.memory(), done, &buf[..n])?;
-            done += n as u64;
-            if !all || n == 0 || done >= len {
-                let from = from.filter(|_| !s.stream);
-                return Ok(Got { len: done, full: if s.stream { done } else { full as u64 }, from });
+        match transfer::receive(s, parts, flags & PEEK != 0, flags & WAIT_ALL != 0, &mut done, sys) {
+            Err(Stop::Wait) if !nonblocking && flags & DONT_WAIT == 0 => {
+                self.threads.of(sys).progress = done;
+                Err(Blocked)
             }
+            Err(Stop::Wait) if done > 0 => Ok(Got { len: done, full: done, from: None }),
+            r => Ok(r?),
         }
     }
 
@@ -434,13 +349,13 @@ impl LinuxProcess {
         if control != 0 {
             check_extras(sys.memory(), control, control_len)?;
         }
-        let parts = Parts::vector(sys.memory(), iov, count)?;
+        let parts = vector(sys.memory(), iov, count)?;
         self.send_to(s, &parts, to, flags, nonblocking, sys)
     }
 
     fn receive_message(&mut self, s: &Socket, at: u64, flags: u64, nonblocking: bool, sys: &mut dyn Services) -> Res {
         let [name, _, iov, count] = read_words(sys.memory(), at)?;
-        let parts = Parts::vector(sys.memory(), iov, count)?;
+        let parts = vector(sys.memory(), iov, count)?;
         let got = self.receive_from(s, &parts, flags, nonblocking, sys)?;
         let mem = sys.memory();
         write_address(mem, got.from, name, at + 8)?;

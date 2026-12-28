@@ -131,7 +131,7 @@ fn a_connection_inside_the_computer() {
     s.close(d);
     s.poll(5);
     assert_eq!(s.receive_from(c, &mut b, false).unwrap().len, 0);
-    assert!(s.status(c).closed && !s.status(c).failed);
+    assert!(s.status(c).closed && s.status(c).error.is_none());
     s.close(c);
     s.close(l);
     for t in 6..20 {
@@ -147,7 +147,7 @@ fn refusals_and_resets() {
     assert_eq!(s.receive_from(c, &mut [0], false), Err(NotConnected));
     assert_eq!(s.connect(c, Some(at("127.0.0.1:9"))), Err(InProgress));
     s.poll(1);
-    assert!(s.status(c).failed);
+    assert!(s.status(c).error.is_some());
     assert_eq!(s.connect(c, Some(at("127.0.0.1:9"))), Err(Refused));
     assert_eq!(s.connect(c, Some(at("10.1.2.3:80"))), Err(Unreachable));
     assert_eq!(s.connect(c, Some(at("[::1]:80"))), Err(WrongFamily));
@@ -158,7 +158,7 @@ fn refusals_and_resets() {
     s.close(d);
     s.poll(3);
     let st = s.status(c);
-    assert!(st.failed && st.read && st.write && st.closed, "{st:?}");
+    assert!(st.error.is_some() && st.read && st.write && st.closed, "{st:?}");
     assert_eq!(s.receive_from(c, &mut [0; 4], false), Err(Reset));
     assert_eq!(s.receive_from(c, &mut [0; 4], false).unwrap().len, 0);
     assert_eq!(s.send(c, b"x", None), Err(Closed));
@@ -343,7 +343,7 @@ fn many_arrive_at_once() {
     // Sem ninguém do outro lado, a tentativa termina.
     let c = p.a.open(0, true, false).unwrap();
     assert_eq!(p.a.connect(c, Some(at("10.0.0.77:80"))), Err(InProgress));
-    p.until(|p| p.a.status(c).failed);
+    p.until(|p| p.a.status(c).error.is_some());
     assert_eq!(p.a.connect(c, None), Err(TimedOut));
 }
 

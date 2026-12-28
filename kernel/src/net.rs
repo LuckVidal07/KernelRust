@@ -187,6 +187,9 @@ impl Network for View {
         poll();
         r
     }
+    fn replace(&mut self, id: SocketId, new: SocketId) {
+        with(|s| s.replace(id, new));
+    }
     fn status(&mut self, id: SocketId) -> Status {
         with(|s| s.status(id))
     }

@@ -52,7 +52,8 @@ pub struct Status {
     pub ended: bool,
     /// Nenhum dos dois lados vai mais enviar, ou nunca houve conexão.
     pub closed: bool,
-    pub failed: bool,
+    /// Erro ainda não contado ao programa.
+    pub error: Option<NetError>,
     pub connected: bool,
     pub listening: bool,
     /// Bytes que podem ser lidos agora.
@@ -110,6 +111,7 @@ impl Network for Offline {
     fn shutdown(&mut self, _: SocketId, _: bool, _: bool) -> Result<(), NetError> {
         Err(NetError::Denied)
     }
+    fn replace(&mut self, _: SocketId, _: SocketId) {}
     fn status(&mut self, _: SocketId) -> Status {
         Status::default()
     }
@@ -145,6 +147,8 @@ pub trait Network {
     fn send(&mut self, id: SocketId, data: &[u8], to: Option<SocketAddr>) -> Result<usize, NetError>;
     /// `keep`: deixa os dados para a próxima leitura.
     fn receive(&mut self, id: SocketId, buf: &mut [u8], keep: bool) -> Result<Received, NetError>;
+    /// `id` passa a ser a conexão que `new` era.
+    fn replace(&mut self, id: SocketId, new: SocketId);
     fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> Result<(), NetError>;
     fn status(&mut self, id: SocketId) -> Status;
     fn local(&mut self, id: SocketId) -> Option<SocketAddr>;
