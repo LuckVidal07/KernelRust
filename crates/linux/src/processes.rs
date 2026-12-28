@@ -1,6 +1,6 @@
 //! Processos: `fork`, `exec`, `wait`, grupos, e esperas em vários descritores.
 
-use crate::files::{Ready, Table};
+use crate::files::Table;
 use crate::signals::Actions;
 use crate::syscall::{Errno, LinuxProcess, Res, optional, pair, read_words};
 use crate::threads::{Thread, Threads};
@@ -109,6 +109,7 @@ impl LinuxProcess {
             files: self.files.inherit(false),
             actions: self.actions.clone(),
             children: Vec::new(),
+            auxv: self.auxv.clone(),
             program: self.program.clone(),
             threads: Threads::starting(Thread::new(clear, signals)),
             ..*self
@@ -309,7 +310,7 @@ impl LinuxProcess {
     }
 
     /// Fixa o prazo na primeira tentativa. `true` se ele já passou.
-    fn expired(
+    pub fn expired(
         &mut self,
         timeout: impl FnOnce(&mut dyn Services) -> Result<Option<u64>, Errno>,
         sys: &mut dyn Services,
@@ -325,7 +326,7 @@ impl LinuxProcess {
         Ok(until.is_some_and(|t| sys.uptime_ns() >= t))
     }
 
-    fn timespec(at: u64, unit: u64, sys: &mut dyn Services) -> Result<Option<u64>, Errno> {
+    pub fn timespec(at: u64, unit: u64, sys: &mut dyn Services) -> Result<Option<u64>, Errno> {
         if at == 0 {
             return Ok(None);
         }
@@ -338,10 +339,6 @@ impl LinuxProcess {
 
     /// `poll` e `ppoll`.
     pub fn poll(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
-        const IN: u16 = 0x41; // IN e RDNORM
-        const OUT: u16 = 0x104;
-        const ERR: u16 = 8;
-        const HUP: u16 = 0x10;
         const INVALID: u16 = 0x20;
         let (fds, count) = (r.rdi, r.rsi);
         if count > MAX_POLL {
@@ -365,12 +362,7 @@ impl LinuxProcess {
             } else {
                 match self.files.ready(fd as u64, sys) {
                     Err(_) => INVALID,
-                    Ok(Ready { read, write, closed }) => {
-                        let writing = if closed && write { ERR } else { 0 };
-                        (wanted & (if read { IN } else { 0 } | if write { OUT } else { 0 }))
-                            | writing
-                            | if closed && !write { HUP } else { 0 }
-                    }
+                    Ok(ready) => ready.events(wanted.into()) as u16,
                 }
             };
             hits += u64::from(found != 0);

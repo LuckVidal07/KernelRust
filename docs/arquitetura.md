@@ -65,7 +65,8 @@ a liga aos processos.
 - **Arquivos:** as camadas Linux e Windows só recebem o disco por uma `View`. Ela troca `/tmp`
   e `/users/usuario` pelas pastas do programa em `/sandbox`, e responde que não existe a
   tudo o que não foi liberado. `/sandbox` e `/sistema` não são alcançadas nem com permissão
-  para o disco inteiro, e `/bin` e `/windows` nunca aceitam gravação.
+  para o disco inteiro. `/bin`, `/usr`, `/lib`, `/lib64` e `/windows` são de todos os programas
+  e nunca aceitam gravação.
 - **Processos e objetos:** um programa só vê, encerra ou abre os da mesma sandbox. Nomes de
   eventos, mutexes, grupos e canos valem só dentro dela.
 - **Herança:** o que um programa inicia fica na sandbox dele, com as mesmas permissões. Assim,
@@ -110,11 +111,25 @@ PE vai para NT, ELF vai para Linux.
 - **Linux:** a interface estável são as chamadas de sistema, documentadas
   publicamente. A camada as implementa direto. Hoje atende memória, console, arquivos,
   tempo, identificação, threads (`clone` e `futex`), processos (`fork`, `vfork`,
-  `execve`, `wait4`), canos e sinais.
+  `execve`, `wait4`), canos, sinais, `epoll`, `eventfd`, `timerfd`, pares de soquetes locais e
+  travas de arquivo.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
   mudam entre versões do Windows. As DLLs são próprias, em Rust, com números de chamada
   nossos. O kernel mapeia o programa e a `ntdll`; ela, já com as permissões do programa,
   liga as outras DLLs.
+
+### Programas dinâmicos do Linux
+
+Um ELF dinâmico traz o nome de um carregador (`/lib64/ld-linux-x86-64.so.2`). O kernel mapeia
+os dois, cada um em um endereço sorteado, e começa pelo carregador, que recebe pelo vetor
+auxiliar onde está o programa. Achar e ligar as bibliotecas é trabalho dele, já com as
+permissões do programa e pela mesma `View` da sandbox. Se o carregador não estiver no
+disco, o programa é recusado com o nome do que falta.
+
+As bibliotecas são as do Ubuntu, sem alteração, em vez de versões próprias como no Windows:
+são software livre, e a interface estável do Linux está nas chamadas de sistema, que são
+nossas. `/bin/x` é procurado também em `/usr/bin/x`, porque o FAT32 não tem o atalho que as
+distribuições usam.
 
 ### DLLs do sistema
 
@@ -171,7 +186,17 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - `clone` só cria threads. `futex` atende esperar, acordar e transferir; mutexes com
   herança de prioridade ou "robustos" não são atendidos.
 - Os sinais que param um programa (`SIGSTOP`, `SIGTSTP`) são ignorados.
-- A máscara de sinais de `ppoll` e `pselect` é ignorada.
+- A máscara de sinais de `ppoll`, `pselect` e `epoll_pwait` é ignorada.
+- Mapear um arquivo é copiá-lo. `MAP_SHARED` com gravação sobre um arquivo é recusado, e uma
+  área anônima com `MAP_SHARED` deixa de ser comum depois do `fork`. Não há `/dev/shm`: por
+  isso `sem_open` e o `multiprocessing` do Python falham.
+- As travas de `fcntl` são soltas no `execve`, e `F_SETLKW` não detecta impasses.
+- Dos soquetes, só existe `socketpair`. Os de rede são recusados.
+- `memfd_create`, `inotify`, `signalfd`, `timer_create`, `mremap`, `statx`, `io_uring` e
+  `clone3` respondem que não existem; os programas testados usam a alternativa.
+- Compiladores JIT, como o do Node.js, param por causa da recusa a páginas graváveis e
+  executáveis.
+- Um programa pode ter até 256 MiB no disco.
 - Os tempos de processador em `wait4`, `times` e `getrusage` não são medidos.
 
 ### Limites da camada Windows
@@ -223,8 +248,11 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - Programas de 64 bits vêm primeiro, porque o alvo são os programas atuais. Os de 32
   bits, comuns na época do Windows XP, ficam para depois.
 - `/` e `C:\` são o mesmo volume, em vez de um disco para cada sistema.
+- As bibliotecas do Linux são as do Ubuntu 26.04, a versão de suporte longo mais nova. Um
+  programa feito para uma glibc mais nova que a 2.43 não abre.
 - As dependências externas em Rust são `uefi` (carregador), `spleen-font` (fonte
-  da tela), `libm` (contas da biblioteca C) e `fatfs` e `gpt` (só na geração do disco).
+  da tela), `libm` (contas da biblioteca C) e, só na geração do disco, `fatfs`, `gpt`, `tar`,
+  `ruzstd` e `sha2`.
 
 ## Limites atuais
 
@@ -236,7 +264,7 @@ O relógio tem resolução de 10 ms.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Programas dinâmicos no Linux.
+1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
 4. Rede, com uma permissão própria na sandbox.

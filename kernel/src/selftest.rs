@@ -48,6 +48,7 @@ const TESTS: &[Test] = &[
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
+    ("esperas e travas em programa Linux", || run_program("eventos") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
     ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
@@ -57,14 +58,22 @@ const TESTS: &[Test] = &[
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
-/// Roda os testes. Sem disco, os que precisam dele são pulados, e com `complete` isso
-/// conta como falha.
+/// Só com as bibliotecas do Linux no disco.
+const LIBRARY_TESTS: &[Test] = &[
+    ("programa Linux com as bibliotecas do disco", || run_program("dinamico") == Some(0)),
+    ("programas dinâmicos devolvem toda a memória", library_leaks),
+];
+
+/// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
+/// `complete` isso conta como falha.
 pub fn run(complete: bool) -> bool {
     crate::sandbox::QUIET.store(true, Ordering::Relaxed);
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
+    let libraries = Shared.stat("/lib64/ld-linux-x86-64.so.2").is_ok();
+    let library_tests = if libraries { LIBRARY_TESTS } else { &[] };
     let mut passed = 0;
-    for (name, test) in TESTS.iter().chain(disk_tests) {
+    for (name, test) in TESTS.iter().chain(disk_tests).chain(library_tests) {
         let ok = test();
         passed += usize::from(ok);
         console::set_color(if ok { console::OK } else { console::ERROR });
@@ -72,13 +81,16 @@ pub fn run(complete: bool) -> bool {
         console::set_color(console::TEXT);
         println!("{name}");
     }
-    let total = TESTS.len() + disk_tests.len();
+    let total = TESTS.len() + disk_tests.len() + library_tests.len();
     crate::sandbox::QUIET.store(false, Ordering::Relaxed);
     println!("Autoteste: {passed} de {total} passaram");
     if !disk {
         println!("Sem disco de dados: {} testes de arquivos foram pulados", DISK_TESTS.len());
     }
-    passed == total && (disk || !complete)
+    if disk && !libraries {
+        println!("Sem as bibliotecas do Linux: programas dinâmicos não vão abrir");
+    }
+    passed == total && (libraries || !complete)
 }
 
 fn exceptions() -> bool {
@@ -286,6 +298,7 @@ fn process_leaks() -> bool {
             run_program("excecoes.exe cxx");
             run_program("biblioteca.exe");
             run_program("processos");
+            run_program("eventos");
             run_program("processos.exe");
         }
         true
@@ -322,6 +335,11 @@ fn keeps_memory(work: impl Fn() -> bool) -> bool {
         (clean, needed) = (0, 2);
     }
     false
+}
+
+fn library_leaks() -> bool {
+    run_program("dinamico");
+    keeps_memory(|| (0..3).all(|_| run_program("dinamico") == Some(0)))
 }
 
 fn temporary() {
