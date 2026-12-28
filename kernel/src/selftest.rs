@@ -2,7 +2,7 @@
 
 use crate::arch::{cpu, timer, trap};
 use crate::disk::{self, Shared};
-use crate::{console, mm, print, println, process};
+use crate::{console, gpu, mm, print, println, process, vulkan};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -27,6 +27,11 @@ const DISK_TESTS: &[Test] = &[
     ("vários programas usam o disco ao mesmo tempo", disk_sharing),
     ("programa encerrado não deixa arquivos abertos", disk_leaks),
 ];
+
+/// Só rodam com a placa virtio-gpu e, o segundo grupo, com Vulkan no hospedeiro.
+const SCREEN_TESTS: &[Test] = &[("vídeo: atualiza a tela e resiste a um pedido inválido", gpu::check)];
+const VULKAN_TESTS: &[Test] =
+    &[("Vulkan desenha um triângulo com as cores certas", triangle), ("Vulkan devolve toda a memória", vulkan_leaks)];
 
 const TESTS: &[Test] = &[
     ("exceções são tratadas e o kernel continua", exceptions),
@@ -59,8 +64,11 @@ const TESTS: &[Test] = &[
 pub fn run(complete: bool) -> bool {
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
+    let screen_tests = if gpu::present() { SCREEN_TESTS } else { &[] };
+    let vulkan_tests = if gpu::has_vulkan() { VULKAN_TESTS } else { &[] };
+    let tests = || TESTS.iter().chain(disk_tests).chain(screen_tests).chain(vulkan_tests);
     let mut passed = 0;
-    for (name, test) in TESTS.iter().chain(disk_tests) {
+    for (name, test) in tests() {
         let ok = test();
         passed += usize::from(ok);
         console::set_color(if ok { console::OK } else { console::ERROR });
@@ -68,7 +76,7 @@ pub fn run(complete: bool) -> bool {
         console::set_color(console::TEXT);
         println!("{name}");
     }
-    let total = TESTS.len() + disk_tests.len();
+    let total = tests().count();
     println!("Autoteste: {passed} de {total} passaram");
     if !disk {
         println!("Sem disco de dados: {} testes de arquivos foram pulados", DISK_TESTS.len());
@@ -278,6 +286,23 @@ fn process_leaks() -> bool {
         run_program("processos.exe");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
+}
+
+fn triangle() -> bool {
+    let result = vulkan::check_triangle();
+    if result != Ok(true) {
+        println!("         {result:?}");
+    }
+    result == Ok(true)
+}
+
+fn vulkan_leaks() -> bool {
+    let free = || {
+        let ok = vulkan::check_triangle() == Ok(true);
+        (ok, mm::stats().free_frames, mm::stats().heap_free)
+    };
+    let first = free();
+    first.0 && first == free()
 }
 
 fn temporary() {

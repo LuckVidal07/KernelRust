@@ -82,8 +82,22 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
     cargo xtask imagem   # gera dist/fusao.img e dist/fusao.vhd
     cargo xtask rodar    # gera e abre no QEMU
-    cargo xtask testar   # inicia três máquinas virtuais e confere o autoteste
+    cargo xtask testar   # inicia quatro máquinas virtuais e confere o autoteste
     cargo test           # testes que não precisam de máquina virtual
+
+### Com Vulkan
+
+    cargo xtask rodar vulkan    # depois, digite "vulkan" no console do Fusao
+    cargo xtask testar vulkan
+
+O comando `vulkan` mostra um triângulo girando, desenhado pelo Vulkan do computador
+hospedeiro. **Jogos e programas ainda não têm acesso ao Vulkan nem ao DirectX**: por
+enquanto, só o próprio kernel o usa. As etapas estão em [docs/graficos.md](docs/graficos.md).
+
+O hospedeiro precisa ser Linux (a documentação do QEMU pede o 6.13 ou mais novo), com
+QEMU 10.2.2 ou mais novo, `virglrenderer` com Venus e um driver com Vulkan 1.3. Serve o
+`lavapipe`, do Mesa, que dispensa placa de vídeo. O QEMU 10.2.1 fecha sozinho durante o
+teste, por um defeito dele já corrigido.
 
 ## Pastas
 
@@ -94,6 +108,7 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 | `crates/base` | Memória, tabelas de páginas e leitura de ELF, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
 | `crates/cmd` | Linguagem do `cmd.exe` |
+| `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/abi` | Contrato entre o kernel e as camadas |
 | `crates/linux` | Camada Linux |
 | `crates/nt` | Camada NT, parte do kernel |
@@ -102,4 +117,5 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 | `programas` | Programas Linux de exemplo e de teste |
 | `xtask` | Geração do disco e testes |
 
-Decisões e próximos passos: [docs/arquitetura.md](docs/arquitetura.md).
+Decisões e próximos passos: [docs/arquitetura.md](docs/arquitetura.md) e, para Vulkan e
+DirectX 12, [docs/graficos.md](docs/graficos.md).

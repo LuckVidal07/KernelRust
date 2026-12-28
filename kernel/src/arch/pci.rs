@@ -29,6 +29,42 @@ impl Function {
         }
     }
 
+    pub fn vendor_and_device(self) -> (u16, u16) {
+        let id = self.read(0);
+        (id as u16, (id >> 16) as u16)
+    }
+
+    /// Posições das capacidades com este número.
+    pub fn capabilities(self, id: u8) -> impl Iterator<Item = u32> {
+        let mut at = if self.read(4) >> 20 & 1 != 0 { self.read(0x34) & 0xfc } else { 0 };
+        // O limite impede que uma lista em círculo prenda o kernel.
+        core::iter::repeat_with(move || {
+            let here = (at >= 0x40).then_some(at)?;
+            let head = self.read(here);
+            at = head >> 8 & 0xfc;
+            Some((here, head as u8))
+        })
+        .take(48)
+        .map_while(|c| c)
+        .filter(move |c| c.1 == id)
+        .map(|c| c.0)
+    }
+
+    /// Endereço físico de uma área de memória do dispositivo.
+    pub fn memory_bar(self, index: u32) -> Option<u64> {
+        if index > 5 {
+            return None;
+        }
+        let low = self.read(0x10 + index * 4);
+        let high = match low >> 1 & 3 {
+            0 => 0,
+            2 if index < 5 => self.read(0x14 + index * 4),
+            _ => return None,
+        };
+        let base = u64::from(high) << 32 | u64::from(low & !0xf);
+        (low & 1 == 0 && base != 0).then_some(base)
+    }
+
     /// Classe, subclasse e interface de programação.
     pub fn class(self) -> u32 {
         self.read(8) >> 8

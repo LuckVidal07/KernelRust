@@ -73,6 +73,13 @@ Proteções dos dados de quem usa:
 Limites: arquivos de até 4 GiB, sem permissões, donos ou atalhos. `chmod` e `chown`
 são aceitas sem efeito, e `link` e `symlink` são recusadas.
 
+## Vídeo
+
+O console começa no vídeo do firmware. Se houver uma placa virtio-gpu, passa para ela: a
+tela vira uma área da memória do kernel, e o relógio envia ao hospedeiro só as linhas que
+mudaram. Com um hospedeiro que ofereça Vulkan, o kernel também envia comandos a ele. Ver
+[graficos.md](graficos.md).
+
 ## Camadas de compatibilidade
 
 As duas ficam lado a lado sobre serviços neutros do kernel. Cada processo recebe
@@ -199,7 +206,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 ## Limites atuais
 
 Um só núcleo, teclado PS/2 em disposição americana, sem rede, USB ou discos
-NVMe e IDE. Os horários dos arquivos são gravados em UTC. O vídeo é o que o firmware entrega, sem aceleração.
+NVMe e IDE. Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de
+uma placa virtio-gpu, e nenhum programa tem acesso à aceleração.
 O relógio tem resolução de 10 ms.
 
 ## Próximos passos sugeridos
@@ -211,6 +219,7 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 3. `iostream` e `locale` da `msvcp140`.
 4. Janelas e desenho (`user32` e `gdi32`), com mouse.
 5. Rede.
-6. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
-   recentes também dependem de firmware assinado pelo fabricante.
+6. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+   NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
+   firmware assinado pelo fabricante.
 7. Programas de 32 bits.

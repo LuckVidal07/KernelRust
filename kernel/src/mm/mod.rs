@@ -92,10 +92,19 @@ pub fn map_page(virt: u64, phys: u64) -> Result<(), MapError> {
 
 /// Mapeia registradores de um dispositivo e devolve o endereço virtual.
 pub fn map_device(phys: u64, len: u64) -> Option<u64> {
+    map_outside(phys, len, UNCACHED)
+}
+
+/// Mapeia memória comum que um dispositivo oferece, com cache.
+pub fn map_shared(phys: u64, len: u64) -> Option<u64> {
+    map_outside(phys, len, 0)
+}
+
+fn map_outside(phys: u64, len: u64, cache: u64) -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(DEVICES);
     let (start, end) = (phys & !(PAGE - 1), align_up(phys.checked_add(len)?, PAGE));
     let virt = NEXT.fetch_add(end - start, Ordering::Relaxed);
-    with_tables(|m| m.map(virt, start, end - start, WRITE | NO_EXEC | UNCACHED, false)).ok()?;
+    with_tables(|m| m.map(virt, start, end - start, WRITE | NO_EXEC | cache, false)).ok()?;
     Some(virt + (phys - start))
 }
 

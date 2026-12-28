@@ -1,10 +1,11 @@
 //! Trava que também desliga interrupções, para poder ser usada tanto no código
 //! comum quanto nos tratadores de interrupção.
 
-use crate::arch::cpu;
+use crate::arch::{cpu, timer};
+use crate::process;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct Lock<T> {
     held: AtomicBool,
@@ -39,7 +40,7 @@ impl<T> Mutex<T> {
     pub fn lock(&self) -> MutexGuard<'_, T> {
         while self.busy.swap(true, Ordering::Acquire) {
             // O dono é outra tarefa, sempre pronta para rodar.
-            assert!(crate::process::yield_now(), "trava pedida duas vezes pela mesma tarefa");
+            assert!(process::yield_now(), "trava pedida duas vezes pela mesma tarefa");
         }
         MutexGuard(self)
     }
@@ -106,4 +107,31 @@ impl<T> Drop for Guard<'_, T> {
             cpu::enable_interrupts();
         }
     }
+}
+
+/// Espera `done` por até `ticks`, com o relógio andando e cedendo a vez a cada tique.
+pub fn wait(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let irq = cpu::disable_interrupts();
+    cpu::enable_interrupts();
+    let limit = timer::ticks() + ticks;
+    let ok = loop {
+        if done() {
+            break true;
+        }
+        let now = timer::ticks();
+        if now >= limit {
+            // Outra tarefa pode ter usado todo esse tempo.
+            break done();
+        }
+        core::hint::spin_loop();
+        if LAST.load(Ordering::Relaxed) != now {
+            process::yield_now();
+            LAST.store(timer::ticks(), Ordering::Relaxed);
+        }
+    };
+    if !irq {
+        cpu::disable_interrupts();
+    }
+    ok
 }

@@ -1,4 +1,4 @@
-use crate::{arch, console, println};
+use crate::{arch, console, gpu, println};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static PANICKING: AtomicBool = AtomicBool::new(false);
@@ -15,6 +15,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         if let Some(l) = info.location() {
             println!("em {}:{}", l.file(), l.line());
         }
+        // SAFETY: idem.
+        unsafe { gpu::refresh_and_stop() };
     }
     arch::cpu::halt_forever()
 }

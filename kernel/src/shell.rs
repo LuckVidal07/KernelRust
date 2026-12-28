@@ -2,7 +2,9 @@
 
 use crate::arch::timer;
 use crate::disk::{self, Shared};
+use crate::gpu::{self, Error};
 use crate::process;
+use crate::vulkan::{Scene, Session};
 use crate::{console, mm, print, println, selftest, tty};
 use abi::{LaunchError, Life};
 use alloc::string::String;
@@ -60,6 +62,7 @@ fn execute(line: &str, cwd: &mut String) {
             println!("copiar     copia um arquivo: copiar a.txt b.txt");
             println!("mover      move ou troca o nome: mover a.txt pasta/b.txt");
             println!("apagar     apaga um arquivo ou uma pasta vazia, sem volta");
+            println!("vulkan     desenha por cinco segundos com o Vulkan da máquina virtual");
             println!("testes     repete o autoteste");
             println!("limpar     limpa a tela");
             println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
@@ -101,6 +104,11 @@ fn execute(line: &str, cwd: &mut String) {
                 println!("{:10} {state}", s.name());
             }
         }
+        "vulkan" => {
+            if let Err(e) = vulkan() {
+                println!("vulkan: {}", explain_gpu(e));
+            }
+        }
         "testes" => {
             selftest::run(false);
         }
@@ -108,6 +116,50 @@ fn execute(line: &str, cwd: &mut String) {
         // SAFETY: a falha é o objetivo; o tratador para o kernel com segurança.
         "pane" => unsafe { core::ptr::without_provenance_mut::<u8>(0xdead_0000).write_volatile(1) },
         _ => launch(line, cwd),
+    }
+}
+
+/// Mostra um triângulo girando e mede a velocidade.
+fn vulkan() -> Result<(), Error> {
+    let session = Session::open()?;
+    let p = session.properties.clone();
+    let (w, h) = session.screen();
+    println!("{} (Vulkan {}.{})", p.name, p.api >> 22 & 0x7f, p.api >> 12 & 0x3ff);
+    if p.kind == venus::Kind::Cpu {
+        println!("Sem placa de vídeo no hospedeiro: o processador dele faz o desenho.");
+    }
+    let mut scene = Scene::new(session, w, h)?;
+    console::hide(true);
+    let start = timer::ticks();
+    let mut frames = 0;
+    let result = loop {
+        let passed = timer::ticks() - start;
+        if passed >= 5 * timer::HZ {
+            break Ok(passed);
+        }
+        // Meia volta por segundo, mais ou menos.
+        if let Err(e) = scene.draw(passed as f32 * 0.03) {
+            break Err(e);
+        }
+        scene.present();
+        frames += 1;
+    };
+    drop(scene);
+    console::hide(false);
+    let tenths = frames * 10 * timer::HZ / result?;
+    println!("{frames} quadros de {w}x{h}, {}.{} por segundo", tenths / 10, tenths % 10);
+    Ok(())
+}
+
+fn explain_gpu(e: Error) -> String {
+    match e {
+        Error::Unsupported if !gpu::present() => "nenhuma placa virtio-gpu nesta máquina".into(),
+        Error::Unsupported => "a máquina virtual não oferece Vulkan 1.3; veja o README".into(),
+        Error::Timeout => "a placa parou de responder".into(),
+        Error::NoMemory => "memória insuficiente".into(),
+        Error::Malformed => "resposta inválida da máquina virtual".into(),
+        Error::Refused(code) => alloc::format!("pedido recusado pela máquina virtual ({code:#x})"),
+        Error::Vulkan(code) => alloc::format!("erro {code} do Vulkan"),
     }
 }
 

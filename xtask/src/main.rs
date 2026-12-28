@@ -1,4 +1,5 @@
-//! Tarefas de construção: `cargo xtask <imagem|rodar|testar>`.
+//! Tarefas de construção: `cargo xtask <imagem|rodar|testar>`. Com `vulkan` depois de
+//! `rodar` ou `testar`, a máquina virtual oferece Vulkan (só em Linux).
 
 use std::env;
 use std::error::Error;
@@ -30,14 +31,42 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;
 
+/// Vídeo virtio sem aceleração, disponível em qualquer QEMU.
+const SCREEN: &[&str] = &["-vga", "virtio"];
+/// Vulkan do computador hospedeiro. Exige QEMU 10.2.2 ou mais novo, virglrenderer com Venus e
+/// uma tela com OpenGL.
+const VULKAN: &[&str] = &[
+    "-vga",
+    "none",
+    "-device",
+    "virtio-vga-gl,hostmem=256M,blob=true,venus=true",
+    "-display",
+    "sdl,gl=on",
+    "-object",
+    "memory-backend-memfd,id=ram,size=512M,share=on",
+    "-machine",
+    "memory-backend=ram",
+];
+
+/// Nome, processador, MiB de memória, opções do QEMU e do kernel.
+type Config = (&'static str, &'static str, &'static str, &'static [&'static str], &'static str);
+
 fn main() -> Res<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     env::set_current_dir(root)?;
-    match env::args().nth(1).as_deref() {
-        Some("imagem") => image(),
-        Some("rodar") => run(),
-        Some("testar") => test(),
-        _ => Err("uso: cargo xtask <imagem|rodar|testar>".into()),
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["imagem"] => image(),
+        ["rodar"] => run(SCREEN),
+        ["rodar", "vulkan"] => run(VULKAN),
+        ["testar"] => test(&[
+            ("basica", "qemu64", "128", &["-display", "none"], ""),
+            ("completa", "max", "512", &["-display", "none"], ""),
+            ("6gib", "max", "6144", &["-display", "none"], ""),
+            ("placa", "max", "512", &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"], "exigir-placa"),
+        ]),
+        ["testar", "vulkan"] => test(&[("vulkan", "max", "512", VULKAN, "exigir-placa exigir-vulkan")]),
+        _ => Err("uso: cargo xtask <imagem|rodar [vulkan]|testar [vulkan]>".into()),
     }
 }
 
@@ -376,22 +405,24 @@ fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
     Ok(c)
 }
 
-fn run() -> Res<()> {
+fn run(video: &[&str]) -> Res<()> {
     image()?;
-    qemu(Path::new("dist/fusao.img"), None)?.args(["-cpu", "max", "-m", "512", "-serial", "stdio"]).status()?;
+    qemu(Path::new("dist/fusao.img"), None)?
+        .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
+        .args(video)
+        .status()?;
     Ok(())
 }
 
 /// Inicia o kernel em máquinas virtuais diferentes, ao mesmo tempo, e confere o
 /// resultado do autoteste de cada uma.
-fn test() -> Res<()> {
+fn test(configs: &[Config]) -> Res<()> {
     let programs = build()?;
-    let configs = [("basica", "qemu64", "128"), ("completa", "max", "512"), ("6gib", "max", "6144")];
     let mut running = vec![];
-    for (name, cpu, mem) in configs {
+    for (name, cpu, mem, video, options) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
         let log = PathBuf::from(format!("target/teste-{name}.log"));
-        write_disk(&disk, &programs, "selftest-exit")?;
+        write_disk(&disk, &programs, &format!("selftest-exit {options}"))?;
         let before = files::read(&disk)?;
         let vars = PathBuf::from(format!("target/teste-{name}.vars"));
         files::copy(firmware_variables()?, &vars)?;
@@ -401,7 +432,8 @@ fn test() -> Res<()> {
         let child = qemu(&disk, Some(&vars))?
             .arg("-drive")
             .arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()))
-            .args(["-cpu", cpu, "-m", mem, "-display", "none", "-no-reboot"])
+            .args(["-cpu", cpu, "-m", mem, "-no-reboot"])
+            .args(*video)
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .arg("-serial")
             .arg(format!("file:{}", log.display()))

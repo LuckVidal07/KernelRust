@@ -37,6 +37,10 @@ struct Screen {
     y: usize,
     color: u32,
     parser: Parser,
+    /// Outra coisa está na tela: o texto continua guardado, sem ser desenhado.
+    hidden: bool,
+    /// Primeira linha de pontos alterada e a seguinte à última.
+    dirty: Option<(u32, u32)>,
 }
 
 static SCREEN: Lock<Option<Screen>> = Lock::new(None);
@@ -50,13 +54,45 @@ impl Screen {
         }
         let font = PSF2Font::new(FONT_12X24).ok()?;
         let cells = alloc::vec![BLANK; cols * rows];
-        let mut s = Self { fb, font, cols, rows, cells, x: 0, y: 0, color: TEXT, parser: Parser::new() };
-        for y in 0..fb.height as usize {
-            for x in 0..fb.width as usize {
-                s.pixel(x, y, BACKGROUND);
+        let mut s = Self {
+            fb,
+            font,
+            cols,
+            rows,
+            cells,
+            x: 0,
+            y: 0,
+            color: TEXT,
+            parser: Parser::new(),
+            hidden: false,
+            dirty: None,
+        };
+        s.wipe();
+        Some(s)
+    }
+
+    fn wipe(&mut self) {
+        for y in 0..self.fb.height as usize {
+            for x in 0..self.fb.width as usize {
+                self.pixel(x, y, BACKGROUND);
             }
         }
-        Some(s)
+        self.touch(0, self.fb.height);
+    }
+
+    fn touch(&mut self, first: u32, end: u32) {
+        let (a, b) = self.dirty.unwrap_or((first, end));
+        self.dirty = Some((a.min(first), b.max(end).min(self.fb.height)));
+    }
+
+    /// Desenha tudo de novo a partir do texto guardado.
+    fn redraw(&mut self) {
+        self.wipe();
+        for slot in 0..self.cells.len() {
+            if self.cells[slot] != BLANK {
+                self.paint(slot % self.cols, slot / self.cols);
+            }
+        }
     }
 
     fn pixel(&mut self, x: usize, y: usize, rgb: u32) {
@@ -78,6 +114,13 @@ impl Screen {
             return;
         }
         self.cells[slot] = cell;
+        if !self.hidden {
+            self.paint(col, row);
+        }
+    }
+
+    fn paint(&mut self, col: usize, row: usize) {
+        let cell = self.cells[row * self.cols + col];
         let mut buf = [0; 4];
         let glyph = self
             .font
@@ -90,6 +133,8 @@ impl Screen {
                 self.pixel(MARGIN + col * GLYPH_W + gx, MARGIN + row * GLYPH_H + gy, color);
             }
         }
+        let top = (MARGIN + row * GLYPH_H) as u32;
+        self.touch(top, top + GLYPH_H as u32);
     }
 
     fn newline(&mut self) {
@@ -170,6 +215,49 @@ impl Screen {
 pub fn init(fb: &Framebuffer) {
     let screen = Screen::new(*fb);
     *SCREEN.lock() = screen;
+}
+
+/// Passa para outra tela, levando o texto que já foi escrito.
+pub fn attach(fb: &Framebuffer) {
+    let Some(mut new) = Screen::new(*fb) else { return };
+    let mut screen = SCREEN.lock();
+    if let Some(old) = screen.as_ref() {
+        // Se a tela nova tiver menos linhas, ficam as últimas.
+        let skip = (old.y + 1).saturating_sub(new.rows);
+        for row in skip..=old.y {
+            for col in 0..old.cols.min(new.cols) {
+                new.cells[(row - skip) * new.cols + col] = old.cells[row * old.cols + col];
+            }
+        }
+        (new.x, new.y, new.color) = (old.x.min(new.cols), old.y - skip, old.color);
+        new.redraw();
+    }
+    *screen = Some(new);
+}
+
+/// Esconde o texto, para outra imagem ocupar a tela, ou o mostra de novo.
+pub fn hide(hidden: bool) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.hidden = hidden;
+        if !hidden {
+            s.redraw();
+        }
+    }
+}
+
+pub fn mark_dirty(first: u32, end: u32) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.touch(first, end);
+    }
+}
+
+pub fn is_dirty() -> bool {
+    SCREEN.lock().as_ref().is_some_and(|s| s.dirty.is_some())
+}
+
+/// Linhas de pontos alteradas desde a última chamada.
+pub fn take_dirty() -> Option<(u32, u32)> {
+    SCREEN.lock().as_mut()?.dirty.take()
 }
 
 pub fn set_color(color: u32) {

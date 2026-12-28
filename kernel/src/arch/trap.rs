@@ -328,7 +328,10 @@ extern "sysv64" fn handle(f: &mut Frame) {
                 return;
             }
             match irq {
-                0 => timer::tick(),
+                0 => {
+                    timer::tick();
+                    crate::gpu::refresh();
+                }
                 1 => input::keyboard_irq(),
                 4 => input::serial_irq(),
                 _ => {}

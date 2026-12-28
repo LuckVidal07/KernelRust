@@ -8,6 +8,7 @@ mod ahci;
 mod arch;
 mod console;
 mod disk;
+mod gpu;
 mod mm;
 mod panic;
 mod process;
@@ -15,6 +16,8 @@ mod selftest;
 mod shell;
 mod sync;
 mod tty;
+mod virtio;
+mod vulkan;
 
 use base::bootinfo::{BootInfo, MAGIC};
 
@@ -55,10 +58,17 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
         }
         _ => println!("Disco      nenhum com partição do Fusao; arquivos indisponíveis"),
     }
+    if let Some((w, h)) = gpu::init() {
+        let vulkan = if gpu::has_vulkan() { "com Vulkan" } else { "sem Vulkan" };
+        println!("Placa      virtio-gpu, {w}x{h}, {vulkan}");
+    }
     println!();
 
-    let exit = info.cmdline().split_whitespace().any(|w| w == "selftest-exit");
-    let ok = selftest::run(exit);
+    let option = |name| info.cmdline().split_whitespace().any(|w| w == name);
+    let exit = option("selftest-exit");
+    // Sem isto, um teste que devia usar a placa passaria mesmo sem encontrá-la.
+    let expected = (!option("exigir-placa") || gpu::present()) && (!option("exigir-vulkan") || gpu::has_vulkan());
+    let ok = selftest::run(exit) && expected;
     if exit {
         // Conferido depois, de fora da máquina, por `cargo xtask testar`.
         let ok = ok
