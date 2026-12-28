@@ -84,6 +84,7 @@ constant! {
     ImmSetOpenStatus(usize, i32) -> i32 = 0;
     ImmGetConversionStatus(usize, usize, usize) -> i32 = 0;
     ImmGetCandidateListW(usize, u32, usize, u32) -> u32 = 0;
+    ImmGetCompositionFontW(usize, usize) -> i32 = 0;
     ImmGetCompositionStringW(usize, u32, usize, u32) -> i32 = 0;
     ImmGetIMEFileNameA(usize, usize, u32) -> u32 = 0;
     ImmGetVirtualKey(usize) -> u32 = 0xe5;
@@ -105,6 +106,8 @@ constant! {
     SetupDiGetDeviceInterfaceDetailW(usize, usize, usize, u32, usize, usize) -> i32 = fail(INVALID_HANDLE);
     SetupDiGetDeviceRegistryPropertyA(usize, usize, u32, usize, usize, u32, usize) -> i32 = fail(INVALID_HANDLE);
     SetupDiGetDeviceRegistryPropertyW(usize, usize, u32, usize, usize, u32, usize) -> i32 = fail(INVALID_HANDLE);
+    SetupDiGetDeviceInstanceIdA(usize, usize, usize, u32, usize) -> i32 = fail(INVALID_HANDLE);
+    SetupDiGetDeviceInstanceIdW(usize, usize, usize, u32, usize) -> i32 = fail(INVALID_HANDLE);
     SetupDiDestroyDeviceInfoList(usize) -> i32 = fail(INVALID_HANDLE);
     CM_Get_Device_IDA(u32, usize, u32, u32) -> u32 = NO_SUCH_DEVNODE;
     CM_Get_Parent(usize, u32, u32) -> u32 = NO_SUCH_DEVNODE;

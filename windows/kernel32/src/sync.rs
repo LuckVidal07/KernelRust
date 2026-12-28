@@ -23,13 +23,44 @@ pub unsafe extern "system" fn InitializeCriticalSectionAndSpinCount(cs: *mut Sec
     TRUE
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn InitializeCriticalSectionEx(cs: *mut Section, _spin: u32, _flags: u32) -> i32 {
-    // SAFETY: idem.
-    unsafe { InitializeCriticalSection(cs) };
+pub unsafe extern "system" fn InitializeCriticalSectionEx(cs: *mut Section, _spin: u32, flags: u32) -> i32 {
+    const FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+    // SAFETY: idem; o registro fica alocado até `DeleteCriticalSection`.
+    unsafe {
+        InitializeCriticalSection(cs);
+        if flags & FORCE_DEBUG_INFO != 0 {
+            let info = memory::HeapAlloc(memory::GetProcessHeap(), 0, size_of::<DebugInfo>()).cast::<DebugInfo>();
+            if info.is_null() {
+                return fail(error::NOT_ENOUGH_MEMORY);
+            }
+            info.write(DebugInfo { kind: OURS, section: cs.addr(), rest: [0; 4] });
+            (*cs).debug = info.addr();
+        }
+    }
     TRUE
 }
+/// RTL_CRITICAL_SECTION_DEBUG. O Fusao não o usa: só existe para quem o pede, porque alguns
+/// programas guardam nele o nome da trava.
+#[repr(C)]
+struct DebugInfo {
+    kind: u64,
+    section: usize,
+    rest: [usize; 4],
+}
+/// Marca os registros feitos aqui: o programa também pode apontar para um dele.
+const OURS: u64 = 0xf5a0;
+
 #[unsafe(no_mangle)]
-pub extern "system" fn DeleteCriticalSection(_cs: *mut Section) {}
+pub unsafe extern "system" fn DeleteCriticalSection(cs: *mut Section) {
+    // SAFETY: contrato da função: o registro, se houver, é válido.
+    unsafe {
+        let info = core::ptr::with_exposed_provenance_mut::<DebugInfo>((*cs).debug);
+        if !info.is_null() && info.addr() != usize::MAX && (*info).kind == OURS && (*info).section == cs.addr() {
+            (*cs).debug = 0;
+            memory::HeapFree(memory::GetProcessHeap(), 0, info.cast());
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn EnterCriticalSection(cs: *const Section) {
     // SAFETY: idem.

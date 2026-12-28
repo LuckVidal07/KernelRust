@@ -48,6 +48,7 @@ const VULKAN_TESTS: &[Test] = &[
     ("vulkan-1.dll: desenho, contas e esperas", || run_video("triangulo.exe") == Some(0)),
     ("Vulkan desenha em uma janela, que muda de tamanho", vulkan_window),
     ("DirectX 12: desenho conferido ponto a ponto", || directx("directx.exe")),
+    ("DirectX 12: sombreadores modernos (DXIL)", || directx("directx.exe dxil")),
     ("DirectX 12 é negado a programa sem permissão", || run_program("directx.exe") == Some(1)),
     ("DirectX 12 em uma janela", || directx("directx.exe janela 30")),
     ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
@@ -98,8 +99,10 @@ const LIBRARY_TESTS: &[Test] = &[
 ];
 
 /// Só com a biblioteca de controles do Wine no disco.
-const CONTROL_TESTS: &[Test] =
-    &[("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0))];
+const CONTROL_TESTS: &[Test] = &[
+    ("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0)),
+    ("programa de outra pasta acha as DLLs do Wine", elsewhere),
+];
 
 /// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
 /// `complete` isso conta como falha.
@@ -559,6 +562,19 @@ fn vulkan_leaks() -> bool {
     };
     let first = free();
     first.0 && first == free()
+}
+
+/// O mesmo programa dos controles, mas instalado longe da pasta do sistema.
+fn elsewhere() -> bool {
+    const FOLDER: &str = "/tmp/longe";
+    const PROGRAM: &str = "/tmp/longe/controles.exe";
+    temporary();
+    let _ = Shared.create_dir(FOLDER);
+    let copy = process::programs().find(|p| p.0 == "controles.exe").map_or(&[][..], |p| p.1);
+    let ok =
+        disk::write_file(PROGRAM, copy).is_ok() && run_program(&alloc::format!("{PROGRAM} teste comctl32")) == Some(0);
+    let clean = Shared.remove_file(PROGRAM, true).is_ok() && Shared.remove_dir(FOLDER).is_ok();
+    ok && clean
 }
 
 fn temporary() {

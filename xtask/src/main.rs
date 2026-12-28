@@ -21,7 +21,9 @@ const HEADS: u64 = 16;
 const TRACK: u64 = 63;
 /// Cerca de 128 MiB, em cilindros inteiros: parte dos programas calcula o tamanho
 /// de um VHD pela geometria e cortaria o fim de um disco com outro tamanho.
-const DISK_SIZE: u64 = 260 * HEADS * TRACK * SECTOR;
+/// Com programas adicionais grandes, cresce o que for preciso.
+const DISK_SIZE: u64 = 260 * CYLINDER;
+const CYLINDER: u64 = HEADS * TRACK * SECTOR;
 /// Partição de boot. O resto do disco é a partição de dados.
 const BOOT_SIZE: u64 = 40 << 20;
 const UEFI: &str = "x86_64-unknown-uefi";
@@ -50,7 +52,7 @@ const VULKAN: &[&str] = &[
     "-vga",
     "none",
     "-device",
-    "virtio-vga-gl,hostmem=256M,blob=true,venus=true",
+    "virtio-vga-gl,hostmem=1G,blob=true,venus=true",
     "-display",
     "sdl,gl=on",
     "-object",
@@ -93,6 +95,22 @@ fn main() -> Res<()> {
 struct Contents {
     boot: Vec<(String, Vec<u8>)>,
     data: Vec<(String, Vec<u8>)>,
+    /// Bytes dos programas adicionais que estão em `data`.
+    extra: u64,
+}
+
+/// Todos os arquivos de uma pasta, com os caminhos que terão no disco.
+fn tree(from: &Path, to: &str, out: &mut Vec<(String, Vec<u8>)>) -> Res<()> {
+    for f in files::read_dir(from)? {
+        let f = f?;
+        let to = format!("{to}/{}", f.file_name().to_string_lossy());
+        if f.file_type()?.is_dir() {
+            tree(&f.path(), &to, out)?;
+        } else {
+            out.push((to, files::read(f.path())?));
+        }
+    }
+    Ok(())
 }
 
 /// Compila tudo e reúne os arquivos do disco.
@@ -169,16 +187,24 @@ fn build() -> Res<Contents> {
     if !libraries.is_empty() {
         files.push(("fusao/programas/dinamico".into(), files::read(dynamic)?));
     }
-    // Programas adicionais, à escolha de quem compila.
+    // Programas adicionais, à escolha de quem compila: os arquivos soltos entram junto dos do
+    // sistema, e cada pasta vai para a raiz do disco de dados.
+    let mut folders = vec![];
     if let Ok(extra) = files::read_dir("extras") {
         for f in extra {
             let f = f?;
+            if f.file_type()?.is_dir() {
+                tree(&f.path(), &format!("/{}", f.file_name().to_string_lossy()), &mut folders)?;
+                continue;
+            }
             files.push((format!("fusao/programas/{}", f.file_name().to_string_lossy()), files::read(f.path())?));
         }
     }
     files.sort();
     libraries.extend(wine);
-    Ok(Contents { boot: files, data: libraries })
+    let extra = folders.iter().map(|f| (f.1.len() as u64).next_multiple_of(4096)).sum();
+    libraries.extend(folders);
+    Ok(Contents { boot: files, data: libraries, extra })
 }
 
 fn image() -> Res<()> {
@@ -346,8 +372,9 @@ const TABLE_COPY: usize = 33 * SECTOR as usize;
 /// Disco GPT com a partição de boot (sistema EFI) e a de dados.
 fn write_disk(path: &Path, contents: &Contents, cmdline: &str) -> Res<()> {
     let mut disk = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
-    disk.set_len(DISK_SIZE)?;
-    let sectors = u32::try_from(DISK_SIZE / SECTOR - 1)?;
+    let size = DISK_SIZE + contents.extra.next_multiple_of(CYLINDER);
+    disk.set_len(size)?;
+    let sectors = u32::try_from(size / SECTOR - 1)?;
     gpt::mbr::ProtectiveMBR::with_lb_size(sectors).overwrite_lba0(&mut disk)?;
 
     let mut table = gpt::GptConfig::new()
@@ -356,7 +383,7 @@ fn write_disk(path: &Path, contents: &Contents, cmdline: &str) -> Res<()> {
         .create_from_device(disk, None)?;
     let id = table.add_partition("Fusao", BOOT_SIZE, gpt::partition_types::EFI, 0, Some(2048))?;
     // Deixa 1 MiB no fim, para a cópia da tabela e o alinhamento.
-    let rest = DISK_SIZE - BOOT_SIZE - (2 << 20);
+    let rest = size - BOOT_SIZE - (2 << 20);
     table.add_partition(fs::PARTITION, rest, gpt::partition_types::BASIC, 0, Some(2048))?;
     let (start, len) = {
         let p = &table.partitions()[&id];

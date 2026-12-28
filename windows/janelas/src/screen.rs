@@ -351,6 +351,20 @@ pub unsafe extern "system" fn DwmGetColorizationColor(color: *mut u32, blend: *m
 }
 constant! {
     SetProcessDpiAwareness(u32) -> u32 = 0;
+    // Os controles só têm um visual.
+    SetWindowTheme(usize, usize, usize) -> u32 = 0;
+    IsThemeActive() -> i32 = 0;
+    IsAppThemed() -> i32 = 0;
+    OpenThemeData(usize, usize) -> usize = 0;
+    CloseThemeData(usize) -> u32 = 0x8007_0006;
+    // Não há OpenGL: quem o procura encontra a DLL, mas nenhum contexto.
+    wglCreateContext(usize) -> usize = 0;
+    wglDeleteContext(usize) -> i32 = 0;
+    wglGetCurrentContext() -> usize = 0;
+    wglGetCurrentDC() -> usize = 0;
+    wglGetProcAddress(usize) -> usize = 0;
+    wglMakeCurrent(usize, usize) -> i32 = 0;
+    wglShareLists(usize, usize) -> i32 = 0;
     DwmFlush() -> u32 = 0;
     DwmSetWindowAttribute(usize, u32, usize, u32) -> u32 = 0;
     DwmGetWindowAttribute(usize, u32, usize, u32) -> u32 = E_INVALIDARG;

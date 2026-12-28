@@ -1,5 +1,6 @@
 //! Desenha com o DirectX 12, como um jogo: um triângulo fora da tela, conferido ponto a ponto,
-//! ou, com `janela`, em uma janela até ela ser fechada. `janela N` para depois de N quadros.
+//! ou, com `janela`, em uma janela até ela ser fechada. `janela N` para depois de N quadros, e
+//! `dxil` faz o primeiro com os sombreadores no formato dos jogos atuais.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -19,8 +20,12 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, Result, s};
 
-const VERTICES: &[u8] = include_bytes!("../../sombreadores/triangulo.vs.dxbc");
-const CORES: &[u8] = include_bytes!("../../sombreadores/triangulo.ps.dxbc");
+/// Os sombreadores dos vértices e das cores, no mesmo formato.
+type Sombreadores = (&'static [u8], &'static [u8]);
+const DXBC: Sombreadores =
+    (include_bytes!("../../sombreadores/triangulo.vs.dxbc"), include_bytes!("../../sombreadores/triangulo.ps.dxbc"));
+const DXIL: Sombreadores =
+    (include_bytes!("../../sombreadores/triangulo.vs.dxil"), include_bytes!("../../sombreadores/triangulo.ps.dxil"));
 const FORMATO: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const FUNDO: [f32; 4] = [0.1, 0.1, 0.2, 1.0];
 
@@ -68,7 +73,7 @@ fn estado(r: &ID3D12Resource, antes: D3D12_RESOURCE_STATES, depois: D3D12_RESOUR
 }
 
 impl Placa {
-    fn nova() -> Result<Self> {
+    fn nova((vertices, cores): Sombreadores) -> Result<Self> {
         // SAFETY: estruturas locais, válidas durante cada chamada.
         unsafe {
             let mut d: Option<ID3D12Device> = None;
@@ -86,8 +91,8 @@ impl Placa {
 
             let mut p = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: emprestar(&raiz),
-                VS: sombreador(VERTICES),
-                PS: sombreador(CORES),
+                VS: sombreador(vertices),
+                PS: sombreador(cores),
                 SampleMask: u32::MAX,
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
@@ -194,11 +199,11 @@ fn recurso(
 }
 
 /// Desenha em uma imagem, copia para a memória e confere as cores.
-fn fora_da_tela() -> Result<()> {
+fn fora_da_tela(sombreadores: Sombreadores) -> Result<()> {
     const LADO: u32 = 64;
     /// Cada linha copiada começa em um múltiplo de 256 bytes.
     const LINHA: u32 = 256;
-    let mut p = Placa::nova()?;
+    let mut p = Placa::nova(sombreadores)?;
     let uma = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
     let imagem = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -283,7 +288,7 @@ extern "system" fn responder(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 fn janela(quadros: u32) -> Result<()> {
     let (w, h) = (400, 300);
-    let mut p = Placa::nova()?;
+    let mut p = Placa::nova(DXBC)?;
     // SAFETY: estruturas locais e textos terminados em zero.
     unsafe {
         let programa = GetModuleHandleA(None)?;
@@ -349,7 +354,8 @@ extern "system" fn mainCRTStartup() -> u32 {
     let r = match a.split_whitespace().collect::<Vec<_>>()[..] {
         ["janela"] => janela(u32::MAX),
         ["janela", n] => janela(n.parse().unwrap_or(1)),
-        _ => fora_da_tela(),
+        ["dxil"] => fora_da_tela(DXIL),
+        _ => fora_da_tela(DXBC),
     };
     match r {
         Ok(()) => 0,

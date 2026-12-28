@@ -223,8 +223,8 @@ Um mesmo arquivo atende vários nomes, porque no Windows eles também são facha
 | `msvcrt` | `msvcrt`, `ucrtbase`, `api-ms-win-crt-*`, `vcruntime140*`, `msvcp140*` (parte) |
 | `ws2_32` | `ws2_32` |
 | `vulkan` | `vulkan-1` |
-| `janelas` | `user32`, `gdi32`, `comdlg32`, `winspool.drv`, `msimg32`, `shcore`, `dwmapi` |
-| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm` |
+| `janelas` | `user32`, `gdi32`, `comdlg32`, `winspool.drv`, `msimg32`, `shcore`, `dwmapi`, `uxtheme` e `opengl32` (só o que diz que não há) |
+| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `propsys`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm` |
 
 Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta
 do programa e nas pastas somadas com `AddDllDirectory` ou `SetDllDirectory`. Nenhuma DLL
@@ -284,8 +284,9 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 ### Limites da camada Windows
 
 - Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
-- Da `msvcp140`, existem as exceções padrão, `exception_ptr`, mutexes, variáveis de
-  condição e threads. Faltam `iostream` e `locale`.
+- A `msvcp140` completa, com `iostream` e `locale`, é a do Wine. Num disco sem ela, sobra a
+  parte própria: exceções padrão, `exception_ptr`, mutexes, variáveis de condição e threads.
+- O COM só tem dois objetos: a memória (`IMalloc`) e a lista de aparelhos de som, vazia.
 - Só há um console: pedir outro (`CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`) é aceito, mas o
   programa novo usa o mesmo. A função dada a `SetConsoleCtrlHandler` nunca é chamada:
   Ctrl+C encerra os programas Windows, também os que estão em segundo plano.
@@ -352,7 +353,7 @@ O relógio tem resolução de 10 ms.
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Memória compartilhada entre programas, nos dois sistemas.
-2. `iostream` e `locale` da `msvcp140`.
+2. Som.
 3. Objetos COM.
 4. Vários núcleos.
 5. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e

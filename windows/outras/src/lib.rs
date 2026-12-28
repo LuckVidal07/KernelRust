@@ -18,6 +18,7 @@ apoio::no_cxx!();
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn FusaoRandom(buffer: *mut u8, len: usize) -> u32;
+    fn RtlSizeHeap(heap: usize, flags: u32, p: *const u8) -> usize;
     fn RtlAllocateHeap(heap: usize, flags: u32, size: usize) -> *mut u8;
     fn RtlReAllocateHeap(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;
     fn RtlFreeHeap(heap: usize, flags: u32, p: *mut u8) -> u32;
@@ -68,6 +69,7 @@ macro_rules! constant {
     )*};
 }
 
+mod com;
 mod devices;
 mod registry;
 mod sddl;
@@ -161,6 +163,13 @@ constant! {
     RegisterEventSourceW(usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
     DeregisterEventSource(usize) -> i32 = 1;
     ReportEventW(usize, u16, u16, u32, usize, u16, u32, usize, usize) -> i32 = fail(NOT_SUPPORTED);
+    // Ninguém escuta o que os programas contam ao rastreamento de eventos (ETW).
+    EventUnregister(u64) -> u32 = 0;
+    EventSetInformation(u64, u32, usize, u32) -> u32 = 0;
+    EventEnabled(u64, usize) -> u8 = 0;
+    EventProviderEnabled(u64, u8, u64) -> u8 = 0;
+    EventWrite(u64, usize, u32, usize) -> u32 = 0;
+    EventWriteTransfer(u64, usize, usize, usize, u32, usize) -> u32 = 0;
     ImpersonateLoggedOnUser(u64) -> i32 = fail(ACCESS_DENIED);
     RevertToSelf() -> i32 = 1;
     // Os arquivos não têm listas de permissões.
@@ -171,6 +180,16 @@ constant! {
     CredDeleteW(usize, u32, u32) -> i32 = fail(1168);
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn EventRegister(_provider: usize, _callback: usize, _context: usize, out: *mut u64) -> u32 {
+    if out.is_null() {
+        return 87;
+    }
+    // SAFETY: contrato da função.
+    unsafe { out.write(1) };
+    0
+}
+
 /// Um número que não se repete enquanto o programa roda.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn AllocateLocallyUniqueId(out: *mut u64) -> i32 {
@@ -179,6 +198,29 @@ pub unsafe extern "system" fn AllocateLocallyUniqueId(out: *mut u64) -> i32 {
     // SAFETY: contrato da função; o LUID só pede alinhamento de 4 bytes.
     unsafe { out.write_unaligned(NEXT.fetch_add(1, Ordering::Relaxed)) };
     1
+}
+
+/// As classes do Windows Runtime também não existem.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RoGetActivationFactory(_class: usize, _id: usize, out: *mut usize) -> u32 {
+    if !out.is_null() {
+        // SAFETY: contrato da função.
+        unsafe { out.write(0) };
+    }
+    0x8004_0154
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CoIncrementMTAUsage(out: *mut usize) -> u32 {
+    if out.is_null() {
+        return 0x8007_0057;
+    }
+    // SAFETY: contrato da função; o valor só volta em `CoDecrementMTAUsage`.
+    unsafe { out.write(1) };
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn CoDecrementMTAUsage(_cookie: usize) -> u32 {
+    0
 }
 
 /// Copia com terminador; `cap` entra com o espaço e sai com o tamanho, contando o zero.
@@ -216,13 +258,22 @@ pub unsafe extern "system" fn GetUserProfileDirectoryW(_token: u64, out: *mut u1
 
 // ---- memória e textos do COM ----
 
-// Não há classes registradas: criar qualquer objeto falha.
+// Quase não há classes: a única que `CoCreateInstance` cria está em `com`.
 constant! {
     CoInitialize(usize) -> u32 = 0;
     CoInitializeEx(usize, u32) -> u32 = 0;
     CoInitializeSecurity(usize, i32, usize, usize, u32, u32, usize, u32, usize) -> u32 = 0;
     CoUninitialize() -> () = ();
-    CoCreateInstance(usize, usize, u32, usize, usize) -> u32 = 0x8004_0154;
+    CoCreateFreeThreadedMarshaler(usize, usize) -> u32 = 0x8000_4001;
+    RoInitialize(u32) -> u32 = 0;
+    RoUninitialize() -> () = ();
+    RoOriginateErrorW(u32, u32, usize) -> i32 = 0;
+    // Nada é arrastado de um programa para outro: uma janela pode se oferecer, mas nunca recebe.
+    OleInitialize(usize) -> u32 = 0;
+    OleUninitialize() -> () = ();
+    RegisterDragDrop(usize, usize) -> u32 = 0;
+    RevokeDragDrop(usize) -> u32 = 0;
+    ReleaseStgMedium(usize) -> () = ();
     GetErrorInfo(u32, usize) -> u32 = 1;
     SetErrorInfo(u32, usize) -> u32 = 0;
     VariantInit(*mut [u64; 3]) -> () = ();
@@ -267,6 +318,114 @@ pub unsafe extern "system" fn PropVariantClear(p: *mut [u64; 3]) -> u32 {
         *value = [0; 3];
     }
     0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PropVariantCopy(to: *mut [u64; 3], from: *const [u64; 3]) -> u32 {
+    const OUT_OF_MEMORY: u32 = 0x8007_000e;
+    // SAFETY: contrato da função; os textos terminam em zero, menos o BSTR, que tem o tamanho antes.
+    unsafe {
+        let mut value = from.read();
+        let old = value[1] as *const u8;
+        if !old.is_null() {
+            let copy = match value[0] as u16 {
+                VT_BSTR => SysAllocStringByteLen(old, SysStringByteLen(old.cast())).cast::<u8>(),
+                kind @ (VT_LPSTR | VT_LPWSTR) => {
+                    let size = if kind == VT_LPSTR {
+                        (0..).take_while(|&i| *old.add(i) != 0).count() + 1
+                    } else {
+                        2 * (wstr(old.cast()).len() + 1)
+                    };
+                    let new = CoTaskMemAlloc(size);
+                    if !new.is_null() {
+                        new.copy_from_nonoverlapping(old, size);
+                    }
+                    new
+                }
+                _ => old.cast_mut(),
+            };
+            if copy.is_null() {
+                return OUT_OF_MEMORY;
+            }
+            value[1] = copy.addr() as u64;
+        }
+        to.write(value);
+    }
+    0
+}
+/// O número inteiro guardado no valor, se for um.
+unsafe fn integer(p: *const [u64; 3]) -> Option<i128> {
+    // SAFETY: contrato de quem chama.
+    let value = unsafe { p.read() };
+    let n = value[1];
+    Some(match value[0] as u16 {
+        0 => 0,
+        2 => i128::from(n as i16),
+        3 | 22 => i128::from(n as i32),
+        11 => i128::from(n as i16 != 0),
+        16 => i128::from(n as i8),
+        17 => i128::from(n as u8),
+        18 => i128::from(n as u16),
+        19 | 23 => i128::from(n as u32),
+        20 => i128::from(n as i64),
+        21 => i128::from(n),
+        _ => return None,
+    })
+}
+const TYPE_MISMATCH: u32 = 0x8002_0005;
+macro_rules! to_integer {
+    ($($name:ident $t:ty),* $(,)?) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $name(p: *const [u64; 3], out: *mut $t) -> u32 {
+            const OVERFLOW: u32 = 0x8007_0216;
+            // SAFETY: contrato da função.
+            unsafe {
+                let Some(n) = integer(p) else { return TYPE_MISMATCH };
+                let Ok(n) = <$t>::try_from(n) else { return OVERFLOW };
+                out.write(n);
+            }
+            0
+        }
+    )*};
+}
+to_integer! {
+    PropVariantToInt16 i16, PropVariantToInt32 i32, PropVariantToInt64 i64,
+    PropVariantToUInt16 u16, PropVariantToUInt32 u32, PropVariantToUInt64 u64,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PropVariantToBoolean(p: *const [u64; 3], out: *mut i32) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe {
+        let Some(n) = integer(p) else { return TYPE_MISMATCH };
+        out.write((n != 0).into());
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PropVariantToDouble(p: *const [u64; 3], out: *mut f64) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe {
+        out.write(match (*p)[0] as u16 {
+            4 => f32::from_bits((*p)[1] as u32).into(),
+            5 => f64::from_bits((*p)[1]),
+            _ => match integer(p) {
+                Some(n) => n as f64,
+                None => return TYPE_MISMATCH,
+            },
+        });
+    }
+    0
+}
+constant! {
+    PropVariantToBSTR(usize, *mut usize) -> u32 = TYPE_MISMATCH;
+}
+/// Só compara números inteiros; o resto é diferente.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PropVariantCompareEx(a: *const [u64; 3], b: *const [u64; 3], _: u32, _: u32) -> i32 {
+    // SAFETY: contrato da função.
+    match unsafe { (integer(a), integer(b)) } {
+        (Some(a), Some(b)) => a.cmp(&b) as i32,
+        _ => -1,
+    }
 }
 /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`. Não há nomes registrados para procurar.
 #[unsafe(no_mangle)]
@@ -364,6 +523,29 @@ pub unsafe extern "system" fn SysAllocStringByteLen(src: *const u8, len: u32) ->
 pub unsafe extern "system" fn SysStringByteLen(p: *const u16) -> u32 {
     // SAFETY: idem.
     if p.is_null() { 0 } else { unsafe { p.cast::<u32>().sub(1).read() } }
+}
+/// Junta dois textos em um novo.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VarBstrCat(a: *const u16, b: *const u16, out: *mut *mut u16) -> u32 {
+    if out.is_null() {
+        return 0x8007_0057;
+    }
+    // SAFETY: idem; o texto novo tem lugar para os dois.
+    unsafe {
+        let (n, m) = (SysStringByteLen(a) as usize, SysStringByteLen(b) as usize);
+        let new = SysAllocStringByteLen(null_mut(), (n + m) as u32);
+        if !new.is_null() {
+            let bytes = new.cast::<u8>();
+            if n > 0 {
+                bytes.copy_from_nonoverlapping(a.cast(), n);
+            }
+            if m > 0 {
+                bytes.add(n).copy_from_nonoverlapping(b.cast(), m);
+            }
+        }
+        out.write(new);
+        if new.is_null() { 0x8007_000e } else { 0 }
+    }
 }
 /// Um VARIANT começa como um PROPVARIANT, e os textos dele são todos BSTR.
 #[unsafe(no_mangle)]

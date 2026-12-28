@@ -132,8 +132,9 @@ programas de Windows feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas
 instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
 sistema diz qual é.
 
-Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format), os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
+A `msvcp140`, com `iostream` e `locale`, é a do Wine.
+
+Ainda não rodam os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
 DirectX até o 11 ou objetos COM, como muitos dos programas grandes com janelas.
 O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
@@ -141,7 +142,9 @@ um compilador que rode aqui, como o TCC.
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
 pelo caminho, como `/prog/meu.exe`. Dê uma pasta a cada programa: soltos na raiz ou em
 `/documentos`, eles não veem as DLLs ao lado. Ou coloque-os na pasta `extras` antes de
-`cargo xtask imagem`: o nome do arquivo vira o comando.
+`cargo xtask imagem`: o nome do arquivo vira o
+comando. Uma pasta dentro de `extras` vai inteira para a raiz da partição de dados, como
+`extras/jogo/jogo.exe`, chamado por `/jogo/jogo.exe`.
 
 ### Programas do Linux
 
@@ -172,9 +175,9 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
 Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
 SHA-256 de cada pacote. Sem internet, o disco é gerado sem elas, e só os programas dinâmicos do
-Linux deixam de abrir. Baixa também as bibliotecas de controles e de DirectX 12 do Wine,
+Linux deixam de abrir. Baixa também as bibliotecas de controles, de DirectX 12 e de C++ do Wine,
 que vêm em um pacote de 200 MB; só elas são guardadas. As bibliotecas não ficam neste
-repositório; versões, licenças e código-fonte estão em [docs/terceiros.md](docs/terceiros.md).
+repositório, fora duas, em [terceiros](terceiros/LEIAME.md), compiladas para o Fusao. Versões, licenças e código-fonte estão em [docs/terceiros.md](docs/terceiros.md).
 
 ### Com Vulkan
 
@@ -190,8 +193,9 @@ normal do Vulkan:
     permitir directx.exe usar video
     directx.exe janela               # o mesmo, em DirectX 12
 
-Sem `janela`, ele só confere o desenho e mostra o nome da placa. **Jogos em DirectX ainda não
-rodam**: falta a `d3d12.dll`, a próxima etapa de [docs/graficos.md](docs/graficos.md). **Em um PC de
+Sem `janela`, ele só confere o desenho e mostra o nome da placa. Programas
+de outros que usam o SDL3 ou o motor ggez já abrem em DirectX 12, e nenhum jogo comercial foi
+testado: veja [docs/graficos.md](docs/graficos.md). **Em um PC de
 verdade não há Vulkan**, porque isso exige um driver próprio para a placa; lá, as janelas são
 desenhadas pelo processador.
 

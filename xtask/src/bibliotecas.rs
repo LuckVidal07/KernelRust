@@ -1,6 +1,6 @@
 //! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, o interpretador de
-//! roteiros que muitos chamam por `/bin/sh`, as fontes e, do Wine, as bibliotecas de controles
-//! e de DirectX 12. São tirados sem alteração dos pacotes do
+//! roteiros que muitos chamam por `/bin/sh`, as fontes e, do Wine, as bibliotecas de controles,
+//! de DirectX 12 e de C++. São tirados sem alteração dos pacotes do
 //! Ubuntu 26.04. Não ficam no repositório: são baixados uma vez, conferidos e guardados em
 //! `target`. O disco leva a licença de cada um e `docs/terceiros.md`, que diz onde está o
 //! código-fonte. Ao trocar uma versão aqui, atualize também aquele texto.
@@ -69,13 +69,13 @@ const PACKAGES: [(&str, &str); 10] = [
 ];
 
 /// As bibliotecas do Wine para programas de Windows: controles (barras de ferramentas, abas,
-/// árvores) e DirectX 12. O pacote tem o Wine inteiro: só os arquivos da lista são guardados.
+/// árvores), DirectX 12 e a biblioteca padrão de C++. O pacote tem o Wine inteiro: só os arquivos da lista são guardados.
 const WINE: (&str, &str) = (
     "../universe/w/wine/libwine_10.0~repack-12ubuntu1_amd64.deb",
     "5fa58f821aac76ecb538051c98e67adbdf05e570d8a0985e79803592b8c720de",
 );
 /// Caminho no pacote, caminho no disco e SHA-256.
-const FROM_WINE: [(&str, &str, &str); 7] = [
+const FROM_WINE: [(&str, &str, &str); 8] = [
     (
         "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3d12.dll",
         "/windows/system32/d3d12.dll",
@@ -92,19 +92,24 @@ const FROM_WINE: [(&str, &str, &str); 7] = [
         "0cab780991c10376084ecfee3eb8e2cee38e0d7433957601d99eb2d1a6b1660f",
     ),
     (
-        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/dxgi.dll",
-        "/windows/system32/dxgi.dll",
-        "3da40b8f4f73054a9e6244d0d8182b9f37b06176cf8ff06aac5913072c26e201",
-    ),
-    (
-        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/wined3d.dll",
-        "/windows/system32/wined3d.dll",
-        "293560b96e38023eddf685cd46fae92c7e28a8f4b218067ed1dc85c3aba59ae5",
-    ),
-    (
         "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/comctl32.dll",
         "/windows/system32/comctl32.dll",
         "9268f0407cf2c5564c7968fffbb0ce40c7115416f8918efda2065e7499bad0b1",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/msvcp140.dll",
+        "/windows/system32/msvcp140.dll",
+        "ad6a301ba94e7180c6302a2a77b6702ef421402cb4e52478a8d3639672c0732a",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/msvcp140_1.dll",
+        "/windows/system32/msvcp140_1.dll",
+        "8d5fb1640620fbe15e8e0a6de111bb736172e6a0c642becd210966555512f43c",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/msvcp140_2.dll",
+        "/windows/system32/msvcp140_2.dll",
+        "bbcd40d0cc49f713a2bcfddd6239fb9c8068ac912147020895c20b0c197d5f78",
     ),
     (
         "usr/share/doc/libwine/copyright",
@@ -112,6 +117,10 @@ const FROM_WINE: [(&str, &str, &str); 7] = [
         "77af9cbd93466bb69bf0db844a94f65c2c9beda78009905dc617eade1a951ba2",
     ),
 ];
+
+/// As partes do Wine compiladas para o Fusao, com uma versão mais nova do vkd3d: a do pacote
+/// recusa os sombreadores dos jogos atuais (DXIL). `terceiros/LEIAME.md` diz como foram feitas.
+const BUILT: [&str; 2] = ["dxgi.dll", "wined3d.dll"];
 
 /// Os arquivos do Wine, com os caminhos que terão no disco de dados.
 pub fn wine() -> Res<Vec<(String, Vec<u8>)>> {
@@ -121,7 +130,11 @@ pub fn wine() -> Res<Vec<(String, Vec<u8>)>> {
             let data = fs::read(kept(source)).ok().filter(|d| right(d, hash))?;
             Some((target.to_owned(), data))
         };
-        FROM_WINE.iter().map(one).collect::<Option<Vec<_>>>()
+        let mut files = FROM_WINE.iter().map(one).collect::<Option<Vec<_>>>()?;
+        for name in BUILT {
+            files.push((format!("/windows/system32/{name}"), fs::read(Path::new("terceiros").join(name)).ok()?));
+        }
+        Some(files)
     };
     if let Some(files) = read() {
         return Ok(files);

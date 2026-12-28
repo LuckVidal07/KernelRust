@@ -625,10 +625,38 @@ fn arquivos() -> bool {
     }
 }
 
+/// `std::cout << 42 << std::flush`, como o compilador o chamaria, com a biblioteca de C++ do
+/// disco. Sem ela, a versão pequena da `msvcrt.dll` não tem `iostream`, e não há o que testar.
+fn iostream() -> bool {
+    type Fluxo = *mut u8;
+    // SAFETY: textos terminados em zero; as assinaturas são as dos nomes, e o estado fica depois
+    // da tabela de funções e do tamanho, em `ios_base`.
+    unsafe {
+        let dll = LoadLibraryA(c"msvcp140.dll".as_ptr().cast());
+        let achar = |nome: &core::ffi::CStr| GetProcAddress(dll, nome.as_ptr().cast());
+        let saida = achar(c"?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A") as Fluxo;
+        let numero = achar(c"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z");
+        let descarregar = achar(c"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ");
+        if saida.is_null() {
+            return true;
+        }
+        if numero == 0 || descarregar == 0 {
+            return false;
+        }
+        let numero: extern "C" fn(Fluxo, i32) -> Fluxo = core::mem::transmute(numero);
+        let descarregar: extern "C" fn(Fluxo) -> Fluxo = core::mem::transmute(descarregar);
+        let mesmo = numero(saida, 42) == saida && descarregar(saida) == saida;
+        // A tabela de bases virtuais diz onde está o `ios_base`, e nele, o estado: zero é bom.
+        let base = saida.cast::<*const i32>().read().add(1).read();
+        println!(" (iostream)");
+        mesmo && saida.offset(base as isize + 16).cast::<i32>().read() == 0
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn mainCRTStartup() -> u32 {
     type Teste = (&'static str, fn() -> bool);
-    const TESTES: [Teste; 12] = [
+    const TESTES: [Teste; 13] = [
         ("catch no formato compacto", catch_compacto),
         ("tipos em tempo de execução", tipos),
         ("printf", formatar),
@@ -640,6 +668,7 @@ extern "system" fn mainCRTStartup() -> u32 {
         ("memória e contas", memoria_e_contas),
         ("fibras", fibras),
         ("autoridades de certificados", autoridades),
+        ("iostream", iostream),
         ("arquivos", arquivos),
     ];
     let disco = "disco".encode_utf16().eq(arguments().iter().copied());
