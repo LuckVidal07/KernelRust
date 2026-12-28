@@ -2,14 +2,24 @@
 //! frequência conhecida. PCs atuais podem vir com o 8254 desligado, então ele é só a
 //! última opção.
 
-use super::cpu::{inb, outb};
+use super::cpu::{cycles, inb, outb};
 use super::{apic, power};
 use ::acpi::{PM_TIMER_HZ, Register};
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 pub const HZ: u64 = 100;
 static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// O contador de ciclos divide cada tique. Se ele mudar de velocidade ou for diferente em outro
+/// núcleo, como em processadores muito antigos, o erro não passa de um tique. Muda junto com
+/// `TICKS`: `CHANGES` fica ímpar enquanto isso.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+static LAST: AtomicU64 = AtomicU64::new(0);
+/// Contagens por tique; zero se ainda não tiver sido medido.
+static CYCLES: AtomicU64 = AtomicU64::new(0);
+/// Tiques em cada medida.
+const WINDOW: u64 = 64;
 /// Contagens do APIC por tique. É a mesma em todos os núcleos.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -130,14 +140,47 @@ pub fn start() {
     apic::start_timer(COUNT.load(Ordering::Relaxed));
 }
 
+/// Só o primeiro núcleo chama, com as interrupções desligadas.
 pub fn tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    static START: AtomicU64 = AtomicU64::new(0);
+    let now = cycles();
+    CHANGES.fetch_add(1, Ordering::Acquire);
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    LAST.store(now, Ordering::Relaxed);
+    if ticks.is_multiple_of(WINDOW) {
+        let start = START.swap(now, Ordering::Relaxed);
+        if start != 0 {
+            CYCLES.store(now.saturating_sub(start) / WINDOW, Ordering::Relaxed);
+        }
+    }
+    CHANGES.fetch_add(1, Ordering::Release);
 }
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+const TICK_NS: u64 = 1_000_000_000 / HZ;
+
+/// Tempo desde o início. Nunca volta: a fração não passa do próximo tique.
 pub fn uptime_ns() -> u64 {
-    ticks() * (1_000_000_000 / HZ)
+    loop {
+        let changes = CHANGES.load(Ordering::Acquire);
+        let (ticks, last, each) = (ticks(), LAST.load(Ordering::Relaxed), CYCLES.load(Ordering::Relaxed));
+        // Lido entre as duas conferências, para ser do mesmo tique.
+        let passed = cycles().saturating_sub(last).min(1 << 32);
+        fence(Ordering::Acquire);
+        if changes.is_multiple_of(2) && CHANGES.load(Ordering::Relaxed) == changes {
+            let part = (passed * TICK_NS).checked_div(each).unwrap_or(0);
+            return ticks * TICK_NS + part.min(TICK_NS - 1);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Fim de uma espera de `ns` que começa agora. Sem a fração, o tique atual pode já estar no
+/// fim, e só mais um inteiro garante que ninguém espere menos que o pedido.
+pub fn after(ns: u64) -> u64 {
+    let spare = if ns > 0 && CYCLES.load(Ordering::Relaxed) == 0 { TICK_NS } else { 0 };
+    uptime_ns().saturating_add(ns).saturating_add(spare)
 }

@@ -206,7 +206,7 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
     area = Rect { l: area.l, t: area.t, r: area.r + framed.l + framed.r, b: area.b + framed.t + framed.b };
     if style & ws::CHILD == 0 {
         let base = state().screen_area(owner).filter(|_| owner != 0);
-        let screen = screen::size();
+        let screen = screen::work();
         // No meio de quem o abriu, ou da tela.
         let around = base.unwrap_or(screen);
         let (x, y) = if style & CENTER != 0 || base.is_some() || (area.l, area.t) == (0, 0) {
@@ -730,7 +730,7 @@ fn message(owner: Hwnd, text: &[u16], title: &[u16], kind: u32) -> i32 {
     let chosen = buttons[(kind >> 8 & 3) as usize % buttons.len()];
     // IDI_ERROR, QUESTION, WARNING e INFORMATION.
     let sign = Some(kind as usize >> 4 & 0xf).filter(|n| (1..=4).contains(n)).map(|n| 32512 + n);
-    let screen = screen::size();
+    let screen = screen::work();
     let left = if sign.is_some() { 64 } else { 20 };
     let mut r = Rect::sized(0, 0, (screen.w() * 2 / 3).min(640) - left, 0);
     let dc = paint::GetDC(0);

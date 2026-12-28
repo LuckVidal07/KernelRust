@@ -4,6 +4,7 @@
 //! `TOOLS` que ele chama. Todo outro programa começa dentro da sua, e o que ele iniciar
 //! fica na mesma: nenhum programa sai de uma sandbox chamando outro.
 
+use crate::area::{self, Wish};
 use crate::disk::{self, Shared};
 use crate::println;
 use crate::sync::Lock;
@@ -14,8 +15,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use fs::{Files, FsError};
 use sandbox::{Access, Notes, OWN, PRIVATE, RULES, Rules, SYSTEM, Space, View};
 
-/// Programas do disco de boot que servem de console e têm o mesmo acesso que ele.
-const TOOLS: [&str; 1] = ["cmd.exe"];
+/// Programas do disco de boot que servem de console, ou o substituem, e têm o mesmo acesso
+/// que ele.
+const TOOLS: [&str; 2] = ["cmd.exe", "gerente.exe"];
 
 /// Programas que já rodaram, e se já houve aviso de que tentaram gravar na própria pasta.
 /// A posição, a partir de 1, é o número da sandbox.
@@ -73,6 +75,15 @@ impl Sandbox {
     }
 }
 
+impl Sandbox {
+    /// Tentou usar a placa de vídeo sem poder.
+    pub fn want_video(&self) {
+        if !QUIET.load(Ordering::Relaxed) {
+            area::wish(&self.app, Wish::Video);
+        }
+    }
+}
+
 impl Drop for Sandbox {
     /// Quando o último processo termina, conta o que foi recusado e como liberar.
     fn drop(&mut self) {
@@ -82,10 +93,12 @@ impl Drop for Sandbox {
         if self.wanted_network.load(Ordering::Relaxed) {
             println!("Sandbox: {} tentou usar a rede e foi impedido.", self.app);
             println!("  Para liberar: permitir \"{}\" usar rede", self.app);
+            area::wish(&self.app, Wish::Network);
         }
         // Consultar o disco pode ceder a vez, então a trava não pode ficar presa.
         let refused = core::mem::take(&mut *self.refused.lock());
         for (path, access) in &refused {
+            let kind = access;
             let (tried, access) = match access {
                 Access::Read => ("ler", "ler"),
                 Access::Write => ("gravar em", "gravar"),
@@ -100,6 +113,7 @@ impl Drop for Sandbox {
                 continue;
             }
             println!("  Para liberar: permitir \"{}\" {access} \"{place}\"", self.app);
+            area::wish(&self.app, Wish::Path(*kind, place.into()));
         }
     }
 }

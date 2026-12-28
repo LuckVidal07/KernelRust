@@ -916,7 +916,7 @@ pub extern "system" fn popup(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
 /// Tamanho e lugar de cada item de um menu aberto. Um mais alto do que a tela vira colunas.
 fn measure(owner: Hwnd, menu: usize) -> (Vec<Rect>, i32, i32) {
     let items = state().menus.all.get(&menu).map(|m| m.items.clone()).unwrap_or_default();
-    let tallest = screen::size().h() - 8;
+    let tallest = screen::work().h() - 8;
     let mut sizes = Vec::new();
     for i in &items {
         if i.kind & mf::OWNER_DRAW != 0 {
@@ -988,7 +988,7 @@ fn open(menu: usize, index: usize, at: Point, flags: u32, beside: Option<Rect>) 
         return;
     }
     let (areas, w, h) = measure(owner, menu);
-    let screen = screen::size();
+    let screen = screen::work();
     let (mut x, mut y) = (at.x, at.y);
     if flags & tpm::RIGHT != 0 {
         x -= w;

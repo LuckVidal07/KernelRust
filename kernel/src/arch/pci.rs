@@ -65,6 +65,18 @@ impl Function {
         (low & 1 == 0 && base != 0).then_some(base)
     }
 
+    /// Tira o dispositivo do modo de economia em que o firmware pode tê-lo deixado.
+    pub fn power_on(self) {
+        const POWER: u8 = 1;
+        let Some(at) = self.capabilities(POWER).next() else { return };
+        let state = self.read(at + 4);
+        if state & 3 != 0 {
+            // SAFETY: estado D0, o de funcionamento normal. O bit 15 se apaga com 1.
+            unsafe { self.write(at + 4, state & !(3 | 1 << 15)) };
+            crate::sync::wait(3, || false);
+        }
+    }
+
     /// Classe, subclasse e interface de programação.
     pub fn class(self) -> u32 {
         self.read(8) >> 8

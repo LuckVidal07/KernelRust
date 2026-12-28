@@ -18,9 +18,10 @@ fn halves(p: u64) -> [i32; 2] {
     [p as i32, (p >> 32) as i32]
 }
 
-/// Largura, altura, x, y, botões, teclas de combinação e janela com o teclado.
-pub fn desk() -> Option<[i32; 7]> {
-    let mut out = [0; 7];
+/// Largura, altura, x, y, botões, teclas de combinação janela com o teclado e altura sem
+/// a barra de tarefas.
+pub fn desk() -> Option<[i32; 8]> {
+    let mut out = [0; 8];
     call(w::DESK, out.as_mut_ptr() as u64, 0, 0).ok()?;
     Some(out)
 }

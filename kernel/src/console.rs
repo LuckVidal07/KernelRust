@@ -283,6 +283,23 @@ pub fn hide(hidden: bool) {
     }
 }
 
+/// Deixa `points` linhas de pontos do fim da tela para outro uso.
+pub fn reserve(points: u32) {
+    let mut screen = SCREEN.lock();
+    let Some(s) = screen.as_mut() else { return };
+    let rows = ((s.fb.height as usize).saturating_sub(2 * MARGIN + points as usize) / GLYPH_H).max(1);
+    // Se não couber tudo, ficam as últimas linhas escritas.
+    let skip = (s.y + 1).saturating_sub(rows);
+    s.cells.drain(..skip * s.cols);
+    s.cells.resize(rows * s.cols, BLANK);
+    (s.rows, s.y) = (rows, s.y - skip);
+    if s.hidden {
+        s.unseen = Some((0, s.fb.height));
+    } else {
+        s.redraw();
+    }
+}
+
 /// Linhas em que o texto mudou enquanto estava escondido.
 pub fn take_hidden() -> Option<(u32, u32)> {
     SCREEN.lock().as_mut()?.unseen.take()

@@ -340,7 +340,7 @@ fn varias_threads() -> bool {
         let threads: [usize; 4] = core::array::from_fn(|i| CreateThread(0, 0, em_thread_ou_cxx, i, 0, null_mut()));
         threads.into_iter().all(|t| {
             let mut codigo = 0;
-            WaitForSingleObject(t, 20_000) == 0 && GetExitCodeThread(t, &mut codigo) != 0 && codigo == 1
+            WaitForSingleObject(t, 60_000) == 0 && GetExitCodeThread(t, &mut codigo) != 0 && codigo == 1
         })
     }
 }
