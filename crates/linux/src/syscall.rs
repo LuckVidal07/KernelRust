@@ -41,10 +41,14 @@ pub enum Errno {
     Pipe = 32,
     Range = 34,
     Nametoolong = 36,
+    Nolck = 37,
     Nosys = 38,
     Notempty = 39,
     Libbad = 80,
+    Notsock = 88,
+    Noprotoopt = 92,
     Opnotsupp = 95,
+    Afnosupport = 97,
     Timedout = 110,
     /// Uso interno: a entrada ainda não tem dados, e a chamada deve ser repetida.
     Pending = 0xffff,
@@ -80,6 +84,8 @@ pub struct LinuxProcess {
     pub children: Vec<Arc<Life>>,
     /// Caminho do próprio programa.
     pub program: String,
+    /// Vetor auxiliar entregue ao programa.
+    pub auxv: Vec<u8>,
 }
 
 /// AT_FDCWD: caminhos relativos partem da pasta atual.
@@ -95,11 +101,12 @@ impl LinuxProcess {
             actions: Actions::default(),
             children: Vec::new(),
             program: String::from(program),
+            auxv: Vec::new(),
         }
     }
 
     /// Escreve a partir do que já foi entregue antes de uma espera.
-    fn write(&mut self, fd: u64, addr: u64, len: u64, at: At, sys: &mut dyn Services) -> Res {
+    pub fn write(&mut self, fd: u64, addr: u64, len: u64, at: At, sys: &mut dyn Services) -> Res {
         let t = self.threads.of(sys);
         let result = self.files.write(fd, addr, len, at, &mut t.progress, sys);
         if result == Err(Pipe) {
@@ -109,7 +116,7 @@ impl LinuxProcess {
     }
 
     /// `readv` e `writev`.
-    fn vector(&mut self, fd: u64, iov: u64, count: u64, write: bool, sys: &mut dyn Services) -> Res {
+    pub fn vector(&mut self, fd: u64, iov: u64, count: u64, write: bool, sys: &mut dyn Services) -> Res {
         self.files.check(fd)?;
         if count > 1024 {
             return Err(Inval);
@@ -173,6 +180,9 @@ impl LinuxProcess {
     fn map_file(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
         const SHARED: u64 = 1;
         let want = prot(r.rdx)?;
+        if want.write && want.exec {
+            return Err(Acces);
+        }
         if !r.r9.is_multiple_of(PAGE) {
             return Err(Inval);
         }
@@ -308,6 +318,7 @@ impl LinuxProcess {
                 sys.yield_now();
                 Ok(0)
             }
+            27 => resident(a, b, c, sys.memory()),
             28 => advise(a, b, c, sys.memory()),
             32 => self.files.dup(a, 0, false),
             33 if a as u32 == b as u32 => self.files.check(a).map(|_| b),
@@ -315,8 +326,10 @@ impl LinuxProcess {
             39 => Ok(sys.pid().into()),
             186 => Ok(sys.thread().into()),
             63 => uname(a, sys.memory()),
+            72 if matches!(b, 5..=7 | 36..=38) => self.files.lock(a, b, c, sys),
             72 => self.files.fcntl(a, b, c),
-            73 | 221 => self.files.check(a).map(|_| 0), // flock e fadvise
+            73 => self.files.flock(a, b, sys),
+            221 => self.files.check(a).map(|_| 0), // fadvise
             74 | 75 | 306 => {
                 self.files.check(a)?;
                 sys.files().sync()?;
@@ -354,7 +367,20 @@ impl LinuxProcess {
             }
             97 => rlimit(a, b, sys.memory()),
             // Sem usuários ainda: tudo é 0.
-            102 | 104 | 107 | 108 => Ok(0),
+            102 | 104 | 107 | 108 | 115 => Ok(0),
+            // Trocar de usuário só é aceito se não mudar nada.
+            105 | 106 | 113 | 114 | 117 | 119 => {
+                let keeps = |v: u64| matches!(v as u32, 0 | u32::MAX);
+                let third = !matches!(r.rax, 117 | 119) || keeps(c);
+                let second = matches!(r.rax, 105 | 106) || keeps(b);
+                if keeps(a) && second && third { Ok(0) } else { Err(Perm) }
+            }
+            118 | 120 => {
+                for at in [a, b, c] {
+                    sys.memory().write(at, &[0; 4])?;
+                }
+                Ok(0)
+            }
             110 => Ok(sys.life().parent.load(Relaxed).into()),
             109 | 111 | 112 | 121 | 124 => self.group(r, sys),
             36..=38 => self.alarm(r, sys),
@@ -364,20 +390,26 @@ impl LinuxProcess {
                 sys.memory().write(b, &[0; 144])?;
                 Ok(0)
             }
+            99 => sysinfo(a, sys),
             100 => {
                 optional(sys.memory(), a, &[0; 32])?;
                 Ok(sys.uptime_ns() / 10_000_000)
             }
             131 => self.alternate(a, b, sys),
             436 => self.files.close_range(a, b, c, sys),
-            // prctl: só PR_SET_NAME, cujo nome não é mostrado em lugar nenhum.
-            157 => {
-                if a == 15 {
-                    Ok(0)
-                } else {
-                    Err(Inval)
+            157 => match a {
+                // PR_SET_NAME: o nome não é mostrado em lugar nenhum.
+                15 => Ok(0),
+                // PR_GET_AUXV devolve o tamanho inteiro, mesmo que não caiba.
+                0x4155_5856 if d == 0 && r.r8 == 0 => {
+                    let n = self.auxv.len().min(c as usize);
+                    sys.memory().write(b, &self.auxv[..n])?;
+                    Ok(self.auxv.len() as u64)
                 }
-            }
+                _ => Err(Inval),
+            },
+            // setfsuid e setfsgid devolvem o valor anterior.
+            122 | 123 => Ok(0),
             158 => match a {
                 0x1002 if sys.set_tls(b) => Ok(0), // ARCH_SET_FS
                 _ => Err(Inval),
@@ -451,9 +483,41 @@ impl LinuxProcess {
             285 => Err(Opnotsupp), // fallocate
             292 if a as u32 == b as u32 => Err(Inval),
             292 => self.files.dup_to(a, b, c & 0o2_000_000 != 0, sys),
-            // Conhecidas e propositalmente ausentes: mremap, sendfile, membarrier,
+            232 | 281 | 441 => self.epoll_wait(r, sys),
+            213 | 291 => self.files.epoll(if r.rax == 291 { a } else { 0 }),
+            233 => self.files.watch(a, b, c, d, sys),
+            284 | 290 => self.files.eventfd(a, if r.rax == 290 { b } else { 0 }),
+            283 => self.files.timerfd(a, b),
+            286 => self.files.set_timer(r, sys),
+            287 => self.files.timer(a, b, sys),
+            // Sem rede: nenhuma família de soquetes, só o par local.
+            41 => Err(Afnosupport),
+            53 => self.files.socket_pair(a, b, d, sys),
+            // Atributos estendidos: FAT não tem.
+            188..=199 => Err(Opnotsupp),
+            // splice, tee e vmsplice: quem chama volta a ler e escrever.
+            275 | 276 | 278 => Err(Inval),
+            // Conhecidas e propositalmente ausentes: capacidades, NUMA, memfd_create, io_uring,
+            // landlock, timer_create, inotify, signalfd, mremap, sendfile, membarrier,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
-            25 | 40 | 324 | 326 | 332 | 334 | 435 => Err(Nosys),
+            125
+            | 126
+            | 237..=239
+            | 319
+            | 425
+            | 444
+            | 222
+            | 253
+            | 294
+            | 282
+            | 289
+            | 25
+            | 40
+            | 324
+            | 326
+            | 332
+            | 334
+            | 435 => Err(Nosys),
             n => {
                 sys.log_unknown(n);
                 Err(Nosys)
@@ -507,8 +571,10 @@ impl Process for LinuxProcess {
             if done > 0 {
                 return Outcome::Return(done);
             }
-            // Com prazo, a chamada não se repete: ele recomeçaria.
-            t.signals.interrupted = t.deadline.is_none().then_some(r.rax);
+            // `pause`, `sigsuspend` e as esperas em vários descritores ou por tempo nunca se
+            // repetem, nem com SA_RESTART. As demais, só se não têm prazo, que recomeçaria.
+            let once = matches!(r.rax, 7 | 23 | 34 | 35 | 130 | 230 | 232 | 270 | 271 | 281 | 441);
+            t.signals.interrupted = (!once && t.deadline.is_none()).then_some(r.rax);
             return Outcome::Return(-(Intr as i64) as u64);
         }
         match self.threads.resume(sys) {
@@ -520,9 +586,14 @@ impl Process for LinuxProcess {
 
 impl LinuxProcess {
     fn attempt(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
-        let result = self.waiting_call(r, sys).unwrap_or_else(|| self.call(r, sys).map(Outcome::Return));
+        self.files.alarm.set(None);
+        let result = self
+            .waiting_call(r, sys)
+            .or_else(|| self.socket_call(r, sys))
+            .unwrap_or_else(|| self.call(r, sys).map(Outcome::Return));
         result.unwrap_or_else(|e| {
-            let until = self.threads.of(sys).deadline.flatten();
+            let deadline = self.threads.of(sys).deadline.flatten();
+            let until = [deadline, self.files.alarm.get()].into_iter().flatten().min();
             match e {
                 Pending => Outcome::Wait { until, input: true, shared: true },
                 Blocked => Outcome::Wait { until, input: false, shared: true },
@@ -604,6 +675,31 @@ fn mmap(r: &SyscallRegs, mem: &mut dyn Memory) -> Res {
     }
     mem.map(addr, len, prot).map_err(|e| if e == MemError::BadAddress { Nomem } else { e.into() })?;
     Ok(addr)
+}
+
+/// `mincore`: toda página mapeada conta como presente.
+fn resident(addr: u64, len: u64, out: u64, mem: &mut dyn Memory) -> Res {
+    if !addr.is_multiple_of(PAGE) {
+        return Err(Inval);
+    }
+    for i in 0..page_len(len)? / PAGE {
+        addr.checked_add(i * PAGE).and_then(|a| mem.query(a)).ok_or(Nomem)?;
+        mem.write(out.checked_add(i).ok_or(Fault)?, &[1])?;
+    }
+    Ok(0)
+}
+
+fn sysinfo(out: u64, sys: &mut dyn Services) -> Res {
+    let (total, free) = sys.ram();
+    let mut b = [0; 112];
+    let mut put = |o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    put(0, sys.uptime_ns() / NS);
+    put(32, total);
+    put(40, free);
+    put(80, sys.lives().len() as u64);
+    put(104, 1); // unidade: bytes
+    sys.memory().write(out, &b)?;
+    Ok(0)
 }
 
 /// `madvise`. Só MADV_DONTNEED muda algo: o conteúdo some, e a memória volta ao sistema.

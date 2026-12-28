@@ -1,0 +1,144 @@
+//! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, e o interpretador
+//! de roteiros que muitos chamam por `/bin/sh`. São tirados sem alteração dos pacotes do
+//! Ubuntu 26.04. Não ficam no repositório: são baixados uma vez, conferidos e guardados em
+//! `target`. O disco leva a licença de cada um e `docs/terceiros.md`, que diz onde está o
+//! código-fonte. Ao trocar uma versão aqui, atualize também aquele texto.
+
+use crate::Res;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+
+const SERVER: &str = "https://archive.ubuntu.com/ubuntu/pool/main";
+const CACHE: &str = "target/bibliotecas";
+const LOADER: &str = "ld-linux-x86-64.so.2";
+/// Cópia já extraída, para o compilador ligar os programas de teste.
+pub const EXTRACTED: &str = "target/bibliotecas/lib";
+/// Textos em UTF-8, sem nenhum idioma: é o que `LANG` pede.
+const LOCALE: &str = "usr/lib/locale/C.utf8/";
+const SHELL: &str = "usr/bin/dash";
+/// Pasta das bibliotecas no pacote. No disco, elas ficam onde o `ld.so` do Ubuntu procura.
+const SOURCE: &str = "usr/lib/x86_64-linux-gnu";
+const TARGET: &str = "/lib/x86_64-linux-gnu";
+
+/// Caminho no servidor e SHA-256, como estão na lista de pacotes da versão.
+const PACKAGES: [(&str, &str); 8] = [
+    (
+        "g/gcc-16/libatomic1_16-20260322-1ubuntu1_amd64.deb",
+        "82fa61135e7154d7958feaa91ec1808a688eb1e0e06822ab35e99e2480feb148",
+    ),
+    ("g/glibc/libc-bin_2.43-2ubuntu2_amd64.deb", "c34230e6892fa95e498e51640f7131946120b83eb672f586e341fa53bf504359"),
+    ("d/dash/dash_0.5.12-12ubuntu3_amd64.deb", "563091a9b615a5a59951c2cc4478163d099df366a051113e8ce5bb2baab7f0c8"),
+    ("g/glibc/libc6_2.43-2ubuntu2_amd64.deb", "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434"),
+    (
+        "g/gcc-16/libgcc-s1_16-20260322-1ubuntu1_amd64.deb",
+        "2fb4d81c14fdf34251639ae82f5181f9f98480ea16125d535571ac1be9db3065",
+    ),
+    (
+        "g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb",
+        "a32b9ad585e39bdc7bd15d1eae6293461e6d466859a1dd2f7862d1e40f89b9d8",
+    ),
+    (
+        "n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb",
+        "42705a701a98d84c203c6f96f08c6fd6a29a1ef978683e1ffbf0e27535b20ddb",
+    ),
+    (
+        "z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
+        "c45bbbf9c87457d90b8ba38720c5f01b9388c380d40f303c26f5c4953932da26",
+    ),
+];
+
+/// Todos os arquivos, com os caminhos que terão no disco de dados.
+pub fn files() -> Res<Vec<(String, Vec<u8>)>> {
+    fs::create_dir_all(EXTRACTED)?;
+    let sources = include_bytes!("../../docs/terceiros.md").to_vec();
+    let mut out = vec![("/usr/share/doc/terceiros.md".into(), sources)];
+    for (path, hash) in PACKAGES {
+        let package = package(path, hash).map_err(|e| format!("{path}: {e}"))?;
+        out.extend(extract(&package).map_err(|e| format!("{path}: {e}"))?);
+    }
+    for (path, data) in &out {
+        if let Some(name) = path.strip_prefix(TARGET) {
+            fs::write(format!("{EXTRACTED}{name}"), data)?;
+        }
+    }
+    Ok(out)
+}
+
+fn package(path: &str, hash: &str) -> Res<Vec<u8>> {
+    let right = |data: &[u8]| Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>() == hash;
+    let kept = Path::new(CACHE).join(path.rsplit('/').next().unwrap_or(path));
+    if let Ok(data) = fs::read(&kept)
+        && right(&data)
+    {
+        return Ok(data);
+    }
+    println!("Baixando {path}");
+    let got = Command::new("curl").args(["-sSfL", "--max-time", "120", &format!("{SERVER}/{path}")]).output()?;
+    if !got.status.success() {
+        return Err(String::from_utf8_lossy(&got.stderr).trim().into());
+    }
+    if !right(&got.stdout) {
+        return Err("o conteúdo baixado não é o esperado".into());
+    }
+    fs::write(&kept, &got.stdout)?;
+    Ok(got.stdout)
+}
+
+/// Um `.deb` é um arquivo `ar` com os dados em `data.tar.zst`.
+fn data(deb: &[u8]) -> Option<&[u8]> {
+    let mut rest = deb.strip_prefix(b"!<arch>\n")?;
+    loop {
+        let (header, body) = rest.split_at_checked(60)?;
+        let size: usize = str::from_utf8(&header[48..58]).ok()?.trim().parse().ok()?;
+        let content = body.get(..size)?;
+        if header.starts_with(b"data.tar.zst") {
+            return Some(content);
+        }
+        rest = body.get(size.next_multiple_of(2)..)?;
+    }
+}
+
+fn extract(deb: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
+    let packed = data(deb).ok_or("pacote em formato inesperado")?;
+    let mut tar = tar::Archive::new(ruzstd::decoding::StreamingDecoder::new(packed).map_err(|e| e.to_string())?);
+    let (mut libraries, mut links, mut out) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+        let kind = entry.header().entry_type();
+        let library = path.strip_prefix(SOURCE).and_then(|p| p.strip_prefix('/'));
+        if let Some(name) = library.filter(|n| !n.contains('/') && n.contains(".so.")) {
+            if kind.is_symlink() {
+                let to = entry.link_name()?.ok_or("atalho vazio")?.to_string_lossy().into_owned();
+                links.insert(name.to_owned(), to);
+            } else if kind.is_file() {
+                let mut b = Vec::new();
+                entry.read_to_end(&mut b)?;
+                libraries.insert(name.to_owned(), b);
+            }
+        } else if kind.is_file()
+            && (path == SHELL
+                || path.starts_with(LOCALE)
+                || path.starts_with("usr/share/doc/") && path.ends_with("/copyright"))
+        {
+            let mut b = Vec::new();
+            entry.read_to_end(&mut b)?;
+            out.push((if path == SHELL { "/usr/bin/sh".into() } else { format!("/{path}") }, b));
+        }
+    }
+    // O disco não tem atalhos: a biblioteca fica só com o nome que os programas pedem.
+    let real: BTreeSet<_> = links.values().cloned().collect();
+    for (name, to) in links {
+        libraries.insert(name, libraries.get(&to).ok_or("atalho para outro pacote")?.clone());
+    }
+    libraries.retain(|name, _| !real.contains(name));
+    for (name, b) in libraries {
+        let folder = if name == LOADER { "/lib64" } else { TARGET };
+        out.push((format!("{folder}/{name}"), b));
+    }
+    Ok(out)
+}

@@ -4,9 +4,11 @@ use crate::syscall::LinuxProcess;
 use crate::threads::{Thread, Threads};
 use abi::{Host, Launch, LoadError, MemError, Memory, Personality, Program, Prot};
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use base::elf::{Elf, PH_SIZE};
 use base::layout::{PAGE, USER_TOP, align_down, align_up};
+use core::ops::Range;
 
 /// Também é o tamanho padrão que a glibc usa para as pilhas das threads.
 pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
@@ -19,25 +21,16 @@ const PIE_BASE: u64 = 0x5555_0000_0000;
 const SHUFFLE_PAGES: u64 = 1 << 16;
 
 const ENV: &[&str] =
-    &["PATH=/bin:/windows/system32", "HOME=/users/usuario", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.UTF-8"];
+    &["PATH=/bin:/usr/bin:/windows/system32", "HOME=/users/usuario", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.UTF-8"];
 
-pub fn load(
-    image: &[u8],
-    launch: &mut Launch,
-    mem: &mut dyn Memory,
-    host: &mut dyn Host,
-) -> Result<Program, LoadError> {
-    let elf = Elf::parse(image).map_err(|_| LoadError::Malformed)?;
-    if elf.is_dynamic() {
-        return Err(LoadError::Dynamic);
-    }
-    let mut shuffle = || {
-        let mut b = [0; 8];
-        if host.random(&mut b) { u64::from_le_bytes(b) % SHUFFLE_PAGES * PAGE } else { 0 }
-    };
-    let base = if elf.relocatable { PIE_BASE + shuffle() } else { 0 };
-    let (heap_gap, stack_gap) = (shuffle(), shuffle());
+pub fn interpreter(image: &[u8]) -> Result<Option<String>, LoadError> {
+    let path = Elf::parse(image).and_then(|e| e.interpreter()).map_err(|_| LoadError::Malformed)?;
+    Ok(path.map(String::from))
+}
 
+/// Mapeia um executável a partir de `base`. Devolve o endereço da primeira instrução e o
+/// do fim.
+fn place(elf: &Elf, base: u64, mem: &mut dyn Memory) -> Result<(u64, u64), LoadError> {
     let entry = base.checked_add(elf.entry).ok_or(LoadError::Malformed)?;
     let (mut end, mut entry_ok) = (0, false);
     for s in elf.segments() {
@@ -51,9 +44,48 @@ pub fn load(
         entry_ok |= s.exec && (start..stop).contains(&entry);
         end = end.max(b);
     }
-    if !entry_ok {
-        return Err(LoadError::Malformed);
+    if entry_ok { Ok((entry, end)) } else { Err(LoadError::Malformed) }
+}
+
+/// Tamanho da faixa que um executável ocupa a partir da base.
+fn span(elf: &Elf) -> Result<u64, LoadError> {
+    let mut end = 0;
+    for s in elf.segments() {
+        let s = s.map_err(|_| LoadError::Malformed)?;
+        end = end.max(s.vaddr.checked_add(s.mem_size).filter(|&e| e <= USER_TOP).ok_or(LoadError::Malformed)?);
     }
+    Ok(align_up(end, PAGE))
+}
+
+/// Com `interpreter`, quem começa é ele: lê do disco as bibliotecas e depois passa a vez
+/// ao programa, que encontra pelo vetor auxiliar.
+pub fn load(
+    image: &[u8],
+    interpreter: Option<&[u8]>,
+    launch: &mut Launch,
+    mem: &mut dyn Memory,
+    host: &mut dyn Host,
+) -> Result<Program, LoadError> {
+    let elf = Elf::parse(image).map_err(|_| LoadError::Malformed)?;
+    let mut shuffle = || {
+        let mut b = [0; 8];
+        if host.random(&mut b) { u64::from_le_bytes(b) % SHUFFLE_PAGES * PAGE } else { 0 }
+    };
+    let base = if elf.relocatable { PIE_BASE + shuffle() } else { 0 };
+    let (heap_gap, stack_gap) = (shuffle(), shuffle());
+
+    let (entry, end) = place(&elf, base, mem)?;
+    let (start, loader) = match interpreter {
+        Some(image) => {
+            let elf = Elf::parse(image).map_err(|_| LoadError::Malformed)?;
+            if !elf.relocatable {
+                return Err(LoadError::Malformed);
+            }
+            let at = mem.reserve(span(&elf)?)?;
+            (place(&elf, at, mem)?.0, at)
+        }
+        None => (entry, 0),
+    };
 
     let top = STACK_TOP - stack_gap;
     mem.map(top - STACK_SIZE, STACK_SIZE, Prot::RW)?;
@@ -64,6 +96,7 @@ pub fn load(
         (4, PH_SIZE),                                     // AT_PHENT
         (5, u64::from(elf.ph_count)),                     // AT_PHNUM
         (6, PAGE),                                        // AT_PAGESZ
+        (7, loader),                                      // AT_BASE
         (9, entry),                                       // AT_ENTRY
         (11, 0),                                          // AT_UID
         (12, 0),                                          // AT_EUID
@@ -77,7 +110,7 @@ pub fn load(
         (Some(env), Personality::Nt) => translate(env, ENV),
         (None, _) => translate(&[], ENV),
     };
-    let (stack, block) = initial_stack(top, &launch.args, &env, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
+    let (stack, block, auxv) = initial_stack(top, &launch.args, &env, &auxv, &seed).ok_or(MemError::OutOfMemory)?;
     mem.write(stack, &block)?;
     // Daqui em diante nada falha: só agora o pedido entrega o que é dele.
     let kept = match launch.own.take().map(|k| k.downcast::<Kept>()) {
@@ -88,10 +121,11 @@ pub fn load(
         }
     };
     let mut process = LinuxProcess::new(end + PAGE + heap_gap, kept.files, &launch.program);
+    process.auxv = block[auxv].to_vec();
     process.children = kept.children;
     process.actions = kept.actions;
     process.threads = Threads::starting(Thread::new(0, Masks::blocking(kept.blocked)));
-    Ok(Program { entry, stack, gs_base: 0, process: Box::new(process) })
+    Ok(Program { entry: start, stack, gs_base: 0, process: Box::new(process) })
 }
 
 /// Monta o conteúdo inicial da pilha definido pela ABI System V: argc, argv,
@@ -102,7 +136,7 @@ fn initial_stack(
     env: &[Vec<u8>],
     auxv: &[(u64, u64)],
     seed: &[u8; 16],
-) -> Option<(u64, Vec<u8>)> {
+) -> Option<(u64, Vec<u8>, Range<usize>)> {
     let text: usize = args.iter().chain(env).map(|s| s.len() + 1).sum::<usize>() + seed.len();
     let words = 1 + args.len() + 1 + env.len() + 1 + 2 * (auxv.len() + 3);
     let total = (words * 8 + text) as u64;
@@ -125,16 +159,19 @@ fn initial_stack(
         }
         word(0);
     }
+    let auxv_at = out.len();
+    let mut word = |v: u64| out.extend_from_slice(&v.to_le_bytes());
     for &(k, v) in auxv.iter().chain(&[(25, seed_at), (31, program_name), (0, 0)]) {
         word(k);
         word(v);
     }
+    let auxv = auxv_at..out.len();
     out.extend_from_slice(seed);
     for s in args.iter().chain(env) {
         out.extend_from_slice(s);
         out.push(0);
     }
-    Some((sp, out))
+    Some((sp, out, auxv))
 }
 
 #[cfg(test)]
@@ -144,7 +181,7 @@ mod tests {
     #[test]
     fn stack_follows_abi() {
         let top = 0x7000_0000;
-        let (sp, b) =
+        let (sp, b, _) =
             initial_stack(top, &[b"ola".to_vec(), "ação".into()], &[b"A=1".to_vec()], &[(6, 4096)], &[9; 16]).unwrap();
         assert_eq!(sp % 16, 0);
         assert!(sp + b.len() as u64 <= top);

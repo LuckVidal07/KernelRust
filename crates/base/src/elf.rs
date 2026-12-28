@@ -79,10 +79,19 @@ impl<'a> Elf<'a> {
         (0..u64::from(self.ph_count)).filter_map(|i| self.segment(i).transpose())
     }
 
-    /// Precisa de um carregador dinâmico (`ld.so`)?
-    pub fn is_dynamic(&self) -> bool {
-        (0..u64::from(self.ph_count))
-            .any(|i| self.ph_off.checked_add(i * PH_SIZE).is_some_and(|p| u32_at(self.bytes, p) == Ok(PT_INTERP)))
+    /// Caminho do carregador dinâmico (`ld.so`) que o programa pede, se pedir um.
+    pub fn interpreter(&self) -> Result<Option<&'a str>, ElfError> {
+        for i in 0..u64::from(self.ph_count) {
+            let p = self.header(i)?;
+            if u32_at(self.bytes, p)? == PT_INTERP {
+                let (off, len) = (u64_at(self.bytes, p + 8)?, u64_at(self.bytes, p + 32)?);
+                let end = off.checked_add(len).filter(|&e| e <= self.bytes.len() as u64).ok_or(ElfError::Truncated)?;
+                let text = core::ffi::CStr::from_bytes_until_nul(&self.bytes[off as usize..end as usize]);
+                let text = text.ok().and_then(|t| t.to_str().ok()).filter(|t| t.starts_with('/'));
+                return text.map(Some).ok_or(ElfError::BadSegment);
+            }
+        }
+        Ok(None)
     }
 
     /// Endereço virtual em que a tabela de segmentos fica depois de carregada.
@@ -94,10 +103,16 @@ impl<'a> Elf<'a> {
         })
     }
 
-    fn segment(&self, i: u64) -> Result<Option<Segment<'a>>, ElfError> {
-        let b = self.bytes;
+    /// Posição de uma entrada da tabela de segmentos, que pode não caber no arquivo.
+    fn header(&self, i: u64) -> Result<u64, ElfError> {
         let p = self.ph_off.checked_add(i * PH_SIZE).ok_or(ElfError::Truncated)?;
         p.checked_add(PH_SIZE).ok_or(ElfError::Truncated)?;
+        Ok(p)
+    }
+
+    fn segment(&self, i: u64) -> Result<Option<Segment<'a>>, ElfError> {
+        let b = self.bytes;
+        let p = self.header(i)?;
         let mem_size = u64_at(b, p + 40)?;
         if u32_at(b, p)? != PT_LOAD || mem_size == 0 {
             return Ok(None);
@@ -152,6 +167,25 @@ mod tests {
         assert_eq!(Elf::parse(&v).unwrap().entry, 0x1234);
         let s = first(&v).unwrap();
         assert_eq!((s.vaddr, s.mem_size, s.data.len(), s.write, s.exec), (0x1000, 32, 16, false, true));
+    }
+
+    #[test]
+    fn interpreter() {
+        let with = |text: &[u8], len: u64| {
+            let mut v = sample(4, 120, len, len);
+            v[64] = 3;
+            v[120..][..text.len()].copy_from_slice(text);
+            v
+        };
+        let ask = |v: &[u8]| Elf::parse(v).unwrap().interpreter().map(|i| i.map(String::from));
+        assert_eq!(ask(&sample(5, 120, 16, 16)), Ok(None));
+        assert_eq!(ask(&with(b"/lib/ld.so\0", 11)), Ok(Some("/lib/ld.so".into())));
+        assert_eq!(ask(&with(b"/lib/ld.so\0", 10)), Err(ElfError::BadSegment));
+        assert_eq!(ask(&with(b"ld.so\0", 6)), Err(ElfError::BadSegment));
+        assert_eq!(ask(&with(b"/\xff\0", 3)), Err(ElfError::BadSegment));
+        assert_eq!(ask(&with(b"/", 17)), Err(ElfError::Truncated));
+        assert_eq!(ask(&with(b"/", u64::MAX)), Err(ElfError::Truncated));
+        assert_eq!(ask(&with(b"/", 1)[..100]), Err(ElfError::Truncated));
     }
 
     #[test]

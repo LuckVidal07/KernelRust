@@ -448,7 +448,7 @@ fn describe(e: &LaunchError) -> String {
         LaunchError::Disk => "erro ao ler o disco",
         LaunchError::NoMemory | LaunchError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
         LaunchError::Load(Unsupported) => "só há suporte a programas de 64 bits",
-        LaunchError::Load(Dynamic) => "usa bibliotecas compartilhadas, ainda sem suporte",
+        LaunchError::Load(MissingLoader(path)) => return format!("falta o carregador de bibliotecas {path}"),
         LaunchError::Load(Graphical) => "programa com janelas, ainda sem suporte",
         LaunchError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
         LaunchError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",

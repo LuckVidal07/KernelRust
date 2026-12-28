@@ -4,14 +4,17 @@
 
 extern crate alloc;
 
+mod events;
 mod files;
 mod load;
+mod locks;
 mod processes;
 mod signals;
 mod syscall;
 mod threads;
 
 use abi::{Host, Launch, LoadError, Memory, Personality, Program, Subsystem};
+use alloc::string::String;
 
 pub struct Linux;
 
@@ -25,13 +28,17 @@ impl Subsystem for Linux {
     fn ready(&self) -> bool {
         true
     }
+    fn interpreter(&self, image: &[u8]) -> Result<Option<String>, LoadError> {
+        load::interpreter(image)
+    }
     fn load(
         &self,
         image: &[u8],
+        interpreter: Option<&[u8]>,
         launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,
     ) -> Result<Program, LoadError> {
-        load::load(image, launch, memory, host)
+        load::load(image, interpreter, launch, memory, host)
     }
 }
