@@ -41,6 +41,8 @@ const VULKAN_TESTS: &[Test] = &[
     ("Vulkan desenha um triângulo com as cores certas", triangle),
     ("vídeo é negado a programa sem permissão", || run_program("video.exe negado") == Some(0)),
     ("programa Windows desenha com o Vulkan", || run_video("video.exe desenhar") == Some(0)),
+    ("programa sem permissão vê um computador sem Vulkan", || run_program("triangulo.exe negado") == Some(0)),
+    ("vulkan-1.dll: desenho, contas e esperas", || run_video("triangulo.exe") == Some(0)),
     ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
     ("um programa não alcança o vídeo de outro", video_isolation),
     ("programa que trava o próprio Vulkan não trava os outros", video_stuck),
@@ -224,6 +226,7 @@ fn run_video(line: &str) -> Option<i32> {
 fn spawn_video(line: &str) -> Option<Arc<Life>> {
     let mut rules = Rules::default();
     rules.allow_video("/windows/system32/video.exe");
+    rules.allow_video("/windows/system32/triangulo.exe");
     process::spawn(line, "/", &rules).ok()
 }
 
@@ -374,6 +377,7 @@ fn vulkan_leaks() -> bool {
         let ok = vulkan::check_triangle() == Ok(true)
             && run_video("video.exe desenhar") == Some(0)
             && run_video("video.exe limites") == Some(0)
+            && run_video("triangulo.exe") == Some(0)
             && gpu::usage() == (0, 0);
         (ok, mm::stats().free_frames, mm::stats().heap_free)
     };

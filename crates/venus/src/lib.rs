@@ -3,17 +3,21 @@
 //!
 //! Só há aqui conversão entre valores e bytes, sem acesso a dispositivo. O protocolo é
 //! público, com licença MIT (projetos Mesa e virglrenderer), e este código foi escrito a
-//! partir dele. Cada função cobre um comando e só as opções que o Fusao usa.
+//! partir dele. Aqui, cada função cobre um comando e só as opções que o kernel usa. A
+//! `vulkan-1.dll`, que precisa de todos, usa a tabela gerada e o conversor em `codec`.
 #![no_std]
 
 extern crate alloc;
 
+pub mod codec;
 mod scene;
+#[rustfmt::skip]
+pub mod table;
 mod wire;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use scene::{BUFFER_MEMORY, Problem, REPLY_SIZE, Scene, Session, Transport};
+pub use scene::{BUFFER_MEMORY, Problem, REPLY_SIZE, Scene, Session, Transport, is_triangle};
 pub use wire::{Id, Malformed, NONE, Reader, Writer};
 
 pub const fn version(major: u32, minor: u32) -> u32 {
@@ -84,6 +88,15 @@ impl Command {
 pub fn set_reply_stream(resource: u32, size: u64) -> Command {
     Command::with(178, |w| {
         w.some().u32(resource).u64(0).u64(size);
+    })
+}
+
+/// Execução de comandos guardados no início de uma área compartilhada.
+pub fn execute_stream(resource: u32, size: u64) -> Command {
+    Command::with(180, |w| {
+        w.u32(1).list(1).u32(resource).u64(0).u64(size);
+        // Sem posições de resposta, dependências nem opções.
+        w.none().u32(0).none().u32(0);
     })
 }
 

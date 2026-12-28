@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# As definições do Vulkan usadas por programas de terceiros, para testar a `vulkan-1.dll`.
+ash = { version = "0.38", default-features = false }
 apoio = { path = "../apoio" }
 cmd = { path = "../../crates/cmd" }
 ntabi = { path = "../../crates/ntabi" }

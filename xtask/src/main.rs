@@ -26,7 +26,15 @@ const UEFI: &str = "x86_64-unknown-uefi";
 const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const WINDOWS: &str = "x86_64-pc-windows-msvc";
-const DLLS: [&str; 5] = ["ntdll", "kernel32", "msvcrt", "outras", "ws2_32"];
+/// Pacote e nome da DLL. O nome da do Vulkan tem um hífen, que o Rust não aceita.
+const DLLS: [(&str, &str); 6] = [
+    ("ntdll", "ntdll"),
+    ("kernel32", "kernel32"),
+    ("msvcrt", "msvcrt"),
+    ("outras", "outras"),
+    ("ws2_32", "ws2_32"),
+    ("vulkan", "vulkan-1"),
+];
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;
@@ -86,8 +94,8 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
     let mut windows = Command::new(env::var("CARGO").unwrap_or("cargo".into()));
     windows.args(["build", "--release", "--target", WINDOWS, "--target-dir", "target/windows"]);
     windows.args(["-p", "programas-windows"]);
-    for dll in DLLS {
-        windows.args(["-p", dll]);
+    for (package, _) in DLLS {
+        windows.args(["-p", package]);
     }
     let ok = windows
         .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "rust-lld")
@@ -107,8 +115,8 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
         files.push((format!("fusao/programas/{name}"), files::read(format!("target/{LINUX}/release/{name}"))?));
     }
     let windows = format!("target/windows/{WINDOWS}/release");
-    for dll in DLLS {
-        files.push((format!("fusao/sistema/{dll}.dll"), files::read(format!("{windows}/{dll}.dll"))?));
+    for (package, dll) in DLLS {
+        files.push((format!("fusao/sistema/{dll}.dll"), files::read(format!("{windows}/{package}.dll"))?));
     }
     for source in files::read_dir("windows/programas/src/bin")? {
         let name = source?.path().with_extension("exe").file_name().unwrap().to_string_lossy().into_owned();

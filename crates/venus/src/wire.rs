@@ -95,7 +95,11 @@ impl<'a> Reader<'a> {
     }
     pub fn bytes(&mut self, max: usize) -> Result<&'a [u8], Malformed> {
         let n = self.list(max)?;
-        let data = self.take(n.next_multiple_of(4))?;
+        self.padded(n)
+    }
+    /// Bytes seguidos de zeros até completar quatro.
+    pub fn padded(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
+        let data = self.take(n.checked_next_multiple_of(4).ok_or(Malformed)?)?;
         Ok(&data[..n])
     }
 }
