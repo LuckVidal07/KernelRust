@@ -1,9 +1,14 @@
 //! O pouco que existe de várias DLLs pequenas do Windows: `advapi32`, `bcrypt`,
-//! `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`,
-//! `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version` e `winmm`. A `ntdll` traz esta quando um programa pede qualquer uma delas.
+//! `bcryptprimitives`, `combase`, `crypt32`, `imm32`, `ole32`, `oleaut32`, `powrprof`,
+//! `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version` e `winmm`. A `ntdll` traz esta quando
+//! um programa pede qualquer uma delas.
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
+
+extern crate alloc;
+
+mod crypt32;
 
 use apoio::{memcpy, wstr};
 use core::ptr::null_mut;
@@ -20,8 +25,28 @@ unsafe extern "system" {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SetLastError(code: u32);
+    fn GetProcessHeap() -> usize;
     fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, cap: u32) -> u32;
 }
+
+struct Heap;
+// SAFETY: o heap do processo devolve blocos exclusivos, alinhados a 16 bytes; pedidos com
+// alinhamento maior são recusados.
+unsafe impl core::alloc::GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        if l.align() > 16 {
+            return null_mut();
+        }
+        // SAFETY: chamada simples.
+        unsafe { RtlAllocateHeap(GetProcessHeap(), 0, l.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: core::alloc::Layout) {
+        // SAFETY: contrato de GlobalAlloc.
+        unsafe { RtlFreeHeap(GetProcessHeap(), 0, p) };
+    }
+}
+#[global_allocator]
+static HEAP: Heap = Heap;
 
 const FILE_NOT_FOUND: u32 = 2;
 const ACCESS_DENIED: u32 = 5;

@@ -87,6 +87,18 @@ unsafe extern "C" {
     #[link_name = "?_Xlength_error@std@@YAXPEBD@Z"]
     fn erro_de_tamanho(t: Texto) -> !;
 }
+#[link(name = "crypt32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CertOpenSystemStoreW(provider: usize, name: *const u16) -> usize;
+    fn CertEnumCertificatesInStore(store: usize, last: *const Certificado) -> *const Certificado;
+    fn CertCloseStore(store: usize, flags: u32) -> i32;
+}
+#[repr(C)]
+struct Certificado {
+    formato: u32,
+    dados: *const u8,
+    tamanho: u32,
+}
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetEnvironmentVariableA(nome: Texto, para: *mut u8, cabe: u32) -> u32;
@@ -102,11 +114,6 @@ unsafe extern "system" {
     fn CreateFileMappingW(h: usize, s: usize, p: u32, alto: u32, baixo: u32, nome: Largo) -> usize;
     fn MapViewOfFile(h: usize, acesso: u32, alto: u32, baixo: u32, n: usize) -> *mut u8;
     fn UnmapViewOfFile(p: *const u8) -> i32;
-}
-#[link(name = "ws2_32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn WSAStartup(versao: u16, dados: *mut [u64; 51]) -> i32;
-    fn socket(familia: i32, tipo: i32, protocolo: i32) -> usize;
 }
 
 // Uma função em C++ equivaleria a:
@@ -550,9 +557,25 @@ fn fibras() -> bool {
         volta && PASSOS.load(SeqCst) == 150 && FlsGetValue(local) == 99 && FlsFree(local) != 0
     }
 }
-fn sem_rede() -> bool {
-    // SAFETY: área do tamanho da estrutura.
-    unsafe { WSAStartup(0x202, &mut [0; 51]) == 0 && socket(2, 1, 0) == usize::MAX && GetLastError() == 10050 }
+/// Cada autoridade é uma sequência DER do tamanho anunciado. Sem as bibliotecas do Linux no
+/// disco não há lista, e ela aparece vazia.
+fn autoridades() -> bool {
+    // SAFETY: a lista só é usada enquanto está aberta.
+    unsafe {
+        let lista = CertOpenSystemStoreW(0, w(b"ROOT\0").as_ptr());
+        let (mut n, mut certas, mut c) = (0, 0, null());
+        loop {
+            c = CertEnumCertificatesInStore(lista, c);
+            let Some(um) = c.as_ref() else { break };
+            let d = core::slice::from_raw_parts(um.dados, um.tamanho as usize);
+            n += 1;
+            certas += u32::from(
+                um.formato & 1 != 0
+                    && matches!(d, [0x30, 0x82, a, b, resto @ ..] if resto.len() == usize::from(*a) << 8 | usize::from(*b)),
+            );
+        }
+        n == certas && (n == 0 || n > 100) && CertCloseStore(lista, 0) != 0
+    }
 }
 
 fn arquivos() -> bool {
@@ -616,7 +639,7 @@ extern "system" fn mainCRTStartup() -> u32 {
         ("datas", datas),
         ("memória e contas", memoria_e_contas),
         ("fibras", fibras),
-        ("sem rede", sem_rede),
+        ("autoridades de certificados", autoridades),
         ("arquivos", arquivos),
     ];
     let disco = "disco".encode_utf16().eq(arguments().iter().copied());

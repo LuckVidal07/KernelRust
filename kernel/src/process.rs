@@ -11,9 +11,10 @@ use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
-use crate::{console, disk, log, mm, tty, windows};
+use crate::{console, disk, log, mm, net, tty, windows};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
+use abi::net::Network;
 use abi::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
@@ -47,7 +48,7 @@ enum State {
 /// Conta as mudanças no que os processos dividem (canos, objetos, fim de processos).
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 
-fn notify() {
+pub fn notify() {
     EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -344,7 +345,11 @@ fn exit_thread(code: i32) -> ! {
 fn end_process() {
     let process = process();
     // Pode esperar o disco.
-    process.user.lock().process.finish(&mut Ending(sandbox::view(process.sandbox.as_ref())));
+    process
+        .user
+        .lock()
+        .process
+        .finish(&mut Ending(sandbox::view(process.sandbox.as_ref()), net::View::new(process.sandbox.as_ref())));
     let mut s = SCHEDULER.lock();
     let pid = process.life.pid;
     let Some(i) = s.processes.iter().position(|r| r.life.pid == pid) else { return };
@@ -607,7 +612,7 @@ impl Prepared {
 
     /// Desiste dele. Seus arquivos já estavam abertos.
     fn discard(mut self, sandbox: Option<&Arc<Sandbox>>) {
-        self.program.process.finish(&mut Ending(sandbox::view(sandbox)));
+        self.program.process.finish(&mut Ending(sandbox::view(sandbox), net::View::new(sandbox)));
     }
 }
 
@@ -750,7 +755,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
     let root = space.root();
     let old = {
         let mut user = me.user.lock();
-        user.process.finish(&mut Ending(sandbox::view(me.sandbox.as_ref())));
+        user.process.finish(&mut Ending(sandbox::view(me.sandbox.as_ref()), net::View::new(me.sandbox.as_ref())));
         core::mem::replace(&mut *user, User { space: Arc::new(Mutex::new(space)), process: program.process })
     };
     *me.name.lock() = name;
@@ -888,14 +893,30 @@ pub fn stop(pid: u32) -> bool {
 /// Dá a vez aos programas ou, se nenhum puder rodar, dorme até algo acontecer.
 pub fn idle() {
     crate::usb::update();
+    net::poll();
+    net::update();
     sweep();
     alarms();
     windows::update();
     cpu::disable_interrupts();
-    if yield_now() {
+    if yield_now() || net::hot() {
         cpu::enable_interrupts();
     } else {
         cpu::enable_and_wait();
+    }
+}
+
+/// Espera `done` na tarefa do console, com tudo o mais andando. `false` se `ticks` passarem.
+pub fn pause(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+    let limit = timer::ticks() + ticks;
+    loop {
+        if done() {
+            return true;
+        }
+        if timer::ticks() >= limit {
+            return false;
+        }
+        idle();
     }
 }
 
@@ -907,10 +928,11 @@ fn with_layer<R>(
     f: impl FnOnce(&mut dyn Process, &mut Sys) -> R,
 ) -> (R, Leftover) {
     let files = sandbox::view(process.sandbox.as_ref());
+    let net = net::View::new(process.sandbox.as_ref());
     let mut user = process.user.lock();
     let User { space, process } = &mut *user;
     let mut locked = space.lock();
-    let mut sys = Sys { shared: space, space: &mut locked, files, caller, after: Leftover::default() };
+    let mut sys = Sys { shared: space, space: &mut locked, files, net, caller, after: Leftover::default() };
     let result = f(&mut **process, &mut sys);
     (result, sys.after)
 }
@@ -980,6 +1002,7 @@ struct Sys<'a> {
     shared: &'a Arc<Mutex<AddressSpace>>,
     space: &'a mut AddressSpace,
     files: sandbox::Disk,
+    net: net::View,
     caller: &'a mut trap::Frame,
     after: Leftover,
 }
@@ -991,6 +1014,9 @@ pub fn wake(thread: u32) {
 impl Common for Sys<'_> {
     fn files(&mut self) -> &mut dyn Files {
         &mut self.files
+    }
+    fn net(&mut self) -> &mut dyn Network {
+        &mut self.net
     }
     fn wake(&mut self, thread: u32) {
         wake(thread);
@@ -1004,11 +1030,14 @@ impl Common for Sys<'_> {
 }
 
 /// O que resta a um processo que está terminando.
-struct Ending(sandbox::Disk);
+struct Ending(sandbox::Disk, net::View);
 
 impl Common for Ending {
     fn files(&mut self) -> &mut dyn Files {
         &mut self.0
+    }
+    fn net(&mut self) -> &mut dyn Network {
+        &mut self.1
     }
     fn wake(&mut self, thread: u32) {
         wake(thread);

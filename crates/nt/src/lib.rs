@@ -13,6 +13,7 @@ mod load;
 pub mod pe;
 mod pipes;
 mod processes;
+mod sockets;
 mod syscall;
 #[cfg(test)]
 mod tests;

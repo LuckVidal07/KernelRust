@@ -426,7 +426,7 @@ fn firmware_variables() -> Res<PathBuf> {
 }
 
 /// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
-/// teclado atrás de um hub, com 16 núcleos presentes.
+/// teclado atrás de um hub, com 16 núcleos e placa de rede.
 const MODERN: [&str; 16] = [
     "-smp",
     "16",
@@ -445,6 +445,9 @@ const MODERN: [&str; 16] = [
     "-device",
     "ide-hd,drive=interno,bus=ide.1",
 ];
+
+/// Rede do próprio QEMU, com uma placa que o kernel conhece.
+const NETWORK: [&str; 4] = ["-netdev", "user,id=rede", "-device", "rtl8139,netdev=rede"];
 
 fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
     let exe = find(
@@ -488,6 +491,7 @@ fn run(video: &[&str]) -> Res<()> {
     qemu(Path::new("dist/fusao.img"), None, false)?
         .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
         .args(video)
+        .args(NETWORK)
         .status()?;
     Ok(())
 }
@@ -515,7 +519,11 @@ fn test(configs: &[Config]) -> Res<()> {
         let foreign_before = files::read(&foreign)?;
         let mut machine = qemu(&disk, Some(&vars), modern)?;
         if modern {
-            machine.arg("-drive").arg(format!("if=none,id=interno,format=raw,file={}", foreign.display())).args(MODERN);
+            machine
+                .arg("-drive")
+                .arg(format!("if=none,id=interno,format=raw,file={}", foreign.display()))
+                .args(MODERN)
+                .args(NETWORK);
         } else {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()));
         }

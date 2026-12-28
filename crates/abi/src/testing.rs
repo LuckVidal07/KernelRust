@@ -36,6 +36,7 @@ pub struct Fake {
     /// O que foi pedido ao sistema de janelas, em texto, e o que `next` ainda vai entregar.
     pub windows: Vec<String>,
     pub events: VecDeque<(u32, Event)>,
+    pub network: crate::net::Offline,
 }
 
 impl Default for Fake {
@@ -64,6 +65,7 @@ impl Default for Fake {
             video: None,
             windows: vec![],
             events: VecDeque::new(),
+            network: crate::net::Offline,
         }
     }
 }
@@ -158,6 +160,9 @@ impl Fake {
 impl Common for Fake {
     fn files(&mut self) -> &mut dyn Files {
         &mut self.volume
+    }
+    fn net(&mut self) -> &mut dyn crate::net::Network {
+        &mut self.network
     }
     fn wake(&mut self, thread: u32) {
         self.woken.push(thread);
