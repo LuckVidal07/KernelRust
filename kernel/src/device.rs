@@ -1,7 +1,7 @@
 //! Comandos sobre o computador: o que há nele, a disposição do teclado, o registro para
 //! diagnóstico e como desligar.
 
-use crate::arch::{cpu, input, pci, power, serial, timer};
+use crate::arch::{cores, cpu, input, pci, power, serial, timer};
 use crate::disk::{self, Shared};
 use crate::{mm, net, println, usb};
 use abi::net::NetError;
@@ -111,7 +111,7 @@ fn hardware() -> Vec<String> {
     };
     let acpi = power::acpi();
     let mut out = Vec::from([
-        format!("Processador  {}, {} núcleos, 1 em uso", cpu::brand(), acpi.cpus.len().max(1)),
+        format!("Processador  {}, {} núcleos, {} em uso", cpu::brand(), acpi.cpus.len().max(1), cores::count()),
         format!("Memória      {} MiB", mm::stats().usable_frames / 256),
     ]);
     out.extend(pci::functions().map(|f| {
