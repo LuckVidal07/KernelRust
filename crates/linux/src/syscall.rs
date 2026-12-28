@@ -434,19 +434,31 @@ impl LinuxProcess {
                 Ok(t)
             }
             218 => self.threads.set_clear(a, sys), // set_tid_address
-            // Um só núcleo e uma só política, que não podem ser trocados.
-            144 | 203 => Ok(0),
+            // Uma só política, que não pode ser trocada.
+            144 => Ok(0),
+            203 => {
+                let thread = if a == 0 { sys.thread() } else { a as u32 };
+                sys.affinity(thread).ok_or(Srch)?;
+                // Os bits que faltarem são de núcleos que não existem.
+                let mut mask = [0; 8];
+                let len = b.min(8) as usize;
+                sys.memory().read(c, &mut mask[..len])?;
+                if sys.set_affinity(thread, u64::from_le_bytes(mask)) { Ok(0) } else { Err(Inval) }
+            }
             143 => optional(sys.memory(), b, &[0; 4]),
             145 => Ok(0),
             204 => {
                 if b < 8 {
                     return Err(Inval);
                 }
-                sys.memory().write(c, &1u64.to_le_bytes())?;
+                let thread = if a == 0 { sys.thread() } else { a as u32 };
+                let mask = sys.affinity(thread).ok_or(Srch)?;
+                sys.memory().write(c, &mask.to_le_bytes())?;
                 Ok(8)
             }
             309 => {
-                optional(sys.memory(), a, &[0; 4])?;
+                let core = sys.core();
+                optional(sys.memory(), a, &core.to_le_bytes())?;
                 optional(sys.memory(), b, &[0; 4])
             }
             137 => {

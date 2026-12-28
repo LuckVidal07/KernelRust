@@ -196,6 +196,7 @@ const LSTAR: u32 = 0xc000_0082;
 const SFMASK: u32 = 0xc000_0084;
 const FS_BASE: u32 = 0xc000_0100;
 const GS_BASE: u32 = 0xc000_0101;
+const KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 /// Liga a instrução `syscall`, com entrada em `entry`.
 pub fn enable_syscall(entry: u64) {
@@ -214,6 +215,13 @@ pub fn set_fs_base(base: u64) {
     assert!(base < base::layout::USER_TOP);
     // SAFETY: endereço canônico; o kernel não usa FS.
     unsafe { wrmsr(FS_BASE, base) }
+}
+
+/// Onde a entrada de `syscall` acha os dados do núcleo, com `swapgs`. Só ela troca as duas
+/// bases, e as destroca em seguida: no resto do kernel vale sempre a do programa.
+pub fn set_entry_base(at: u64) {
+    // SAFETY: endereço do kernel, portanto canônico.
+    unsafe { wrmsr(KERNEL_GS_BASE, at) }
 }
 
 /// Como `set_fs_base`, para GS.

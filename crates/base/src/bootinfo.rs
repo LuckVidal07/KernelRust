@@ -1,6 +1,6 @@
 //! Contrato entre o carregador e o kernel.
 
-pub const MAGIC: u64 = 0x0033_304f_4153_5546; // "FUSAO03\0"
+pub const MAGIC: u64 = 0x0034_304f_4153_5546; // "FUSAO04\0"
 pub const MAX_REGIONS: usize = 512;
 pub const MAX_PROGRAMS: usize = 64;
 pub const MAX_NAME: usize = 48;
@@ -50,12 +50,18 @@ impl Program {
     }
 }
 
+/// Páginas que o carregador reserva para o kernel acordar os outros núcleos, que começam em
+/// um endereço de 20 bits.
+pub const LOW_PAGES: u64 = 5;
+
 #[repr(C)]
 pub struct BootInfo {
     pub magic: u64,
     pub framebuffer: Framebuffer,
     /// Endereço físico da tabela ACPI RSDP, ou zero.
     pub rsdp: u64,
+    /// Endereço físico de `LOW_PAGES` páginas livres abaixo de 1 MiB, ou zero.
+    pub low: u64,
     pub kernel_phys: u64,
     pub kernel_size: u64,
     pub region_count: usize,

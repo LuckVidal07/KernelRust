@@ -1,7 +1,7 @@
 //! Exceções e interrupções.
 
 use super::gdt::{self, TablePointer};
-use super::{apic, cpu, input, timer};
+use super::{apic, cores, cpu, input, timer};
 use crate::{println, process, usb};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -75,6 +75,8 @@ trap_common:
     call {handler}
 .global trap_return
 trap_return:
+    movq %rsp, %rdi
+    call {leaving}
     popq %r15
     popq %r14
     popq %r13
@@ -96,14 +98,16 @@ trap_return:
 // Entrada de `syscall`: o processador não troca a pilha nem empilha nada. Montamos
 // o mesmo quadro de uma interrupção e saímos por `iretq`. É mais lento que `sysretq`,
 // que tem uma falha conhecida com endereços de retorno não canônicos.
-// As duas variáveis são globais porque há um só núcleo.
+// A base de GS do núcleo só vale entre os dois `swapgs`, com interrupções desligadas.
 .balign 16
 .global syscall_entry
 syscall_entry:
-    movq %rsp, {user_rsp}(%rip)
-    movq {kernel_rsp}(%rip), %rsp
+    swapgs
+    movq %rsp, %gs:{user_rsp}
+    movq %gs:{kernel_rsp}, %rsp
     pushq ${user_data}
-    pushq {user_rsp}(%rip)
+    pushq %gs:{user_rsp}
+    swapgs
     pushq %r11
     pushq ${user_code}
     pushq %rcx
@@ -149,9 +153,10 @@ switch_stacks:
     ret
 "#,
     handler = sym handle,
-    syscall = sym crate::process::syscall,
-    user_rsp = sym USER_RSP,
-    kernel_rsp = sym KERNEL_RSP,
+    syscall = sym syscall,
+    leaving = sym leaving,
+    user_rsp = const cores::USER_RSP,
+    kernel_rsp = const cores::KERNEL_RSP,
     user_data = const gdt::USER_DATA,
     user_code = const gdt::USER_CODE,
     options(att_syntax)
@@ -163,9 +168,6 @@ unsafe extern "C" {
     fn syscall_entry();
     fn switch_stacks(save: *mut u64, next: u64);
 }
-
-static USER_RSP: AtomicU64 = AtomicU64::new(0);
-static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
 
 impl Frame {
     pub fn user_mode(&self) -> bool {
@@ -252,14 +254,14 @@ pub unsafe fn prepare_stack(top: u64, frame: Frame) -> u64 {
 /// Interrupções desligadas; `next` salvo por esta função ou por `prepare_stack`;
 /// `top` é o topo da pilha de `next`.
 pub unsafe fn switch(save: *mut u64, next: u64, top: u64) {
-    KERNEL_RSP.store(top, Ordering::Relaxed);
-    gdt::set_kernel_stack(top);
+    cores::set_kernel_stack(top);
     // SAFETY: garantido por quem chama.
     unsafe { switch_stacks(save, next) }
 }
 
 struct Idt(UnsafeCell<[[u64; 2]; 256]>);
-// SAFETY: escrita uma única vez em `init`, com um só núcleo e sem interrupções.
+// SAFETY: escrita uma única vez em `init`, antes de os outros núcleos começarem e sem
+// interrupções; depois, só o processador a lê.
 unsafe impl Sync for Idt {}
 static IDT: Idt = Idt(UnsafeCell::new([[0; 2]; 256]));
 
@@ -284,7 +286,15 @@ pub fn init() {
                 | (h >> 16 & 0xffff) << 48;
             e[1] = h >> 32;
         }
-        let ptr = TablePointer { limit: size_of_val(idt) as u16 - 1, base: idt.as_ptr() as u64 };
+    }
+    load();
+}
+
+/// Passa este núcleo a usar a tabela, que é a mesma para todos.
+pub fn load() {
+    // SAFETY: ver `Idt`.
+    unsafe {
+        let ptr = TablePointer { limit: size_of::<[[u64; 2]; 256]>() as u16 - 1, base: IDT.0.get() as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }
     cpu::enable_syscall(syscall_entry as *const () as u64);
@@ -298,11 +308,44 @@ pub fn breakpoints() -> u64 {
     BREAKPOINTS.load(Ordering::Relaxed)
 }
 
+extern "sysv64" fn syscall(f: &mut Frame) {
+    cores::enter();
+    process::syscall(f);
+}
+
+/// Última coisa antes de voltar a um programa. Quem interrompeu o próprio kernel já fez a
+/// sua parte em `handle`.
+extern "sysv64" fn leaving(f: &Frame) {
+    // `FLUSH_VECTOR` é atendido sem a vez.
+    if f.user_mode() && cores::inside() {
+        cores::leave();
+    }
+}
+
 extern "sysv64" fn handle(f: &mut Frame) {
     cpu::clear_ac();
+    match f.vector {
+        // Podem ter chegado em qualquer ponto, até com outro núcleo no kernel.
+        2 if cores::stopping() => cpu::halt_forever(),
+        2 | 8 | 18 => fatal(f),
+        v if v == apic::FLUSH_VECTOR.into() => {
+            cores::serve_flush();
+            return apic::end();
+        }
+        _ => {}
+    }
+    let entered = cores::enter();
+    handle_inside(f);
+    // Interrompido enquanto o kernel esperava sem a vez.
+    if entered && !f.user_mode() {
+        cores::leave();
+    }
+}
+
+fn handle_inside(f: &mut Frame) {
     // Falhas de um programa encerram só o programa. NMI, falha dupla e erro de
     // hardware nunca são culpa dele.
-    if f.user_mode() && f.vector < 32 && !matches!(f.vector, 2 | 8 | 18) {
+    if f.user_mode() && f.vector < 32 {
         // Lido já: outra tarefa pode causar outra falha antes do fim desta.
         let addr = cpu::cr2();
         if f.vector != 14 || !process::page_in(addr, f.error) {
@@ -325,7 +368,7 @@ extern "sysv64" fn handle(f: &mut Frame) {
         v @ 32..48 => {
             let irq = v as u8 - apic::FIRST;
             match irq {
-                0 => {
+                0 if cores::me() == 0 => {
                     timer::tick();
                     // Também aqui, para o caso de as interrupções deles não chegarem.
                     input::poll_ps2();
@@ -340,7 +383,9 @@ extern "sysv64" fn handle(f: &mut Frame) {
             if f.user_mode() {
                 if irq == 0 {
                     // O kernel não estava no meio de nada.
-                    crate::net::poll();
+                    if cores::me() == 0 {
+                        crate::net::poll();
+                    }
                     process::yield_now();
                 }
                 process::settle(f);
