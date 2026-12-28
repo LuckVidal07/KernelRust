@@ -25,9 +25,10 @@ DirectX 12 para Vulkan continua existindo.
 | 2 | **Pronta**, para programas Windows. Um contexto por processo, com limites, atrás da permissão de vídeo da sandbox | `cargo xtask testar vulkan`: `video.exe` desenha, e outra cópia dele tenta invadir o contexto alheio |
 | 3 | **Pronta**, sem janelas. `vulkan-1.dll` própria sobre o Venus, até o Vulkan 1.4 | `cargo xtask testar vulkan`: `triangulo.exe` desenha e faz contas só pela interface normal do Vulkan |
 | 4 | **Pronta.** Janelas, mouse, `user32`, `gdi32` e `VK_KHR_swapchain` | `cargo xtask testar`: `janela.exe`, com cliques e teclas; `cargo xtask testar vulkan`: `triangulo.exe janela` |
-| 5 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
-| 6 | Jogos: som, controle, rede e o que cada um pedir | um jogo gratuito simples de cada vez |
-| 7 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
+| 5 | **Pronta.** O que os programas comuns pedem: fontes, menus, listas, ícones, abrir e salvar arquivo, `comctl32` | `cargo xtask testar`: `controles.exe` |
+| 6 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
+| 7 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
+| 8 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
 Programas Linux que usam Vulkan carregam bibliotecas dinâmicas, que o Fusao ainda não
 aceita. Eles dependem dessa outra frente, e por isso o caminho do Windows vem antes. O serviço
@@ -178,16 +179,41 @@ caixas de mensagem.
 O que falta ou limita:
 
 - Não há OpenGL nem Direct3D. O SDL e outros desenham então pelo processador.
-- Menus são guardados, mas não aparecem. Não há `ListBox`, `ComboBox`, barras de rolagem,
-  ícones nem as DLLs de controles e de janelas de arquivo (`comctl32`, `comdlg32`). A maioria
-  dos programas comuns de escritório precisa delas.
-- Uma só fonte, de largura fixa, em seis tamanhos e só com letras latinas. O tamanho pedido é
-  aproximado. Fontes trazidas pelos programas são ignoradas.
 - O ponteiro desenhado pelo programa vira a seta comum; o invisível fica invisível.
 - Prender o ponteiro na janela (`ClipCursor`) é aceito, sem efeito.
 - Um monitor, na resolução em que o computador iniciou. Não há janelas transparentes nem com
   recortes. A área de transferência não passa de um programa a outro.
 - Só programas Windows abrem janelas. Os de Linux precisariam de um servidor Wayland ou X11.
+
+## Como a etapa 5 funciona
+
+Tudo fica na `janelas.dll`, dentro de cada programa. O kernel só ganhou janelas que não tomam o
+foco, para os menus.
+
+- **Fontes**: as Liberation do Ubuntu, que têm as medidas de Arial, Times New Roman e Courier New,
+  em qualquer tamanho, com negrito e itálico. A leitura é da `ttf-parser` e o traçado, da
+  `ab_glyph_rasterizer`. Sem o disco de dados, volta a fonte de largura fixa.
+- **Controles**: menus, listas, caixas de escolha, barras de rolagem e texto em várias linhas são
+  código próprio. As barras de ferramentas, abas, árvores, listas com colunas e calendários vêm da
+  `comctl32.dll` do Wine, sem alteração, em um arquivo separado do disco
+  ([terceiros.md](terceiros.md)).
+- **Janelas prontas**: abrir e salvar arquivo, fonte, cor, localizar e substituir, da `comdlg32`,
+  também são próprias.
+- **Idioma**: de um programa que traz vários, os menus e textos saem em português; sem ele, em
+  inglês.
+
+Programas de terceiros testados à mão, sem alteração: o Bloco de Notas, o Campo Minado e o Relógio
+do Wine 10, e o 7-Zip 26.06 de linha de comando. O "Substituir tudo" do Bloco de Notas fecha o
+programa. Pela leitura do código dele, o defeito é dele: não reconhece o fim da busca.
+
+O que falta ou limita:
+
+- O registro está sempre vazio e recusa gravações: os programas não lembram as configurações.
+- Não há objetos COM. As janelas de abrir arquivo novas (`IFileOpenDialog`), arrastar e soltar e
+  boa parte dos programas grandes dependem deles.
+- Não há temas (`uxtheme`), texto rico (`riched20`), impressoras, GDI+ nem DirectWrite.
+- Datas e números seguem o formato neutro do Windows, e não o brasileiro.
+- Fontes trazidas pelos programas são ignoradas, e só há letras latinas, gregas e cirílicas.
 
 Os sombreadores em `crates/venus/shaders` são compilados com
 `glslangValidator -V --target-env vulkan1.0 triangulo.vert -o triangulo.vert.spv` (e o mesmo

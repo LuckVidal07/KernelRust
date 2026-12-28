@@ -28,8 +28,17 @@ const TARGET: &str = "/lib/x86_64-linux-gnu";
 const FONTS: &str = "usr/share/fonts/truetype/liberation/";
 const FONTS_TARGET: &str = "/windows/fonts";
 
+/// Autoridades que assinam os certificados da internet, um arquivo cada. No disco vão juntas,
+/// onde os programas do Ubuntu e a biblioteca OpenSSL as procuram.
+const AUTHORITIES: &str = "usr/share/ca-certificates/mozilla/";
+const TOGETHER: [&str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/usr/lib/ssl/cert.pem"];
+
 /// Caminho no servidor e SHA-256, como estão na lista de pacotes da versão.
-const PACKAGES: [(&str, &str); 9] = [
+const PACKAGES: [(&str, &str); 10] = [
+    (
+        "c/ca-certificates/ca-certificates_20260223_all.deb",
+        "f7025ab9b24cd73215510931037b02d6960d89584d0d00afba81851abdbe6ef1",
+    ),
     (
         "f/fonts-liberation/fonts-liberation_2.1.5-3build1_all.deb",
         "47f156bc945cfc69cf2f2a0c19b8c82b67a685738d3846673462de6a73266e1b",
@@ -118,6 +127,10 @@ pub fn files() -> Res<Vec<(String, Vec<u8>)>> {
         let package = package(path, hash).map_err(|e| format!("{path}: {e}"))?;
         out.extend(extract(&package).map_err(|e| format!("{path}: {e}"))?);
     }
+    let (mut authorities, mut out): (Vec<_>, Vec<_>) = out.into_iter().partition(|f| f.0[1..].starts_with(AUTHORITIES));
+    authorities.sort();
+    let together: Vec<u8> = authorities.into_iter().flat_map(|f| f.1).collect();
+    out.extend(TOGETHER.map(|path| (path.to_owned(), together.clone())));
     for (path, data) in &out {
         if let Some(name) = path.strip_prefix(TARGET) {
             fs::write(format!("{EXTRACTED}{name}"), data)?;
@@ -193,6 +206,7 @@ fn extract(deb: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
         } else if kind.is_file()
             && (path == SHELL
                 || path.starts_with(LOCALE)
+                || path.starts_with(AUTHORITIES)
                 || path.starts_with("usr/share/doc/") && path.ends_with("/copyright"))
         {
             let mut b = Vec::new();

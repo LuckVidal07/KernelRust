@@ -3,7 +3,7 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.11.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
+**Situação (0.12.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
 próprio autoteste em máquinas virtuais e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
 leem e gravam os mesmos arquivos. Um programa pode iniciar outro, também
@@ -12,8 +12,8 @@ estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam p
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
 deles, como bash, git, make, Python 3.14, perl e sqlite. Programas Windows já abrem janelas,
-com mouse e teclado, e os feitos com SDL2 ou GLFW começam a funcionar. Ainda **não** há som, rede
-nem programas de 32 bits.
+com mouse e teclado, menus, listas e janelas de abrir arquivo. Há rede com placas
+Realtek, que cada programa só usa com permissão. Ainda **não** há som nem programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -26,7 +26,8 @@ Windows foi usado ou consultado.
     powershell -ExecutionPolicy Bypass -File iniciar-vm.ps1
 
 **VirtualBox:** crie uma máquina "Other/Unknown (64-bit)", marque **Enable EFI**
-e use `dist/fusao.vhd` como disco existente.
+e use `dist/fusao.vhd` como disco existente. Lá não há rede: ela só oferece placas de outras
+marcas.
 
 No console, digite `ajuda`. Para começar:
 
@@ -40,12 +41,16 @@ No console, digite `ajuda`. Para começar:
     cmd
     cmd /c "C:\bin\ola & ola.exe"
     janela.exe
+    controles.exe
 
 `threads`, `processos`, `eventos`, `dinamico`, `excecoes.exe` e `biblioteca.exe` são testes: não
 mostram nada quando dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
 
 `janela.exe` abre uma janela com botões e uma área para desenhar com o mouse. Arraste-a pelo
 título. Alt+Tab passa por todas as janelas e pelo console, e Alt+F4 fecha a que está em uso.
+
+`controles.exe` mostra menus, uma árvore, uma lista e o calendário, e abre as janelas de escolher
+arquivo e cor.
 
 `tarefas` lista os programas em execução, e `encerrar NÚMERO` encerra um deles.
 
@@ -65,6 +70,22 @@ grava, o outro lê, e continua lá depois de reiniciar.
 
 O kernel grava apenas na partição "Fusao dados" do disco de onde iniciou e nunca formata nada.
 Iniciado por USB, não acessa os discos internos.
+
+## Rede
+
+Com uma placa de rede Realtek (RTL8111/8168 ou RTL8139C+), por cabo, o endereço vem sozinho do roteador:
+
+    rede                     # placa, cabo, endereços e servidores de nomes
+    ping 1.1.1.1
+
+Nenhum programa sai para a rede sem permissão. Sem ela, ele só conversa consigo mesmo e com os
+programas que iniciar:
+
+    permitir /usr/bin/curl usar rede
+    bloquear /usr/bin/curl rede
+
+Foram testados curl, git, Node.js e Python do Ubuntu, e Python e uv do Windows, com HTTPS. O disco
+traz a lista de autoridades de certificados da Mozilla, usada pelos dois sistemas.
 
 ## Testar em um PC de verdade
 
@@ -105,15 +126,17 @@ A placa de vídeo também é negada até você a liberar, com `permitir PROGRAMA
 
 ## Rodar outros programas
 
-Servem programas de 64 bits, de console ou com janelas simples: executáveis Linux x86_64, estáticos ou dinâmicos, e
+Servem programas de 64 bits, de console ou com janelas: executáveis Linux x86_64, estáticos ou dinâmicos, e
 programas de Windows feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas do Visual C++
 (`ucrtbase`, `vcruntime140`) já fazem parte do sistema, em versão própria: não é preciso
 instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
 sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format), o que depende de rede e programas com janelas que usem OpenGL, DirectX ou os
-controles comuns do Windows (listas, menus, janelas de abrir arquivo). O cmake e o ninja já compilam projetos em C com
+clang-format), os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
+DirectX ou objetos COM, como muitos dos programas grandes com janelas. As configurações que um
+programa grava no registro também se perdem, porque ele ainda não existe.
+O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
@@ -150,7 +173,8 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
 Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
 SHA-256 de cada pacote. Sem internet, o disco é gerado sem elas, e só os programas dinâmicos do
-Linux deixam de abrir. Elas não ficam neste repositório; versões, licenças e código-fonte
+Linux deixam de abrir. Baixa também a biblioteca de controles do Wine, que vem em um pacote de
+200 MB; só ela é guardada. Elas não ficam neste repositório; versões, licenças e código-fonte
 estão em [docs/terceiros.md](docs/terceiros.md).
 
 ### Com Vulkan
@@ -185,6 +209,7 @@ teste, por um defeito dele já corrigido.
 | `crates/acpi` | Leitura das tabelas ACPI |
 | `crates/usb` | Descritores, teclado, mouse e discos USB, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
+| `crates/net` | TCP/IP e soquetes, sobre a smoltcp |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/desktop` | Janelas: ordem, foco, molduras e composição da tela |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |

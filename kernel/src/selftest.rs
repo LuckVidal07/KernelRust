@@ -4,7 +4,7 @@ use crate::arch::{cpu, input, timer, trap};
 use crate::disk::{self, Shared};
 use crate::gpu::{Client, Error};
 use crate::virtio::CLIENTS;
-use crate::{console, gpu, mm, print, println, process, vulkan, windows};
+use crate::{console, gpu, mm, net, print, println, process, vulkan, windows};
 use ::sandbox::{Access, Rules, private_name};
 use abi::Life;
 use alloc::boxed::Box;
@@ -33,6 +33,9 @@ const DISK_TESTS: &[Test] = &[
     ("sandbox: nenhum programa sai da sua", sandbox),
     ("vários programas usam o disco ao mesmo tempo", disk_sharing),
     ("programa encerrado não deixa arquivos abertos", disk_leaks),
+    ("conexões em programa Linux, sem sair da sandbox", || {
+        run_program("conexoes") == Some(0) && run_program("conexoes fora") == Some(0)
+    }),
 ];
 
 /// Só rodam com a placa virtio-gpu e, o segundo grupo, com Vulkan no hospedeiro.
@@ -72,18 +75,27 @@ const TESTS: &[Test] = &[
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
     ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
     ("exceções em programa Windows", exception_program),
+    ("conexões em programa Windows, sem sair da sandbox", || run_program("conexoes.exe") == Some(0)),
     ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
     ("janelas: mensagens, desenho e controles", || run_program("janela.exe teste") == Some(0)),
     ("janela obedece ao mouse e ao teclado", window),
+    ("menus, listas, fontes e texto em várias linhas", || run_program("controles.exe teste") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
+
+/// Só em `cargo xtask testar`: um PC de verdade pode não ter resposta da rede.
+const NETWORK_TESTS: &[Test] = &[("rede: endereço e resposta do roteador", network)];
 
 /// Só com as bibliotecas do Linux no disco.
 const LIBRARY_TESTS: &[Test] = &[
     ("programa Linux com as bibliotecas do disco", || run_program("dinamico") == Some(0)),
     ("programas dinâmicos devolvem toda a memória", library_leaks),
 ];
+
+/// Só com a biblioteca de controles do Wine no disco.
+const CONTROL_TESTS: &[Test] =
+    &[("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0))];
 
 /// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
 /// `complete` isso conta como falha.
@@ -93,9 +105,21 @@ pub fn run(complete: bool) -> bool {
     let disk_tests = if disk { DISK_TESTS } else { &[] };
     let libraries = Shared.stat("/lib64/ld-linux-x86-64.so.2").is_ok();
     let library_tests = if libraries { LIBRARY_TESTS } else { &[] };
+    let controls = Shared.stat("/windows/system32/comctl32.dll").is_ok();
+    let control_tests = if controls { CONTROL_TESTS } else { &[] };
     let screen_tests = if gpu::present() { SCREEN_TESTS } else { &[] };
     let vulkan_tests = if gpu::has_vulkan() { VULKAN_TESTS } else { &[] };
-    let tests = || TESTS.iter().chain(disk_tests).chain(library_tests).chain(screen_tests).chain(vulkan_tests);
+    let network_tests = if complete && net::linked() { NETWORK_TESTS } else { &[] };
+    let tests = || {
+        TESTS
+            .iter()
+            .chain(disk_tests)
+            .chain(library_tests)
+            .chain(control_tests)
+            .chain(screen_tests)
+            .chain(vulkan_tests)
+            .chain(network_tests)
+    };
     let mut passed = 0;
     for (name, test) in tests() {
         let ok = test();
@@ -115,6 +139,10 @@ pub fn run(complete: bool) -> bool {
         println!("Sem as bibliotecas do Linux: programas dinâmicos não vão abrir");
     }
     passed == total && (libraries || !complete)
+}
+
+fn network() -> bool {
+    net::router().and_then(net::ping).is_ok()
 }
 
 fn exceptions() -> bool {

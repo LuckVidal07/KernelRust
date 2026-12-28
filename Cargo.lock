@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "abi"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base",
  "fs",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "acpi"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "android_system_properties"
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "apoio"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ntabi",
 ]
@@ -53,7 +53,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "bit_field"
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "cmd"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "core-foundation-sys"
@@ -177,8 +177,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "defmt"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
+dependencies = [
+ "bitflags 1.3.2",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.11",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "desktop"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "abi",
  "base",
@@ -225,7 +256,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base",
 ]
@@ -288,6 +319,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -313,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "janelas"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "apoio",
@@ -338,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "abi",
  "acpi",
@@ -346,6 +396,7 @@ dependencies = [
  "desktop",
  "fs",
  "linux",
+ "net",
  "nt",
  "sandbox",
  "spleen-font",
@@ -355,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "kernel32"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -375,7 +426,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linux"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "abi",
  "base",
@@ -383,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "loader"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base",
  "uefi",
@@ -396,8 +447,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
 name = "msvcrt"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
  "libm",
@@ -405,8 +462,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "net"
+version = "0.12.0"
+dependencies = [
+ "abi",
+ "smoltcp",
+]
+
+[[package]]
 name = "nt"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "abi",
  "base",
@@ -415,11 +480,11 @@ dependencies = [
 
 [[package]]
 name = "ntabi"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "ntdll"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
  "base",
@@ -437,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "outras"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
 ]
@@ -459,15 +524,15 @@ dependencies = [
 
 [[package]]
 name = "programas"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "programas-dinamicos"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "programas-windows"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
  "ash",
@@ -528,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "fs",
 ]
@@ -563,10 +628,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if",
+ "defmt",
+ "heapless",
+ "managed",
+]
+
+[[package]]
 name = "spleen-font"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43744d8a750592871f6182fd1b9ba6a341d31da3ebf430c9d9d3634d49296600"
+
+[[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "syn"
@@ -598,6 +683,27 @@ checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.11",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -689,7 +795,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usb"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "uuid"
@@ -704,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "venus"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "version_check"
@@ -714,7 +820,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vulkan"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
  "ash",
@@ -827,14 +933,15 @@ dependencies = [
 
 [[package]]
 name = "ws2_32"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "apoio",
+ "ntabi",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "fatfs",
  "fs",

@@ -80,6 +80,8 @@ fn execute(line: &str, cwd: &mut String) {
             println!("vulkan     desenha por cinco segundos com o Vulkan da máquina virtual");
             println!("testes     repete o autoteste");
             println!("hardware   lista os dispositivos do computador");
+            println!("rede       mostra a placa e o endereço de rede");
+            println!("ping       confere se um computador responde: ping example.com");
             println!("teclado    mostra ou troca a disposição: teclado internacional, americano ou abnt2");
             println!("registro   grava o diagnóstico em /sistema/registro.txt");
             println!("limpar     limpa a tela");
@@ -203,6 +205,10 @@ fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String
                 println!("{a}  pode usar  video");
                 any = true;
             }
+            for a in rules.network.iter().filter(|a| shown(a)) {
+                println!("{a}  pode usar  rede");
+                any = true;
+            }
             for r in rules.paths.iter().filter(|r| shown(&r.app)) {
                 let access = if r.access == Access::Write { "ler e gravar" } else { "ler" };
                 println!("{}  pode {access}  {}", r.app, r.path);
@@ -223,6 +229,16 @@ fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String
                 Ok(())
             })
         }
+        ("permitir", [program, access, what]) if access == "usar" && what == "rede" => {
+            let app = app(program, cwd);
+            known(&app).and_then(|()| {
+                let mut rules = rules();
+                rules.allow_network(&app);
+                save(&rules).map_err(|e| String::from(explain(e)))?;
+                println!("{app} pode usar a rede, a partir da próxima vez que for iniciado");
+                Ok(())
+            })
+        }
         ("permitir", [program, access, path]) => match &access[..] {
             "ler" => allow(&app(program, cwd), Access::Read, &folder(path, cwd)),
             "gravar" => allow(&app(program, cwd), Access::Write, &folder(path, cwd)),
@@ -236,6 +252,14 @@ fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String
                 Err(format!("{app} não tinha permissão para usar a placa de vídeo"))
             }
         }
+        ("bloquear", [program, what]) if what == "rede" => {
+            let (mut rules, app) = (rules(), app(program, cwd));
+            if rules.block_network(&app) {
+                save(&rules).map(|()| println!("{app} não pode mais usar a rede")).map_err(|e| explain(e).into())
+            } else {
+                Err(format!("{app} não tinha permissão para usar a rede"))
+            }
+        }
         ("bloquear", [program, path]) => {
             let (mut rules, app, path) = (rules(), app(program, cwd), folder(path, cwd));
             if rules.block(&app, &path) {
@@ -245,7 +269,7 @@ fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String
             }
         }
         ("permissoes", _) => usage("[PROGRAMA]"),
-        ("permitir", _) => usage("PROGRAMA ler|gravar PASTA"),
+        ("permitir", _) => usage("PROGRAMA ler|gravar PASTA, ou PROGRAMA usar rede"),
         ("bloquear", _) => usage("PROGRAMA PASTA"),
         _ => return None,
     })
