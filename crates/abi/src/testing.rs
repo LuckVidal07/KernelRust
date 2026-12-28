@@ -1,13 +1,14 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
 use crate::io::Locked;
+use crate::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use crate::{
     Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services,
     Shared, Start, Video, VideoError,
 };
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 pub struct Fake {
@@ -32,6 +33,9 @@ pub struct Fake {
     /// Permissão de vídeo, e os comandos enviados desde que a placa foi aberta.
     pub may_use_video: bool,
     pub video: Option<Vec<Vec<u8>>>,
+    /// O que foi pedido ao sistema de janelas, em texto, e o que `next` ainda vai entregar.
+    pub windows: Vec<String>,
+    pub events: VecDeque<(u32, Event)>,
 }
 
 impl Default for Fake {
@@ -58,6 +62,8 @@ impl Default for Fake {
             notified: 0,
             may_use_video: false,
             video: None,
+            windows: vec![],
+            events: VecDeque::new(),
         }
     }
 }
@@ -192,8 +198,45 @@ impl Video for Fake {
     }
 }
 
+/// Só a janela 5 existe.
+impl Windows for Fake {
+    fn desk(&mut self) -> Result<Desk, WindowError> {
+        Ok(Desk { width: 800, height: 600, x: -1, focus: 5, ..Desk::default() })
+    }
+    fn create(&mut self, options: Options) -> Result<u32, WindowError> {
+        self.windows.push(format!("{options:?}"));
+        Ok(5)
+    }
+    fn destroy(&mut self, window: u32) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push("fim".into()))
+    }
+    fn change(&mut self, window: u32, change: Change) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push(format!("{change:?}")))
+    }
+    fn info(&mut self, window: u32) -> Result<Info, WindowError> {
+        let area = Rect::new(1, 2, 3, 4);
+        if window == 5 { Ok(Info { area, ..Info::default() }) } else { Err(WindowError::Invalid) }
+    }
+    fn present(&mut self, window: u32, area: Rect, from: u64, stride: u32) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push(format!("{area:?} {from:#x} {stride}")))
+    }
+    fn next(&mut self) -> Option<(u32, Event)> {
+        self.events.pop_front()
+    }
+    fn pending(&self) -> bool {
+        !self.events.is_empty()
+    }
+    fn post(&mut self, _: u32, window: u32, event: Event) -> Result<(), WindowError> {
+        self.events.push_back((window, event));
+        Ok(())
+    }
+}
+
 impl Services for Fake {
     fn video(&mut self) -> &mut dyn Video {
+        self
+    }
+    fn windows(&mut self) -> &mut dyn Windows {
         self
     }
     fn memory(&mut self) -> &mut dyn Memory {

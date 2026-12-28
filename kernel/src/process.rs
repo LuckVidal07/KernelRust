@@ -11,9 +11,10 @@ use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
-use crate::{console, disk, log, mm, tty};
+use crate::{console, disk, log, mm, tty, windows};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
+use abi::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
     Personality, Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
@@ -248,7 +249,8 @@ pub fn yield_now() -> bool {
     let switch = {
         let mut s = SCHEDULER.lock();
         let (n, now) = (s.tasks.len(), s.current);
-        (1..n).map(|i| (now + i) % n).find(|&i| s.tasks[i].runnable()).map(|next| {
+        let first = (now != 0 && windows::urgent()).then_some(0);
+        first.or_else(|| (1..n).map(|i| (now + i) % n).find(|&i| s.tasks[i].runnable())).map(|next| {
             s.current = next;
             let old = &mut *s.tasks[now];
             old.fpu.save();
@@ -313,6 +315,7 @@ fn exit(code: i32) -> ! {
 }
 
 fn exit_thread(code: i32) -> ! {
+    windows::end_thread(current(|t| t.tid));
     let last = {
         let mut s = SCHEDULER.lock();
         let i = s.current;
@@ -886,6 +889,7 @@ pub fn stop(pid: u32) -> bool {
 pub fn idle() {
     sweep();
     alarms();
+    windows::update();
     cpu::disable_interrupts();
     if yield_now() {
         cpu::enable_interrupts();
@@ -979,7 +983,7 @@ struct Sys<'a> {
     after: Leftover,
 }
 
-fn wake(thread: u32) {
+pub fn wake(thread: u32) {
     SCHEDULER.lock().tasks.iter_mut().skip(1).filter(|t| t.tid == thread).for_each(|t| t.woken = true);
 }
 
@@ -1037,7 +1041,47 @@ impl Video for Sys<'_> {
     }
 }
 
+impl Windows for Sys<'_> {
+    fn desk(&mut self) -> Result<Desk, WindowError> {
+        windows::with(|d| Ok(d.desk(self.pid())))
+    }
+    fn create(&mut self, options: Options) -> Result<u32, WindowError> {
+        let (process, thread) = current(|t| (t.pid, t.tid));
+        windows::with(|d| d.create(desktop::Owner { process, thread }, options))
+    }
+    fn destroy(&mut self, window: u32) -> Result<(), WindowError> {
+        windows::with(|d| d.destroy(self.pid(), window))
+    }
+    fn change(&mut self, window: u32, change: Change) -> Result<(), WindowError> {
+        windows::with(|d| d.change(self.pid(), window, change))
+    }
+    fn info(&mut self, window: u32) -> Result<Info, WindowError> {
+        windows::with(|d| d.info(self.pid(), window))
+    }
+    fn present(&mut self, window: u32, area: Rect, from: u64, stride: u32) -> Result<(), WindowError> {
+        let pid = self.pid();
+        windows::present(self.space, pid, window, area, from, stride)
+    }
+    fn next(&mut self) -> Option<(u32, Event)> {
+        windows::with(|d| Ok(d.next(current(|t| t.tid)))).ok()?
+    }
+    fn pending(&self) -> bool {
+        windows::with(|d| Ok(d.pending(current(|t| t.tid)))).unwrap_or(false)
+    }
+    fn post(&mut self, thread: u32, window: u32, event: Event) -> Result<(), WindowError> {
+        let pid = self.pid();
+        let alive = |t: &Box<Task>| t.tid == thread && t.state != State::Exited && !t.killed;
+        if !SCHEDULER.lock().threads(pid).any(|t| alive(t)) {
+            return Err(WindowError::Invalid);
+        }
+        windows::with(|d| d.post(thread, window, event))
+    }
+}
+
 impl Services for Sys<'_> {
+    fn windows(&mut self) -> &mut dyn Windows {
+        self
+    }
     fn video(&mut self) -> &mut dyn Video {
         self
     }

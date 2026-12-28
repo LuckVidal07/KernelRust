@@ -83,10 +83,12 @@ pub enum Call {
     SetTimer,
     /// Placa de vídeo: operação de `video` e até três argumentos.
     Video,
+    /// Janelas: operação de `window` e até três argumentos.
+    Window,
 }
 
 impl Call {
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 68] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -154,6 +156,7 @@ impl Call {
         Self::CreateTimer,
         Self::SetTimer,
         Self::Video,
+        Self::Window,
     ];
 }
 
@@ -435,6 +438,68 @@ pub mod video {
     pub const SHARE: u32 = 3;
     /// Endereço devolvido por `SHARE`.
     pub const UNSHARE: u32 = 4;
+}
+
+/// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
+/// valores dos recados ocupam dois, primeiro a metade baixa.
+pub mod window {
+    /// Onde gravar: largura, altura, x, y, botões, teclas de combinação e janela com o teclado.
+    pub const DESK: u32 = 0;
+    /// Pedido (área, opções, estado, endereço e tamanho do título) e onde gravar o número.
+    pub const CREATE: u32 = 1;
+    pub const DESTROY: u32 = 2;
+    /// Janela, o que mudar e quatro valores.
+    pub const CHANGE: u32 = 3;
+    /// Janela e onde gravar: conteúdo, área com moldura, estado e se tem o teclado.
+    pub const INFO: u32 = 4;
+    /// Janela e pedido: área, endereço dos pontos e pontos por linha.
+    pub const PRESENT: u32 = 5;
+    /// Onde gravar o próximo evento: janela, tipo e valores. `NO_MORE_FILES` se não houver.
+    pub const NEXT: u32 = 6;
+    /// Thread e recado: janela, mensagem e dois valores de 64 bits.
+    pub const POST: u32 = 7;
+
+    /// Opções de uma janela.
+    pub const FRAME: i32 = 1;
+    pub const RESIZABLE: i32 = 2;
+    pub const ABOVE: i32 = 4;
+    pub const ACTIVATE: i32 = 8;
+    pub const ANYWHERE: i32 = 16;
+
+    pub const HIDDEN: i32 = 0;
+    pub const NORMAL: i32 = 1;
+    pub const MINIMIZED: i32 = 2;
+    pub const MAXIMIZED: i32 = 3;
+
+    pub const SET_AREA: i32 = 0;
+    /// Endereço e tamanho.
+    pub const SET_TITLE: i32 = 1;
+    /// Estado e se pede o teclado.
+    pub const SET_SHOW: i32 = 2;
+    pub const SET_ACTIVE: i32 = 3;
+    pub const SET_STYLE: i32 = 4;
+    /// Forma do ponteiro: número de `abi::window::Pointer`.
+    pub const SET_POINTER: i32 = 5;
+    /// Lugar do ponteiro na tela.
+    pub const SET_PLACE: i32 = 6;
+
+    /// Valores em um evento.
+    pub const EVENT: usize = 9;
+    pub const CLOSE: i32 = 1;
+    pub const AREA: i32 = 2;
+    pub const SHOW: i32 = 3;
+    pub const FOCUS: i32 = 4;
+    /// Código, apertada, repetida, caractere e teclas de combinação.
+    pub const KEY: i32 = 5;
+    /// x, y, dx, dy, roda, botões e teclas de combinação.
+    pub const MOUSE: i32 = 6;
+    pub const LEAVE: i32 = 7;
+    /// Mensagem e dois valores de 64 bits.
+    pub const POSTED: i32 = 8;
+
+    pub const MAX_TITLE: usize = 512;
+    /// Em uma espera por objetos: a fila de eventos desta thread.
+    pub const EVENTS: u64 = 0xffff_ffff_ffff_ff00;
 }
 
 /// Tipos de objeto de `Call::OpenNamed`.

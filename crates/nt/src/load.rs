@@ -50,9 +50,6 @@ pub fn load(
         variables: variables.iter().flat_map(|v: &String| v.encode_utf16().chain([0])).chain([0]).collect(),
     };
     let exe = Image::parse(bytes)?;
-    if exe.graphical {
-        return Err(LoadError::Graphical);
-    }
     let ntdll = Image::parse(host.file("ntdll.dll").ok_or(LoadError::MissingSystemFile)?)?;
     let base = exe.map(mem)?;
     exe.entry(base, mem)?;

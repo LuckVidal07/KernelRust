@@ -10,6 +10,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if !PANICKING.swap(true, Ordering::SeqCst) {
         // SAFETY: há um só núcleo, e o código interrompido não volta a rodar.
         unsafe { console::force_unlock() };
+        console::hide(false);
         console::set_color(console::ERROR);
         println!("\nO kernel parou: {}", info.message());
         if let Some(l) = info.location() {

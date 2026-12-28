@@ -18,6 +18,7 @@ mod syscall;
 mod tests;
 mod threads;
 mod video;
+mod window;
 mod world;
 
 use abi::io::Locked;

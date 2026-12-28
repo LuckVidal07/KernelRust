@@ -5,7 +5,7 @@ use crate::disk::{self, Shared};
 use crate::gpu::{self, Error};
 use crate::process;
 use crate::sandbox::{is_tool, rules, save};
-use crate::{console, mm, print, println, selftest, tty, vulkan};
+use crate::{console, mm, print, println, selftest, tty, vulkan, windows};
 use ::sandbox::{Access, app_of, inside, private_name};
 use abi::{LaunchError, Life};
 use alloc::format;
@@ -133,6 +133,10 @@ fn execute(line: &str, cwd: &mut String) {
 
 /// Mostra um triângulo girando e mede a velocidade.
 fn show_vulkan() -> Result<(), Error> {
+    if windows::active() {
+        println!("vulkan: feche as janelas antes; este desenho ocupa a tela inteira");
+        return Ok(());
+    }
     let session = vulkan::open()?;
     let p = session.properties.clone();
     let (w, h) = gpu::device().as_ref().map_or((0, 0), gpu::Gpu::size);
@@ -449,7 +453,6 @@ fn describe(e: &LaunchError) -> String {
         LaunchError::NoMemory | LaunchError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
         LaunchError::Load(Unsupported) => "só há suporte a programas de 64 bits",
         LaunchError::Load(MissingLoader(path)) => return format!("falta o carregador de bibliotecas {path}"),
-        LaunchError::Load(Graphical) => "programa com janelas, ainda sem suporte",
         LaunchError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
         LaunchError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
     })

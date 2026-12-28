@@ -3,6 +3,7 @@
 pub mod cpu;
 mod gdt;
 pub mod input;
+mod mouse;
 pub mod pci;
 mod pic;
 pub mod serial;
@@ -19,6 +20,9 @@ pub fn start_interrupts() {
     pic::init();
     timer::init();
     input::init();
+    if !mouse::init() {
+        crate::log!("mouse PS/2: não encontrado");
+    }
     cpu::enable_interrupts();
 }
 

@@ -1,7 +1,7 @@
 //! Exceções e interrupções.
 
 use super::gdt::{self, TablePointer};
-use super::{cpu, input, pic, timer};
+use super::{cpu, input, mouse, pic, timer};
 use crate::{println, process};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -334,6 +334,7 @@ extern "sysv64" fn handle(f: &mut Frame) {
                 }
                 1 => input::keyboard_irq(),
                 4 => input::serial_irq(),
+                12 => mouse::irq(),
                 _ => {}
             }
             pic::acknowledge(irq);

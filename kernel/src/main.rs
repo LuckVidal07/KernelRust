@@ -19,6 +19,7 @@ mod sync;
 mod tty;
 mod virtio;
 mod vulkan;
+mod windows;
 
 use base::bootinfo::{BootInfo, MAGIC};
 
@@ -63,6 +64,7 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
         let vulkan = if gpu::has_vulkan() { "com Vulkan" } else { "sem Vulkan" };
         println!("Placa      virtio-gpu, {w}x{h}, {vulkan}");
     }
+    windows::init();
     println!();
 
     let option = |name| info.cmdline().split_whitespace().any(|w| w == name);

@@ -12,6 +12,7 @@ mod life;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod video;
+pub mod window;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -163,6 +164,7 @@ pub trait Services: Host + Common {
     fn memory(&mut self) -> &mut dyn Memory;
     /// Placa de vídeo, para quem tiver permissão.
     fn video(&mut self) -> &mut dyn Video;
+    fn windows(&mut self) -> &mut dyn window::Windows;
     fn pid(&self) -> u32;
     /// O processo atual.
     fn life(&self) -> Arc<Life>;
@@ -316,8 +318,6 @@ pub enum LoadError {
     /// Falta o carregador de bibliotecas que o programa pede.
     MissingLoader(String),
     Malformed,
-    /// Programa com janelas.
-    Graphical,
     /// Falta um arquivo do sistema no disco de boot.
     MissingSystemFile,
     Memory(MemError),

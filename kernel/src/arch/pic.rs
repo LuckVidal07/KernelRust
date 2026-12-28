@@ -22,9 +22,9 @@ pub fn init() {
             outb(DATA[i], wiring);
             outb(DATA[i], 0x01);
         }
-        // Libera só relógio (0), teclado (1), cascata (2) e serial (4).
+        // Libera só relógio (0), teclado (1), cascata (2), serial (4) e mouse (12).
         outb(DATA[0], !0b1_0111);
-        outb(DATA[1], 0xff);
+        outb(DATA[1], !0b1_0000);
 
         // O firmware pode ter usado o temporizador do APIC: desliga-o e deixa o
         // 8259 passar pela entrada LINT0 (modo ExtINT).

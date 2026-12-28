@@ -1,0 +1,12 @@
+[package]
+name = "desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+abi = { path = "../abi" }
+spleen-font = { version = "0.2.0", features = ["s8x16"] }

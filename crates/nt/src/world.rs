@@ -16,8 +16,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ntabi::{kind, status};
 
-/// Em uma lista de espera: um handle que está sempre pronto, e o teclado.
+/// Em uma lista de espera: um handle que está sempre pronto, a fila de eventos das janelas e o
+/// teclado do console.
 pub const ALWAYS: u32 = 0;
+pub const EVENTS: u32 = u32::MAX - 1;
 pub const KEYBOARD: u32 = u32::MAX;
 
 /// Um aviso de porta de conclusão: chave, contexto, resultado e bytes.
@@ -160,7 +162,7 @@ impl State {
 
     pub fn get(&mut self, id: u32) -> Result<&mut Object, u32> {
         match id {
-            ALWAYS | KEYBOARD => Err(status::OBJECT_TYPE_MISMATCH),
+            ALWAYS | EVENTS | KEYBOARD => Err(status::OBJECT_TYPE_MISMATCH),
             _ => self.objects.get_mut(&id).map(|e| &mut e.object).ok_or(status::INVALID_HANDLE),
         }
     }
@@ -232,11 +234,13 @@ impl State {
         }
     }
 
-    /// Tenta satisfazer uma espera agora e devolve o NTSTATUS.
-    pub fn satisfy(&mut self, me: u32, ids: &[u32], all: bool, keyboard: bool) -> Option<u32> {
+    /// Tenta satisfazer uma espera agora e devolve o NTSTATUS. `given` diz se há algo no teclado
+    /// e na fila de eventos.
+    pub fn satisfy(&mut self, me: u32, ids: &[u32], all: bool, given: (bool, bool)) -> Option<u32> {
         let ready = |s: &Self, id: &u32| match *id {
             ALWAYS => true,
-            KEYBOARD => keyboard,
+            KEYBOARD => given.0,
+            EVENTS => given.1,
             id => s.objects.get(&id).is_some_and(|e| e.object.ready(me)),
         };
         let (first, taken) = if all {
@@ -287,7 +291,7 @@ impl State {
             let w = &mut self.waiters[i];
             let (Wait::Objects { ids, all }, None) = (&mut w.wait, w.result) else { continue };
             let (thread, ids, all) = (w.thread, core::mem::take(ids), *all);
-            let result = self.satisfy(thread, &ids, all, false);
+            let result = self.satisfy(thread, &ids, all, (false, false));
             let w = &mut self.waiters[i];
             w.wait = Wait::Objects { ids, all };
             if result.is_some() {

@@ -16,6 +16,7 @@ abi = { path = "../crates/abi" }
 linux = { path = "../crates/linux" }
 nt = { path = "../crates/nt" }
 fs = { path = "../crates/fs" }
+desktop = { path = "../crates/desktop" }
 venus = { path = "../crates/venus" }
 sandbox = { path = "../crates/sandbox" }
 base = { path = "../crates/base" }
