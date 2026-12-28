@@ -136,13 +136,15 @@ fn system_name(file: &[u8]) -> Option<Name> {
         b"kernel32.dll"
     } else if OTHERS.iter().any(|o| same(o, file)) {
         b"outras.dll"
+    } else if WINDOWS.iter().any(|o| same(o, file)) {
+        b"janelas.dll"
     } else {
         file
     };
     Name::new(&[file])
 }
 /// Nomes atendidos pela `outras.dll`, que reúne o pouco que existe de cada uma.
-const OTHERS: [&[u8]; 12] = [
+const OTHERS: [&[u8]; 11] = [
     b"advapi32.dll",
     b"bcrypt.dll",
     b"bcryptprimitives.dll",
@@ -152,10 +154,11 @@ const OTHERS: [&[u8]; 12] = [
     b"powrprof.dll",
     b"rpcrt4.dll",
     b"shell32.dll",
-    b"user32.dll",
     b"userenv.dll",
     b"version.dll",
 ];
+/// Nomes atendidos pela `janelas.dll`.
+const WINDOWS: [&[u8]; 3] = [b"gdi32.dll", b"msimg32.dll", b"user32.dll"];
 
 /// Um módulo já carregado. Sem pasta, serve o de mesmo nome, venha de onde vier.
 fn find(name: &[u8]) -> Option<usize> {

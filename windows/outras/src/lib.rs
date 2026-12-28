@@ -1,6 +1,6 @@
 //! O pouco que existe de várias DLLs pequenas do Windows: `advapi32`, `bcrypt`,
 //! `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`,
-//! `shell32`, `user32`, `userenv` e `version`. A `ntdll` traz esta quando um programa pede qualquer uma delas.
+//! `shell32`, `userenv` e `version`. A `ntdll` traz esta quando um programa pede qualquer uma delas.
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
@@ -335,32 +335,6 @@ constant! {
 
 constant! {
     CallNtPowerInformation(i32, usize, u32, usize, u32) -> u32 = STATUS_NOT_SUPPORTED;
-}
-
-// ---- janelas ----
-
-// Não há janelas nem mensagens: só o que programas de console consultam ao começar.
-constant! {
-    GetSystemMetrics(i32) -> i32 = 0;
-    GetForegroundWindow() -> usize = 0;
-    GetDesktopWindow() -> usize = 0;
-    GetProcessWindowStation() -> usize = 0;
-    GetUserObjectInformationW(usize, i32, usize, u32, usize) -> i32 = fail(NOT_SUPPORTED);
-    GetWindowThreadProcessId(usize, usize) -> u32 = fail(1400) as u32;
-    SendMessageTimeoutW(usize, u32, usize, usize, u32, u32, usize) -> isize = fail(1400) as isize;
-    MapVirtualKeyW(u32, u32) -> u32 = 0;
-    GetKeyState(i32) -> i16 = 0;
-    GetAsyncKeyState(i32) -> i16 = 0;
-    GetMessageA(usize, usize, u32, u32) -> i32 = { fail(NOT_SUPPORTED); -1 };
-    GetMessageW(usize, usize, u32, u32) -> i32 = { fail(NOT_SUPPORTED); -1 };
-    PeekMessageA(usize, usize, u32, u32, u32) -> i32 = 0;
-    PeekMessageW(usize, usize, u32, u32, u32) -> i32 = 0;
-    TranslateMessage(usize) -> i32 = 0;
-    DispatchMessageA(usize) -> isize = 0;
-    DispatchMessageW(usize) -> isize = 0;
-    MessageBeep(u32) -> i32 = fail(NOT_SUPPORTED);
-    MessageBoxA(usize, usize, usize, u32) -> i32 = fail(NOT_SUPPORTED);
-    MessageBoxW(usize, usize, usize, u32) -> i32 = fail(NOT_SUPPORTED);
 }
 
 // ---- identificadores únicos ----

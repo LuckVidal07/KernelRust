@@ -29,13 +29,14 @@ const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const WINDOWS: &str = "x86_64-pc-windows-msvc";
 /// Pacote e nome da DLL. O nome da do Vulkan tem um hífen, que o Rust não aceita.
-const DLLS: [(&str, &str); 6] = [
+const DLLS: [(&str, &str); 7] = [
     ("ntdll", "ntdll"),
     ("kernel32", "kernel32"),
     ("msvcrt", "msvcrt"),
     ("outras", "outras"),
     ("ws2_32", "ws2_32"),
     ("vulkan", "vulkan-1"),
+    ("janelas", "janelas"),
 ];
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.

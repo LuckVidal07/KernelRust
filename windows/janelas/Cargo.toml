@@ -1,0 +1,18 @@
+[package]
+name = "janelas"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doc = false
+
+[dependencies]
+apoio = { path = "../apoio" }
+ntabi = { path = "../../crates/ntabi" }
+spleen-font = { version = "0.2.0", features = ["all"] }
