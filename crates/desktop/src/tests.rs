@@ -465,3 +465,34 @@ fn long_text_breaks_into_lines() {
     let lines = bar::wrap("um caminho /muito/comprido/mesmo\nfim", 12);
     assert_eq!(lines, ["um caminho", "/muito/compr", "ido/mesmo", "fim"]);
 }
+
+#[test]
+fn volume_is_changed_from_the_bar() {
+    let mut d = with_bar();
+    assert!(d.slots().iter().all(|s| s.0 != Spot::Volume), "sem som, a régua não aparece");
+    d.set_sound(Some((50, false)));
+    let place = |d: &Desktop, spot| d.slots().into_iter().find(|s| s.0 == spot).unwrap().1;
+    let (speaker, ruler) = (place(&d, Spot::Speaker), place(&d, Spot::Volume));
+    assert!(ruler.right() <= 1280 - 156 && speaker.right() <= ruler.x);
+    // Arrasta a régua até depois do fim: não passa de 100, e nada clicado no caminho.
+    go(&mut d, ruler.x, ruler.y + 10, 0);
+    go(&mut d, ruler.x, ruler.y + 10, LEFT);
+    go(&mut d, ruler.right() + 90, ruler.y - 200, LEFT);
+    go(&mut d, ruler.right() + 90, ruler.y - 200, 0);
+    assert_eq!(d.take_requests(), [Request::Volume(0, false), Request::Volume(100, false)]);
+    go(&mut d, ruler.x, ruler.y - 200, 0);
+    assert!(d.take_requests().is_empty(), "solta, não segue mais o ponteiro");
+    click(&mut d, speaker.x + 5, speaker.y + 5);
+    assert_eq!(d.take_requests(), [Request::Volume(100, true)]);
+    d.mouse(0, 0, -1, 0);
+    d.mouse(0, 0, 1, 0);
+    assert_eq!(d.take_requests(), [Request::Volume(95, true), Request::Volume(100, false)]);
+    // As teclas de volume valem com qualquer janela em uso, que não as vê.
+    window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    events(&mut d, ME.thread);
+    for code in [0xe020, 0xe02e, 0xe030] {
+        tap(&mut d, code, None);
+    }
+    assert_eq!(d.take_requests(), [Request::Volume(100, true), Request::Volume(95, true), Request::Volume(100, false)]);
+    assert!(events(&mut d, ME.thread).is_empty());
+}

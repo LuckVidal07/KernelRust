@@ -88,6 +88,7 @@ fn execute(line: &str, cwd: &mut String) {
             println!("rede       mostra a placa e o endereço de rede");
             println!("ping       confere se um computador responde: ping example.com");
             println!("teclado    mostra ou troca a disposição: teclado internacional, americano ou abnt2");
+            println!("volume     mostra ou muda o volume: volume 50, ou volume mudo");
             println!("registro   grava o diagnóstico em /sistema/registro.txt");
             println!("limpar     limpa a tela");
             println!("reiniciar  reinicia o computador");

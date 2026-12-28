@@ -127,6 +127,8 @@ enum Grab {
     Button(u32, Part),
     /// Um clique fora das janelas.
     Desk,
+    /// A régua do volume.
+    Volume,
 }
 
 /// O que a camada de cima precisa fazer depois de uma tecla.
@@ -733,6 +735,7 @@ impl Desktop {
             Some(Grab::Move(id, ..)) => Some((id, Part::Title)),
             Some(Grab::Resize(id, edges, ..)) => Some((id, Part::Edge(edges))),
             Some(Grab::Desk) => None,
+            Some(Grab::Volume) => Some((0, Part::System(Spot::Volume))),
             Some(Grab::Button(..)) | None => self.hit(),
         };
         if hit != self.hover {
@@ -779,7 +782,7 @@ impl Desktop {
         if pressed != 0 && self.grab.is_none() {
             self.press(pressed);
         }
-        if !self.wheel_menu(wheel) {
+        if !self.wheel_menu(wheel) && !self.wheel_sound(wheel) {
             self.tell_client(dx, dy, wheel);
         }
         if now == 0
@@ -809,7 +812,8 @@ impl Desktop {
         self.expected = None;
         self.bar_press(system, pressed & buttons::LEFT != 0);
         if system.is_some() {
-            self.grab = Some(Grab::Desk);
+            let slide = system == Some(Spot::Volume) && pressed & buttons::LEFT != 0;
+            self.grab = Some(if slide { Grab::Volume } else { Grab::Desk });
             return;
         }
         let Some((id, part)) = self.hover else {
@@ -842,6 +846,7 @@ impl Desktop {
     fn drag(&mut self) {
         let (x, y) = self.at;
         let (id, area) = match self.grab {
+            Some(Grab::Volume) => return self.slide(),
             Some(Grab::Move(id, dx, dy)) => {
                 let Some(w) = self.window(id) else { return };
                 (id, Rect { x: x - dx, y: y - dy, ..w.area })

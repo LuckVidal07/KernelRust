@@ -17,6 +17,12 @@ const DARK: u32 = 0x10_14_1c;
 const START: i32 = 88;
 const TASK: i32 = 180;
 const CLOCK: i32 = 156;
+/// O alto-falante e a régua do volume.
+const SPEAKER: i32 = 30;
+const RULER: i32 = 84;
+const SOUND: i32 = SPEAKER + RULER + 14;
+/// Quanto cada toque muda o volume, de 100.
+const STEP: i32 = 5;
 const GAP: i32 = 4;
 
 const MENU: i32 = 340;
@@ -36,6 +42,9 @@ const UP: u16 = EXTENDED | 0x48;
 const DOWN: u16 = EXTENDED | 0x50;
 const LEFT_WIN: u16 = EXTENDED | 0x5b;
 const RIGHT_WIN: u16 = EXTENDED | 0x5c;
+const MUTE: u16 = EXTENDED | 0x20;
+const QUIETER: u16 = EXTENDED | 0x2e;
+const LOUDER: u16 = EXTENDED | 0x30;
 const KEY_D: u16 = 0x20;
 const KEY_E: u16 = 0x12;
 
@@ -46,6 +55,10 @@ pub enum Spot {
     Start,
     Console,
     Window(u32),
+    /// O alto-falante, que liga e desliga o som.
+    Speaker,
+    /// A régua do volume.
+    Volume,
     /// Posição entre os itens à vista no menu.
     Item(usize),
     /// Primeira ou segunda resposta do aviso.
@@ -70,6 +83,8 @@ pub enum Request {
     /// Win+E.
     Files,
     Answer(bool),
+    /// Volume, até 100, e se fica mudo.
+    Volume(u8, bool),
 }
 
 struct Menu {
@@ -94,6 +109,8 @@ struct Notice {
 #[derive(Default)]
 pub struct Bar {
     clock: String,
+    /// Volume e mudo, se o computador tiver som.
+    sound: Option<(u8, bool)>,
     menu: Option<Menu>,
     notice: Option<Notice>,
     /// A tecla Win desceu, e nenhuma outra depois dela.
@@ -200,6 +217,53 @@ impl Desktop {
             let s = self.strip();
             self.dirty(Rect { x: s.right() - CLOCK, w: CLOCK, ..s });
         }
+    }
+
+    // ---- volume ----
+
+    pub fn set_sound(&mut self, sound: Option<(u8, bool)>) {
+        if let Some(bar) = self.bar.as_mut().filter(|b| b.sound != sound) {
+            bar.sound = sound;
+            self.dirty_bar();
+        }
+    }
+
+    fn sound(&self) -> Option<(u8, bool)> {
+        self.bar.as_ref()?.sound
+    }
+
+    /// Largura à direita que não é das janelas.
+    fn corner(&self) -> i32 {
+        CLOCK + if self.sound().is_some() { SOUND } else { 0 }
+    }
+
+    fn ruler(&self) -> Rect {
+        let s = self.strip();
+        Rect::new(s.right() - CLOCK - RULER - 8, s.y + 4, RULER, BAR - 8)
+    }
+
+    fn change_sound(&mut self, volume: i32, muted: bool) {
+        let new = (volume.clamp(0, 100) as u8, muted);
+        if self.sound().is_some_and(|old| old != new) {
+            // Já aparece na barra; o kernel só confirma.
+            self.set_sound(Some(new));
+            self.ask(Request::Volume(new.0, new.1));
+        }
+    }
+
+    /// Põe o volume onde o ponteiro está na régua.
+    pub(crate) fn slide(&mut self) {
+        let r = self.ruler();
+        self.change_sound(((self.at.0 - r.x) * 100 + RULER / 2) / (RULER - 1), false);
+    }
+
+    /// A roda sobre o alto-falante ou a régua.
+    pub(crate) fn wheel_sound(&mut self, wheel: i32) -> bool {
+        let over = matches!(self.hover, Some((0, Part::System(Spot::Speaker | Spot::Volume))));
+        if let Some((volume, muted)) = self.sound().filter(|_| over && wheel != 0) {
+            self.change_sound(i32::from(volume) + wheel.signum() * STEP, muted && wheel < 0);
+        }
+        over
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -319,6 +383,15 @@ impl Desktop {
         if down {
             bar.alone = false;
         }
+        if let (Some((volume, muted)), MUTE | QUIETER | LOUDER) = (bar.sound, code) {
+            match code {
+                _ if !down => {}
+                MUTE => self.change_sound(volume.into(), !muted),
+                QUIETER => self.change_sound(i32::from(volume) - STEP, muted),
+                _ => self.change_sound(i32::from(volume) + STEP, false),
+            }
+            return true;
+        }
         if held && matches!(code, KEY_D | KEY_E) {
             match code {
                 _ if !down => {}
@@ -435,11 +508,14 @@ impl Desktop {
         // A ordem de criação não muda, para os botões não trocarem de lugar.
         ids.sort_unstable();
         let first = s.x + GAP + START + GAP;
-        let room = s.right() - CLOCK - first;
+        let room = s.right() - self.corner() - first;
         let each = (room / (ids.len() as i32 + 1)).min(TASK + GAP);
         let tasks = core::iter::once(Spot::Console).chain(ids.into_iter().map(Spot::Window)).enumerate();
         let place = |x: i32, w: i32| Rect::new(x, s.y + 4, w, BAR - 8);
+        let ruler = self.ruler();
+        let sound = [(Spot::Speaker, Rect { x: ruler.x - SPEAKER, w: SPEAKER, ..ruler }), (Spot::Volume, ruler)];
         core::iter::once((Spot::Start, place(s.x + GAP, START)))
+            .chain(sound.into_iter().filter(|_| self.sound().is_some()))
             .chain(tasks.map(|(i, spot)| (spot, place(first + i as i32 * each, each - GAP))))
             .collect()
     }
@@ -486,6 +562,12 @@ impl Desktop {
                 self.accept();
             }
             Spot::Answer(yes) => self.answer(yes),
+            Spot::Volume => self.slide(),
+            Spot::Speaker => {
+                if let Some((volume, muted)) = self.sound() {
+                    self.change_sound(volume.into(), !muted);
+                }
+            }
         }
     }
 
@@ -521,7 +603,40 @@ impl Desktop {
         self.paint_notice(c);
     }
 
+    fn paint_speaker(&self, c: &mut Canvas, r: &Rect, muted: bool) {
+        let color = if self.hot(Spot::Speaker) { BRIGHT } else { DIM };
+        let (x, y) = (r.x + 6, r.y + r.h / 2);
+        c.fill(&Rect::new(x, y - 3, 3, 6), color);
+        // O cone.
+        (0..5).for_each(|i| c.fill(&Rect::new(x + 3 + i, y - 3 - i, 1, 6 + 2 * i), color));
+        if muted {
+            for i in 0..7 {
+                c.fill(&Rect::new(x + 11 + i, y - 3 + i, 2, 1), ACCENT);
+                c.fill(&Rect::new(x + 11 + i, y + 3 - i, 2, 1), ACCENT);
+            }
+        } else {
+            c.fill(&Rect::new(x + 11, y - 3, 1, 6), color);
+            c.fill(&Rect::new(x + 14, y - 5, 1, 10), color);
+        }
+    }
+
+    fn paint_ruler(&self, c: &mut Canvas, r: &Rect, volume: u8, muted: bool) {
+        let at = i32::from(volume) * (r.w - 1) / 100;
+        let line = Rect::new(r.x, r.y + r.h / 2 - 1, r.w, 3);
+        c.fill(&line, ACTIVE);
+        c.fill(&Rect { w: at, ..line }, if muted { DIM } else { ACCENT });
+        let x = (r.x + at - 3).clamp(r.x, r.right() - 6);
+        c.fill(&Rect::new(x, line.y - 5, 6, 13), if self.hot(Spot::Volume) { BRIGHT } else { DIM });
+    }
+
     fn paint_slot(&self, c: &mut Canvas, spot: Spot, r: &Rect) {
+        if let Some((volume, muted)) = self.sound() {
+            match spot {
+                Spot::Speaker => return self.paint_speaker(c, r, muted),
+                Spot::Volume => return self.paint_ruler(c, r, volume, muted),
+                _ => {}
+            }
+        }
         let (title, on, color) = match spot {
             Spot::Start => ("Fusao", self.menu_open(), ACCENT),
             Spot::Console => ("Console", self.focus.is_none(), BRIGHT),

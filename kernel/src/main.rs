@@ -92,6 +92,7 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     }
     windows::init();
     device::load_layout();
+    device::load_volume();
     // Antes dos testes, para restar alguma pista se um deles parar a máquina.
     device::log_hardware();
     device::save_log();
