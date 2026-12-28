@@ -55,12 +55,9 @@ constant! {
 }
 // Respostas fixas, verdadeiras neste sistema.
 constant! {
-    GetActiveProcessorCount(u16) -> u32 = 1;
-    GetMaximumProcessorCount(u16) -> u32 = 1;
     GetActiveProcessorGroupCount() -> u16 = 1;
     GetLargePageMinimum() -> usize = 0;
     GetVersion() -> u32 = VERSION.0 | VERSION.1 << 8 | u32::from(VERSION.2) << 16;
-    SetProcessAffinityMask(u64, usize) -> i32 = TRUE;
     GetPriorityClass(u64) -> u32 = 0x20;
     SetPriorityClass(u64, u32) -> i32 = TRUE;
     SetThreadExecutionState(u32) -> u32 = 0x8000_0000;
@@ -71,7 +68,6 @@ constant! {
     RtlCaptureStackBackTrace(u32, u32, usize, usize) -> u16 = 0;
     GetConsoleWindow() -> usize = 0;
     FlushInstructionCache(u64, usize, usize) -> i32 = TRUE;
-    FlushProcessWriteBuffers() -> () = ();
     NeedCurrentDirectoryForExePathW(usize) -> i32 = TRUE;
 }
 
