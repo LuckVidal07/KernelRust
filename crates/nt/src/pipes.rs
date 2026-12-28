@@ -4,7 +4,7 @@ use crate::files::Target;
 use crate::handles::Item;
 use crate::io::Action;
 use crate::syscall::{Args, NtProcess, Res, code, finish_io};
-use abi::io::{Channel, Ends, Kind, Locked, Open, Peek, Position};
+use abi::io::{Channel, Ends, Kind, Locked, Open, Peek, Position, close};
 use abi::{Outcome, Services};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -232,7 +232,8 @@ impl NtProcess {
                 if was == Some(Stage::Disconnected) {
                     return Err(status::PIPE_DISCONNECTED);
                 }
-                ends.with(core::mem::take).close();
+                let files = ends.with(core::mem::take).close();
+                files.into_iter().for_each(|f| close(f, sys));
                 sys.notify();
                 Ok(Outcome::Return(status::SUCCESS.into()))
             }

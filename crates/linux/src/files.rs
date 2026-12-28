@@ -2,7 +2,8 @@
 //! em `/dev`. FAT não guarda donos, permissões nem atalhos: tudo pertence ao usuário
 //! 0, e criar atalhos é recusado.
 
-use crate::events::{PIPE_BUF, Ready, SOCKET, ready};
+use crate::events::{PIPE_BUF, Ready, ready};
+use crate::local;
 use crate::locks;
 use crate::memory::{self, Shm, shm};
 use crate::syscall::Errno::{self, *};
@@ -112,6 +113,15 @@ fn stat(info: &Info) -> [u8; 144] {
     st
 }
 
+/// `stat` do que está no disco, que pode ser o nome de um soquete.
+fn stat_name(info: &Info, sys: &mut dyn Common) -> [u8; 144] {
+    let mut st = stat(info);
+    if local::is_name(info, sys) {
+        st[24..28].copy_from_slice(&0o140_755u32.to_le_bytes());
+    }
+    st
+}
+
 /// `stat` do que só existe na memória, em um dispositivo à parte.
 fn memory_stat(section: Option<&Section>) -> [u8; 144] {
     let (id, size) = section.map_or((0, 0), |s| (s.id, s.size()));
@@ -190,6 +200,11 @@ impl Table {
             self.fds.resize(i + 1, None);
         }
         Ok(i)
+    }
+
+    /// Cabe mais um descritor?
+    pub fn check_room(&mut self) -> Result<(), Errno> {
+        self.free_slot(0).map(|_| ())
     }
 
     fn install(&mut self, kind: Kind, flags: u32, path: String) -> Res {
@@ -346,6 +361,9 @@ impl Table {
         if let Kind::Socket(s) = &open.kind {
             return Ok(sys.net().status(s.id).waiting as u32);
         }
+        if let Kind::Local(l) = &open.kind {
+            return local::available(l);
+        }
         let ends = open.ends().ok_or(Notty)?;
         Ok(ends.input.map_or(0, |c| c.available().0 as u32))
     }
@@ -420,13 +438,16 @@ impl Table {
             write: flags & 3 != 0,
         };
         let id = files.open(&path, options)?;
-        let result = files.info(id).map_err(Errno::from).and_then(|info| match info.directory {
+        let info = files.info(id).map_err(Errno::from);
+        let name = info.is_ok_and(|i| local::is_name(&i, sys));
+        let result = info.and_then(|info| match info.directory {
+            _ if name => Err(Nxio),
             true if flags & 3 != 0 || create => Err(Isdir),
             true => self.install(Kind::Directory(id), flags, path),
             false => self.install(Kind::File(id), flags, path),
         });
         if result.is_err() {
-            files.close(id);
+            sys.files().close(id);
         }
         result
     }
@@ -442,7 +463,7 @@ impl Table {
                 if slash && !info.directory {
                     return Err(Notdir);
                 }
-                stat(&info)
+                stat_name(&info, sys)
             }
         };
         sys.memory().write(out, &st)?;
@@ -451,13 +472,14 @@ impl Table {
 
     pub fn fstat(&mut self, fd: u64, out: u64, sys: &mut dyn Services) -> Res {
         let st = match &self.open(fd)?.kind {
-            Kind::File(id) | Kind::Directory(id) => stat(&sys.files().info(*id)?),
+            Kind::File(id) | Kind::Directory(id) => {
+                let info = sys.files().info(*id)?;
+                stat_name(&info, sys)
+            }
             Kind::Memory(s) => memory_stat(Some(s)),
-            Kind::Pipe(_) | Kind::Socket(_) => {
+            kind @ (Kind::Pipe(_) | Kind::Socket(_) | Kind::Local(_)) => {
                 let mut st = console_stat();
-                let o = self.open(fd)?;
-                let socket = matches!(o.kind, Kind::Socket(_)) || o.at.with(|p| p.path == SOCKET);
-                let mode: u32 = if socket { 0o140_600 } else { 0o10600 }; // soquete ou cano
+                let mode: u32 = if !matches!(kind, Kind::Pipe(_)) { 0o140_600 } else { 0o10600 }; // soquete ou cano
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[40..48].fill(0);
                 st
@@ -496,6 +518,7 @@ impl Table {
         } else {
             sys.files().remove_file(&path, false)?
         }
+        local::forget_erased(sys);
         Ok(0)
     }
 
@@ -514,6 +537,7 @@ impl Table {
             FsError::Busy if from != "/" => Inval, // para dentro de si mesma
             e => e.into(),
         })?;
+        local::forget_erased(sys);
         Ok(0)
     }
 
@@ -647,7 +671,14 @@ impl Table {
         }
         if let (
             At::Offset(_),
-            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_) | Kind::Socket(_),
+            Kind::Console
+            | Kind::Null
+            | Kind::Zero
+            | Kind::Random
+            | Kind::Pipe(_)
+            | Kind::Counter(_)
+            | Kind::Socket(_)
+            | Kind::Local(_),
         ) = (at, &o.kind)
         {
             return Err(Spipe);
@@ -659,8 +690,8 @@ impl Table {
             Kind::Directory(_) => Err(Isdir),
             Kind::Null => Ok(0),
             Kind::Counter(_) => self.read_counter(o, addr, len, sys),
-            // Os soquetes são lidos em `sockets`.
-            Kind::Watch(_) | Kind::Socket(_) => Err(Inval),
+            // Os soquetes são lidos em `sockets` e `local`.
+            Kind::Watch(_) | Kind::Socket(_) | Kind::Local(_) => Err(Inval),
             Kind::File(_) | Kind::Memory(_) => {
                 let mut pos = match at {
                     At::Current => o.at.with(|p| p.offset),
@@ -725,7 +756,7 @@ impl Table {
                 match input.peek(&mut buf) {
                     Peek::Data { len, .. } => {
                         sys.memory().write(addr, &buf[..len])?;
-                        input.consume(len);
+                        input.consume(len).into_iter().for_each(|f| io::close(f, sys));
                         sys.notify();
                         Ok(len as u64)
                     }
@@ -745,7 +776,14 @@ impl Table {
         }
         if let (
             At::Offset(_),
-            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_) | Kind::Socket(_),
+            Kind::Console
+            | Kind::Null
+            | Kind::Zero
+            | Kind::Random
+            | Kind::Pipe(_)
+            | Kind::Counter(_)
+            | Kind::Socket(_)
+            | Kind::Local(_),
         ) = (at, &o.kind)
         {
             return Err(Spipe);
@@ -753,7 +791,7 @@ impl Table {
         match o.kind {
             Kind::Pipe(_) => return Self::write_pipe(o, addr, len, before, sys),
             Kind::Counter(_) => return Self::write_counter(o, addr, len, sys),
-            Kind::Watch(_) | Kind::Socket(_) => return Err(Inval),
+            Kind::Watch(_) | Kind::Socket(_) | Kind::Local(_) => return Err(Inval),
             _ => {}
         }
         let mut pos = match at {
@@ -838,7 +876,10 @@ impl Table {
     pub fn seek(&mut self, fd: u64, offset: u64, whence: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
         let base = match (&o.kind, whence) {
-            (Kind::Console | Kind::Pipe(_) | Kind::Counter(_) | Kind::Watch(_) | Kind::Socket(_), _) => {
+            (
+                Kind::Console | Kind::Pipe(_) | Kind::Counter(_) | Kind::Watch(_) | Kind::Socket(_) | Kind::Local(_),
+                _,
+            ) => {
                 return Err(Spipe);
             }
             (Kind::File(_) | Kind::Directory(_) | Kind::Memory(_), 0) => 0,
@@ -883,7 +924,11 @@ impl Table {
             out.extend((entry.info.id + 1).to_le_bytes());
             out.extend(next.to_le_bytes());
             out.extend((size as u16).to_le_bytes());
-            out.push(if entry.info.directory { 4 } else { 8 });
+            out.push(match () {
+                _ if entry.info.directory => 4,
+                _ if local::is_name(&entry.info, sys) => 12,
+                _ => 8,
+            });
             out.extend(entry.name.as_bytes());
             out.resize(start + size, 0);
             position = next;

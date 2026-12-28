@@ -407,7 +407,7 @@ impl NtProcess {
         let class = a.stack(0, sys)? as u32;
         let open = self.file(a.0.r10)?;
         let about = match (class, &open.kind) {
-            (info::PIPE | info::PIPE_LOCAL, Kind::Pipe(_)) => Some(self.pipe_info(&open, class)),
+            (info::PIPE | info::PIPE_LOCAL, Kind::Pipe(_) | Kind::Local(_)) => Some(self.pipe_info(&open, class)),
             (info::ACCESS, _) => {
                 let bits = |on, bits: u32| if on { bits } else { 0 };
                 let access = bits(open.read, GENERIC_READ) | bits(open.write, GENERIC_WRITE);
@@ -691,7 +691,7 @@ impl NtProcess {
                 let device: u32 = match open.kind {
                     Kind::Console => 0x50,
                     Kind::Null | Kind::Zero | Kind::Random => 0x15,
-                    Kind::Pipe(_) | Kind::Socket(_) => 0x11,
+                    Kind::Pipe(_) | Kind::Local(_) | Kind::Socket(_) => 0x11,
                     _ => 7,
                 };
                 // FILE_READ_ONLY_DEVICE distingue os dois lados do console.

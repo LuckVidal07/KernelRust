@@ -319,7 +319,7 @@ impl NtProcess {
             match input.peek(&mut buf) {
                 Peek::Data { len: n, more } => {
                     sys.memory().write(at, &buf[..n]).map_err(code)?;
-                    input.consume(n);
+                    input.consume(n).into_iter().for_each(|f| close(f, sys));
                     sys.notify();
                     *done += n as u32;
                     if !messages || !more {
@@ -354,7 +354,7 @@ impl NtProcess {
                 return Err(status::PIPE_CLOSING);
             }
             let (left, room) = ((len - *done) as usize, output.room());
-            if room == 0 && left > 0 {
+            if room == 0 && left > 0 || output.is_crowded() {
                 return Ok(nonblocking.then_some((status::SUCCESS, *done)));
             }
             let mut part = alloc::vec![0; left.min(room)];
@@ -402,7 +402,7 @@ impl NtProcess {
             return Err(status::ACCESS_DENIED);
         }
         match open.kind {
-            Kind::Pipe(_) => return self.operate(&open, Action::Write, (addr, len), a, sys),
+            Kind::Pipe(_) | Kind::Local(_) => return self.operate(&open, Action::Write, (addr, len), a, sys),
             Kind::Socket(_) => {
                 let job = Job::transfer(addr, len, true, open.at.with(|p| p.overlapped));
                 return self.operate(&open, Action::Network(Arc::new(job)), (0, 0), a, sys);
@@ -450,7 +450,9 @@ impl NtProcess {
             return Err(status::ACCESS_DENIED);
         }
         let id = match open.kind {
-            Kind::Pipe(_) | Kind::Console => return self.operate(&open, Action::Read, (addr, len), a, sys),
+            Kind::Pipe(_) | Kind::Local(_) | Kind::Console => {
+                return self.operate(&open, Action::Read, (addr, len), a, sys);
+            }
             Kind::Socket(_) => {
                 let job = Job::transfer(addr, len, false, open.at.with(|p| p.overlapped));
                 return self.operate(&open, Action::Network(Arc::new(job)), (0, 0), a, sys);

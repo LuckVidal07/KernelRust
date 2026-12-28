@@ -1,6 +1,7 @@
 //! Soquetes de internet: TCP e UDP, em IPv4 e IPv6.
 
 use crate::events::{CLOEXEC, NONBLOCK};
+use crate::local;
 use crate::signals;
 use crate::syscall::Errno::{self, *};
 use crate::syscall::{LinuxProcess, NS, Res, read_words};
@@ -13,12 +14,13 @@ use alloc::vec::Vec;
 
 const INET: u64 = 2;
 const INET6: u64 = 10;
-const MAX_PARTS: u64 = 1024;
+pub const MAX_PARTS: u64 = 1024;
 /// Bytes que esperam pelo programa ou pela rede, como `getsockopt` os relata.
 const BUFFER: u32 = 128 << 10;
 
-mod flags {
+pub mod flags {
     pub const PEEK: u64 = 2;
+    pub const CONTROL_CUT: u64 = 8;
     pub const TRUNCATED: u64 = 0x20;
     pub const DONT_WAIT: u64 = 0x40;
     pub const WAIT_ALL: u64 = 0x100;
@@ -95,7 +97,7 @@ fn write_address(mem: &mut dyn Memory, a: Option<SocketAddr>, out: u64, len_at: 
 }
 
 /// `iovec` do programa.
-fn vector(mem: &mut dyn Memory, iov: u64, count: u64) -> Result<Parts, Errno> {
+pub fn vector(mem: &mut dyn Memory, iov: u64, count: u64) -> Result<Parts, Errno> {
     if count > MAX_PARTS {
         return Err(Msgsize);
     }
@@ -128,9 +130,9 @@ impl LinuxProcess {
             0 | 1 | 19 | 20 | 42..=52 | 54 | 55 | 288 | 299 | 307 => {
                 let open = self.files.open(r.rdi).cloned();
                 match open {
-                    Ok(open) if matches!(open.kind, Kind::Socket(_)) => self.on_internet(r, &open, sys),
+                    Ok(open) if matches!(open.kind, Kind::Socket(_) | Kind::Local(_)) => self.on_socket(r, &open, sys),
                     _ if r.rax <= 20 => return None,
-                    Ok(open) => self.on_pair(r, &open, sys),
+                    Ok(_) => Err(Notsock),
                     Err(e) => Err(e),
                 }
             }
@@ -143,6 +145,9 @@ impl LinuxProcess {
         const TCP: u64 = 6;
         const UDP: u64 = 17;
         let (family, kind, protocol) = (r.rdi, r.rsi, r.rdx);
+        if family == local::LOCAL {
+            return self.files.local_socket(kind, protocol, sys);
+        }
         if !matches!(family, INET | INET6) {
             return Err(Afnosupport);
         }
@@ -167,20 +172,23 @@ impl LinuxProcess {
         result
     }
 
-    fn on_internet(&mut self, r: &SyscallRegs, open: &Arc<Open>, sys: &mut dyn Services) -> Res {
-        let Kind::Socket(s) = &open.kind else { return Err(Notsock) };
-        let result = self.internet(r, open, s, sys);
+    fn on_socket(&mut self, r: &SyscallRegs, open: &Arc<Open>, sys: &mut dyn Services) -> Res {
+        let (result, timeouts, internet) = match &open.kind {
+            Kind::Socket(s) => (self.internet(r, open, s, sys), &s.timeouts, true),
+            Kind::Local(l) => (self.on_local(r, open, l, sys), &l.timeouts, false),
+            _ => return Err(Notsock),
+        };
         if result != Err(Blocked) {
             return result;
         }
         // Prazo escolhido com SO_RCVTIMEO ou SO_SNDTIMEO.
         let sending = matches!(r.rax, 1 | 20 | 42 | 44 | 46 | 307);
-        let limit = s.timeouts.with(|t| t[usize::from(sending)]);
+        let limit = timeouts.with(|t| t[usize::from(sending)]);
         if limit == 0 || !self.expired(|_| Ok(Some(limit)), sys)? {
             return result;
         }
         match core::mem::take(&mut self.threads.of(sys).progress) {
-            0 if r.rax == 42 => Err(Inprogress),
+            0 if r.rax == 42 && internet => Err(Inprogress),
             0 => Err(Again),
             n => Ok(n),
         }
@@ -235,27 +243,9 @@ impl LinuxProcess {
             }
             46 => self.send_message(s, b, c, nonblocking, sys),
             47 => self.receive_message(s, b, c, nonblocking, sys),
-            // sendmmsg e recvmmsg: só a primeira mensagem espera.
-            299 | 307 => {
-                const HEADER: u64 = 64;
-                let mut done = 0;
-                while done < c.min(MAX_PARTS) {
-                    let at = b.checked_add(done * HEADER).ok_or(Fault)?;
-                    let quick = nonblocking || done > 0 && (r.rax == 307 || d & flags::WAIT_FOR_ONE != 0);
-                    let result = if r.rax == 307 {
-                        self.send_message(s, at, d, quick, sys)
-                    } else {
-                        self.receive_message(s, at, d & !flags::WAIT_FOR_ONE, quick || done > 0, sys)
-                    };
-                    match result {
-                        Ok(n) => sys.memory().write(at + 56, &(n as u32).to_le_bytes())?,
-                        Err(e) if done == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                    self.threads.of(sys).progress = 0;
-                    done += 1;
-                }
-                Ok(done)
+            307 => self.many(r, nonblocking, sys, |p, at, flags, quick, sys| p.send_message(s, at, flags, quick, sys)),
+            299 => {
+                self.many(r, nonblocking, sys, |p, at, flags, quick, sys| p.receive_message(s, at, flags, quick, sys))
             }
             48 => {
                 if b > 2 {
@@ -284,6 +274,30 @@ impl LinuxProcess {
             55 => self.option(s, r, sys),
             _ => Err(Opnotsupp),
         }
+    }
+
+    /// `sendmmsg` e `recvmmsg`: só a primeira mensagem espera. `one` recebe o endereço de cada
+    /// uma, as opções e se não deve esperar.
+    pub fn many(
+        &mut self,
+        r: &SyscallRegs,
+        nonblocking: bool,
+        sys: &mut dyn Services,
+        one: impl Fn(&mut Self, u64, u64, bool, &mut dyn Services) -> Res,
+    ) -> Res {
+        const HEADER: u64 = 64;
+        let (flags, mut done) = (r.r10 & !flags::WAIT_FOR_ONE, 0);
+        while done < r.rdx.min(MAX_PARTS) {
+            let at = r.rsi.checked_add(done * HEADER).ok_or(Fault)?;
+            match one(self, at, flags, nonblocking || done > 0, sys) {
+                Ok(n) => sys.memory().write(at + 56, &(n as u32).to_le_bytes())?,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+            self.threads.of(sys).progress = 0;
+            done += 1;
+        }
+        Ok(done)
     }
 
     /// Em fluxo, o que já foi entregue antes de uma espera fica em `progress`.
@@ -398,9 +412,6 @@ impl LinuxProcess {
 
     fn option(&mut self, s: &Socket, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
         let (level, name, out, len_at) = (r.rsi, r.rdx, r.r10, r.r8);
-        let mut b = [0; 4];
-        sys.memory().read(len_at, &mut b)?;
-        let room = u32::from_le_bytes(b) as usize;
         let mut value = [0; 16];
         let mut len = 4;
         if let (1, 20 | 21) = (level, name) {
@@ -438,11 +449,22 @@ impl LinuxProcess {
             };
             value[..4].copy_from_slice(&v.to_le_bytes());
         }
-        let n = len.min(room);
-        sys.memory().write(out, &value[..n])?;
-        sys.memory().write(len_at, &(n as u32).to_le_bytes())?;
-        Ok(0)
+        put_option(&value[..len], out, len_at, sys.memory())
     }
+}
+
+/// Resposta de `getsockopt`, cortada no espaço oferecido.
+pub fn put_option(value: &[u8], out: u64, len_at: u64, mem: &mut dyn Memory) -> Res {
+    let mut b = [0; 4];
+    mem.read(len_at, &mut b)?;
+    let room = u32::from_le_bytes(b);
+    if room > i32::MAX as u32 {
+        return Err(Inval);
+    }
+    let n = value.len().min(room as usize);
+    mem.write(out, &value[..n])?;
+    mem.write(len_at, &(n as u32).to_le_bytes())?;
+    Ok(0)
 }
 
 /// Dados extras de `sendmsg`: só os que são sugestões, como o tipo de serviço e a origem

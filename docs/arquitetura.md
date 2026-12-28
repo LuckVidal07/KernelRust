@@ -225,7 +225,7 @@ toca e confere as notas.
 Limites:
 
 - Só placas Realtek por cabo. A RTL8168 nunca foi testada: as máquinas virtuais não a têm.
-- Não há `AF_UNIX` com nome, soquetes crus, `netlink`, `SO_REUSEPORT` nem tempos de
+- Não há `AF_UNIX` no Windows, soquetes crus, `netlink`, `SO_REUSEPORT` nem tempos de
   `SO_KEEPALIVE`.
 - No Windows, faltam `TransmitFile`, `WSARecvMsg`, `WSASendMsg`, `WSAEnumProtocols` e `AcceptEx`
   com dados iniciais. Endereço não vira nome (`getnameinfo` devolve o número).
@@ -241,7 +241,7 @@ PE vai para NT, ELF vai para Linux.
 - **Linux:** a interface estável são as chamadas de sistema, documentadas
   publicamente. A camada as implementa direto. Hoje atende memória, console, arquivos,
   tempo, identificação, threads (`clone` e `futex`), processos (`fork`, `vfork`,
-  `execve`, `wait4`), canos, sinais, `epoll`, `eventfd`, `timerfd`, pares de soquetes locais e
+  `execve`, `wait4`), canos, sinais, `epoll`, `eventfd`, `timerfd`, soquetes locais e
   travas de arquivo.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
   mudam entre versões do Windows. As DLLs são próprias, em Rust, com números de chamada
@@ -301,6 +301,23 @@ programas comuns param sem elas, estão nos limites abaixo.
 Os programas do disco de boot aparecem em `/bin` (Linux) e `/windows/system32` (Windows)
 quando são chamados pelo nome, mas não na listagem dessas pastas.
 
+### Soquetes locais no Linux
+
+Um soquete `AF_UNIX` (`abi::local`) é um par de filas iguais às dos canos, em fluxo, por
+mensagens ou por mensagens soltas. Quem escuta guarda as ligações que ainda não aceitou, e uma
+ligação já pode enviar antes disso, como no Linux.
+
+- **Nomes:** `bind` com um caminho cria um arquivo vazio, com as permissões de gravação da
+  sandbox, e o nome vale enquanto esse arquivo existir. Nomes abstratos não tocam o disco. Os dois
+  só são encontrados por programas da mesma sandbox: um programa não alcança os soquetes de outro
+  que você não ligou a ele.
+- **Arquivos abertos** (`SCM_RIGHTS`) viajam presos ao trecho enviado, e quem recebe ganha um
+  descritor do mesmo arquivo, com o acesso que ele já tinha. Até 1024 por sandbox podem estar a
+  caminho. Os que sobram em soquetes que ninguém mais alcança são fechados quando o último
+  programa da sandbox termina.
+- **Identidade** (`SO_PEERCRED`, `SO_PASSCRED`): o número do programa é o verdadeiro, e um
+  programa não consegue se passar por outro.
+
 ### Exceções no Windows
 
 Quando um programa Windows causa uma falha, o kernel guarda os registradores dele na
@@ -323,9 +340,10 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
   `SIGBUS`. Uma vista privada deixa de ver mudanças do arquivo depois da primeira leitura.
 - `/dev/shm` não pode ser listada nem ter pastas, e o conteúdo some quando o último programa da
   sandbox termina. `memfd_create` não aceita selos.
-- Não há soquetes locais com nome (`AF_UNIX` com `bind`) nem passagem de descritores entre
-  programas. O modo padrão do `multiprocessing` do Python 3.14 (`forkserver`) depende disso e
-  falha; os modos `fork` e `spawn` funcionam.
+- Soquetes locais: não há dados urgentes (`MSG_OOB`), e um nome abstrato só fica livre quando o
+  soquete é fechado de fato. Depois de uma queda de energia, o arquivo vazio de um nome continua no
+  disco e precisa ser apagado, como no Linux; nas listagens feitas depois de reiniciar, ele aparece
+  como arquivo comum.
 - As travas de `fcntl` são soltas no `execve`, e `F_SETLKW` não detecta impasses.
 - `inotify`, `signalfd`, `timer_create`, `mremap`, `statx`, `io_uring` e
   `clone3` respondem que não existem; os programas testados usam a alternativa.
@@ -409,7 +427,7 @@ DisplayPort da placa de vídeo. O driver só rodou na placa da máquina virtual.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Soquetes locais com nome e passagem de descritores no Linux.
+1. Permissão para programas que geram código enquanto rodam (JIT), como o Node.js.
 2. Som em programas Linux, e pelo HDMI ou DisplayPort.
 3. Objetos COM.
 4. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e

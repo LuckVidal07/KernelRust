@@ -77,6 +77,7 @@ const TESTS: &[Test] = &[
     ("threads em programa Linux", || run_program("threads") == Some(0)),
     ("núcleos trabalham juntos e não veem memória devolvida", || run_program("nucleos") == Some(0)),
     ("memória dividida entre programas Linux", || run_program("comum") == Some(0)),
+    ("soquetes locais e arquivos passados entre programas", || run_program("locais") == Some(0)),
     ("esperas e travas em programa Linux", || run_program("eventos") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
@@ -505,6 +506,7 @@ fn process_leaks() -> bool {
             run_program("biblioteca.exe");
             run_program("processos");
             run_program("eventos");
+            run_program("locais");
             run_program("processos.exe");
             run_program("janela.exe teste");
         }
