@@ -3,15 +3,16 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.9.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.10.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
 leem e gravam os mesmos arquivos em um disco SATA. Um programa pode iniciar outro, também
 do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sandbox, no
 estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
-ninja. Ainda **não** há janelas, rede nem programas de 32 bits. No Linux, só rodam
-programas estáticos.
+ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
+deles, como bash, git, make, Python 3.14, perl e sqlite. Ainda **não** há janelas, rede nem
+programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -38,8 +39,8 @@ No console, digite `ajuda`. Para começar:
     cmd
     cmd /c "C:\bin\ola & ola.exe"
 
-`threads`, `processos`, `excecoes.exe` e `biblioteca.exe` são testes: não mostram nada quando
-dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
+`threads`, `processos`, `eventos`, `dinamico`, `excecoes.exe` e `biblioteca.exe` são testes: não
+mostram nada quando dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
 `tarefas` lista os programas em execução, e `encerrar NÚMERO` encerra um deles.
 
 ## Arquivos
@@ -67,7 +68,8 @@ antes o que quiser manter.
 
 Um programa, de Windows ou de Linux, começa vendo só:
 
-- a pasta em que ele está, e as pastas do sistema (`/bin` e `/windows`), sem poder gravar;
+- a pasta em que ele está, e as pastas do sistema (`/bin`, `/usr`, `/lib`, `/lib64` e
+  `/windows`), sem poder gravar;
 - uma pasta temporária (`/tmp`) e uma pessoal (`/users/usuario`) que são só dele. Você as
   encontra em `/sandbox`.
 
@@ -85,8 +87,8 @@ video` já guarda a escolha, mas nenhum programa usa a placa de vídeo nesta ver
 
 ## Rodar outros programas
 
-Servem executáveis Linux x86_64 **estáticos** e programas de console do Windows de
-64 bits, feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas do Visual C++
+Servem programas de console de 64 bits: executáveis Linux x86_64, estáticos ou dinâmicos, e
+programas de Windows feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas do Visual C++
 (`ucrtbase`, `vcruntime140`) já fazem parte do sistema, em versão própria: não é preciso
 instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
 sistema diz qual é.
@@ -100,6 +102,24 @@ pelo caminho, como `/prog/meu.exe`. Dê uma pasta a cada programa: soltos na rai
 `/documentos`, eles não veem as DLLs ao lado. Ou coloque-os na pasta `extras` antes de
 `cargo xtask imagem`: o nome do arquivo vira o comando.
 
+### Programas do Linux
+
+O disco já traz as bibliotecas que quase todos pedem (glibc, `libstdc++`, `libgcc_s`,
+`libatomic`, `libtinfo` e `zlib`) e um `/bin/sh`, do Ubuntu 26.04. Para instalar outro
+programa, copie os arquivos do pacote dele para as mesmas pastas da partição "Fusao dados":
+
+- programas em `/usr/bin`, e aí basta chamar pelo nome;
+- bibliotecas em `/lib/x86_64-linux-gnu`;
+- o resto, como a biblioteca do Python, no lugar que tem no pacote (`/usr/lib`, `/usr/share`).
+
+O FAT32 não tem atalhos: onde o pacote traz um (`libz.so.1 → libz.so.1.3.1`), copie o arquivo
+com o nome do atalho. Se faltar uma biblioteca, o programa diz o nome dela. O que está em
+`/usr` lê o próprio `/usr`, mas precisa de permissão para os seus arquivos:
+
+    permitir bash gravar /projetos
+
+O Node.js só roda com `--jitless`, porque páginas graváveis e executáveis são recusadas.
+
 ## Compilar e testar
 
 Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
@@ -108,6 +128,11 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
     cargo xtask rodar    # gera e abre no QEMU
     cargo xtask testar   # inicia quatro máquinas virtuais e confere o autoteste
     cargo test           # testes que não precisam de máquina virtual
+
+Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
+SHA-256 de cada pacote. Sem internet, o disco é gerado sem elas, e só os programas dinâmicos do
+Linux deixam de abrir. Elas não ficam neste repositório; versões, licenças e código-fonte
+estão em [docs/terceiros.md](docs/terceiros.md).
 
 ### Com Vulkan
 
@@ -139,7 +164,7 @@ teste, por um defeito dele já corrigido.
 | `crates/nt` | Camada NT, parte do kernel |
 | `crates/ntabi` | Fronteira entre a nossa `ntdll` e o kernel |
 | `windows` | DLLs do sistema e programas Windows de exemplo |
-| `programas` | Programas Linux de exemplo e de teste |
+| `programas` | Programas Linux de exemplo e de teste, estáticos e dinâmicos |
 | `xtask` | Geração do disco e testes |
 
 Decisões e próximos passos: [docs/arquitetura.md](docs/arquitetura.md) e, para Vulkan e

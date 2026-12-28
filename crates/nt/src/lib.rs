@@ -39,6 +39,7 @@ impl Subsystem for Nt {
     fn load(
         &self,
         image: &[u8],
+        _: Option<&[u8]>,
         launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,

@@ -4,7 +4,8 @@
 use crate::Common;
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use fs::FileId;
@@ -49,6 +50,7 @@ struct Flow {
     messages: Option<VecDeque<Message>>,
     reader: bool,
     writer: bool,
+    changes: u64,
 }
 
 /// Um sentido de um cano: uma ponta escreve e a outra lê.
@@ -67,7 +69,7 @@ pub enum Peek {
 impl Channel {
     pub fn new(messages: bool) -> Arc<Self> {
         let messages = messages.then(VecDeque::new);
-        Arc::new(Self(Locked::new(Flow { data: VecDeque::new(), messages, reader: true, writer: true })))
+        Arc::new(Self(Locked::new(Flow { data: VecDeque::new(), messages, reader: true, writer: true, changes: 0 })))
     }
 
     /// Copia o começo do que está na fila, sem retirar.
@@ -94,6 +96,7 @@ impl Channel {
     /// Retira o que `peek` mostrou.
     pub fn consume(&self, len: usize) {
         self.0.with(|f| {
+            f.changes += 1;
             f.data.drain(..len);
             if let Some(list) = &mut f.messages
                 && let Some(m) = list.front_mut()
@@ -114,6 +117,7 @@ impl Channel {
                 return None;
             }
             let n = data.len().min(CAPACITY.saturating_sub(f.data.len()));
+            f.changes += 1;
             f.data.extend(&data[..n]);
             if let Some(list) = &mut f.messages
                 && (n > 0 || data.is_empty())
@@ -128,6 +132,11 @@ impl Channel {
             }
             Some(n)
         })
+    }
+
+    /// Aumenta a cada escrita, leitura ou fechamento.
+    pub fn changes(&self) -> u64 {
+        self.0.with(|f| f.changes)
     }
 
     pub fn room(&self) -> usize {
@@ -149,12 +158,16 @@ impl Channel {
     /// Quem lê foi embora: o que restava não serve a ninguém.
     pub fn close_reader(&self) {
         self.0.with(|f| {
+            f.changes += 1;
             f.reader = false;
             f.data = VecDeque::new();
         });
     }
     pub fn close_writer(&self) {
-        self.0.with(|f| f.writer = false);
+        self.0.with(|f| {
+            f.changes += 1;
+            f.writer = false;
+        });
     }
 }
 
@@ -181,6 +194,33 @@ impl Ends {
     }
 }
 
+/// Um contador que se pode esperar. Só programas Linux o criam.
+#[derive(Default)]
+pub struct Counter {
+    pub value: u64,
+    /// Cada leitura tira só um.
+    pub one_by_one: bool,
+    /// Conta os vencimentos de um relógio em vez de `value`.
+    pub timer: bool,
+    /// O relógio é o de data e hora.
+    pub real: bool,
+    /// Próximo vencimento ainda não lido, em `uptime_ns`, e o intervalo entre eles.
+    pub next: Option<u64>,
+    pub every: u64,
+    /// Aumenta a cada mudança.
+    pub changes: u64,
+}
+
+pub struct Watch {
+    pub fd: u32,
+    /// Não mantém o arquivo aberto.
+    pub open: Weak<Open>,
+    pub wanted: u32,
+    pub data: u64,
+    /// Último acontecimento relatado.
+    pub seen: Option<(u32, u64)>,
+}
+
 pub enum Kind {
     Console,
     Null,
@@ -188,6 +228,10 @@ pub enum Kind {
     Random,
     File(FileId),
     Directory(FileId),
+    /// `eventfd` ou `timerfd`.
+    Counter(Locked<Counter>),
+    /// `epoll`: os arquivos que ele acompanha.
+    Watch(Locked<Vec<Watch>>),
     /// Um cano com nome pode trocar de par ao atender outro programa.
     Pipe(Locked<Ends>),
 }

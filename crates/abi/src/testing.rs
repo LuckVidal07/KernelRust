@@ -203,6 +203,9 @@ impl Services for Fake {
     fn console_size(&self) -> (u16, u16) {
         (25, 80)
     }
+    fn ram(&self) -> (u64, u64) {
+        (1 << 30, 1 << 29)
+    }
     fn uptime_ns(&self) -> u64 {
         self.now
     }

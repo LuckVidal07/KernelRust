@@ -1,6 +1,8 @@
 //! Tarefas de construção: `cargo xtask <imagem|rodar|testar>`. Com `vulkan` depois de
 //! `rodar` ou `testar`, a máquina virtual oferece Vulkan (só em Linux).
 
+mod bibliotecas;
+
 use std::env;
 use std::error::Error;
 use std::fs::{self as files, File};
@@ -70,8 +72,19 @@ fn main() -> Res<()> {
     }
 }
 
-/// Compila tudo e devolve os arquivos do disco, com seus caminhos.
-fn build() -> Res<Vec<(String, Vec<u8>)>> {
+/// O que vai em cada partição: caminhos e conteúdos.
+struct Contents {
+    boot: Vec<(String, Vec<u8>)>,
+    data: Vec<(String, Vec<u8>)>,
+}
+
+/// Compila tudo e reúne os arquivos do disco.
+fn build() -> Res<Contents> {
+    // Sem elas o sistema funciona, mas só com programas Linux estáticos.
+    let libraries = bibliotecas::files().unwrap_or_else(|e| {
+        println!("AVISO: o disco vai sem as bibliotecas do Linux, e programas dinâmicos não vão abrir: {e}");
+        vec![]
+    });
     for (package, target) in [("loader", UEFI), ("kernel", BARE), ("programas", LINUX)] {
         let ok = Command::new(env::var("CARGO").unwrap_or("cargo".into()))
             .args(["build", "--release", "-p", package, "--target", target])
@@ -98,6 +111,24 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
         return Err("falha ao compilar a camada Windows".into());
     }
 
+    let dynamic = format!("target/dinamicos/{LINUX}/release/dinamico");
+    if !libraries.is_empty() {
+        let libs = bibliotecas::EXTRACTED;
+        let flags = format!(
+            "-Clinker=rust-lld -Clinker-flavor=ld.lld -Clink-self-contained=no -Ctarget-feature=-crt-static \
+             -Cstrip=symbols -Clink-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2 -Clink-arg={libs}/libc.so.6"
+        );
+        let ok = Command::new(env::var("CARGO").unwrap_or("cargo".into()))
+            .args(["build", "--release", "--target", LINUX, "--target-dir", "target/dinamicos"])
+            .args(["-p", "programas-dinamicos"])
+            .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS", flags)
+            .status()?
+            .success();
+        if !ok {
+            return Err("falha ao compilar programas-dinamicos".into());
+        }
+    }
+
     let mut files = vec![
         ("EFI/BOOT/BOOTX64.EFI".into(), files::read(format!("target/{UEFI}/release/loader.efi"))?),
         ("fusao/kernel.elf".into(), files::read(format!("target/{BARE}/release/kernel"))?),
@@ -114,6 +145,9 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
         let name = source?.path().with_extension("exe").file_name().unwrap().to_string_lossy().into_owned();
         files.push((format!("fusao/programas/{name}"), files::read(format!("{windows}/{name}"))?));
     }
+    if !libraries.is_empty() {
+        files.push(("fusao/programas/dinamico".into(), files::read(dynamic)?));
+    }
     // Programas adicionais, à escolha de quem compila.
     if let Ok(extra) = files::read_dir("extras") {
         for f in extra {
@@ -122,7 +156,7 @@ fn build() -> Res<Vec<(String, Vec<u8>)>> {
         }
     }
     files.sort();
-    Ok(files)
+    Ok(Contents { boot: files, data: libraries })
 }
 
 fn image() -> Res<()> {
@@ -231,7 +265,7 @@ const README: &str = "Este é o disco de dados do Fusao.\n\n\
     Programas de Linux o veem como / e programas de Windows como C:\\.\n\
     Esta partição é FAT32 comum: Windows e Linux também conseguem abri-la.\n";
 
-fn write_data(disk: File) -> Res<()> {
+fn write_data(disk: File, libraries: &[(String, Vec<u8>)]) -> Res<()> {
     let error = |e: FsError| format!("partição de dados: {e:?}");
     let (mut part, first) = data_partition(Image(disk))?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
@@ -242,9 +276,18 @@ fn write_data(disk: File) -> Res<()> {
         v.create_dir(dir).map_err(error)?;
     }
     let new = OpenOptions { create: true, exclusive: true, truncate: false, write: true };
-    let id = v.open("/documentos/leia-me.txt", new).map_err(error)?;
-    v.write_at(id, 0, README.as_bytes()).map_err(error)?;
-    v.close(id);
+    let readme = ("/documentos/leia-me.txt", README.as_bytes());
+    for (path, data) in libraries.iter().map(|(p, d)| (p.as_str(), &d[..])).chain([readme]) {
+        for (i, _) in path.match_indices('/').skip(1) {
+            match v.create_dir(&path[..i]) {
+                Ok(()) | Err(FsError::Exists) => {}
+                Err(e) => return Err(error(e).into()),
+            }
+        }
+        let id = v.open(path, new).map_err(error)?;
+        v.write_at(id, 0, data).map_err(error)?;
+        v.close(id);
+    }
     v.sync().map_err(error)?;
     Ok(())
 }
@@ -279,7 +322,7 @@ fn check_disk(path: &Path, before: &[u8]) -> Res<()> {
 const TABLE_COPY: usize = 33 * SECTOR as usize;
 
 /// Disco GPT com a partição de boot (sistema EFI) e a de dados.
-fn write_disk(path: &Path, files: &[(String, Vec<u8>)], cmdline: &str) -> Res<()> {
+fn write_disk(path: &Path, contents: &Contents, cmdline: &str) -> Res<()> {
     let mut disk = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
     disk.set_len(DISK_SIZE)?;
     let sectors = u32::try_from(DISK_SIZE / SECTOR - 1)?;
@@ -298,7 +341,7 @@ fn write_disk(path: &Path, files: &[(String, Vec<u8>)], cmdline: &str) -> Res<()
         (p.bytes_start(SECTOR_SIZE)?, p.bytes_len(SECTOR_SIZE)?)
     };
     let disk = table.write()?;
-    write_data(disk.try_clone()?)?;
+    write_data(disk.try_clone()?, &contents.data)?;
 
     let mut part = Partition { disk, start, len, pos: 0 };
     fatfs::format_volume(&mut part, fatfs::FormatVolumeOptions::new().volume_label(*b"FUSAO      "))?;
@@ -311,7 +354,7 @@ fn write_disk(path: &Path, files: &[(String, Vec<u8>)], cmdline: &str) -> Res<()
         dir.create_dir("fusao")?;
         dir.create_dir("fusao/programas")?;
         dir.create_dir("fusao/sistema")?;
-        for (name, data) in files {
+        for (name, data) in &contents.boot {
             dir.create_file(name)?.write_all(data)?;
         }
         dir.create_file("fusao/cmdline.txt")?.write_all(cmdline.as_bytes())?;
