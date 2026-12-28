@@ -12,6 +12,7 @@ mod gpu;
 mod mm;
 mod panic;
 mod process;
+mod sandbox;
 mod selftest;
 mod shell;
 mod sync;

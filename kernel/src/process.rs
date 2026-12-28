@@ -9,8 +9,10 @@
 use crate::arch::{cpu, input, timer, trap};
 use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
+use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
 use crate::{console, disk, log, mm, tty};
+use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, Memory, Outcome, Personality,
@@ -58,6 +60,8 @@ struct User {
 struct Shared {
     life: Arc<Life>,
     name: Lock<String>,
+    /// `None` só para as ferramentas do console.
+    sandbox: Option<Arc<Sandbox>>,
     user: Mutex<User>,
 }
 
@@ -73,6 +77,8 @@ struct Record {
 /// Threads por processo e total de processos, para conter o uso de memória do kernel.
 const MAX_THREADS: usize = 512;
 const MAX_PROCESSES: usize = 128;
+/// Processos de uma mesma sandbox, para que sobrem para os outros programas.
+const MAX_PER_SANDBOX: usize = 64;
 
 /// Código de um programa de cada sistema encerrado por Ctrl+C ou de fora.
 const INTERRUPTED: i32 = 130;
@@ -143,6 +149,11 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    /// Não cabe mais um processo, no total ou na sandbox `number`?
+    fn full(&self, number: u32) -> bool {
+        let same = self.processes.iter().filter(|r| r.life.sandbox == number).count();
+        self.processes.len() >= MAX_PROCESSES || number != 0 && same >= MAX_PER_SANDBOX
+    }
     fn record(&mut self, pid: u32) -> Option<&mut Record> {
         self.processes.iter_mut().find(|r| r.life.pid == pid)
     }
@@ -278,15 +289,15 @@ pub fn stopping() -> bool {
     current(|t| t.killed)
 }
 
-/// O processo atual pode usar a placa de vídeo? A resposta passa a ser a da sandbox quando
-/// ela existir; por enquanto, só o autoteste a permite.
-fn allows_video() -> bool {
-    process().life.video.load(Ordering::Relaxed)
-}
-
 /// Processo da thread atual.
 fn process() -> Arc<Shared> {
     current(|t| t.process.clone()).expect("a tarefa 0 não é um programa")
+}
+
+/// O processo atual pode usar a placa de vídeo? Decidido quando ele nasceu; o que um
+/// programa inicia tem as mesmas permissões que ele.
+fn allows_video() -> bool {
+    process().sandbox.as_ref().is_none_or(|s| s.video)
 }
 
 /// Encerra o processo atual, com todas as threads. As outras param assim que saírem do
@@ -330,7 +341,7 @@ fn exit_thread(code: i32) -> ! {
 fn end_process() {
     let process = process();
     // Pode esperar o disco.
-    process.user.lock().process.finish(&mut Ending(disk::Shared));
+    process.user.lock().process.finish(&mut Ending(sandbox::view(process.sandbox.as_ref())));
     let mut s = SCHEDULER.lock();
     let pid = process.life.pid;
     let Some(i) = s.processes.iter().position(|r| r.life.pid == pid) else { return };
@@ -496,25 +507,34 @@ pub fn words(line: &str) -> Vec<String> {
     out
 }
 
-/// Executa uma linha como `ola um dois`, a pedido do console. O programa é procurado no
-/// disco de boot e depois, a partir de `cwd`, no disco de dados. `.exe` pode ser omitido.
-pub fn spawn(line: &str, cwd: &str) -> Result<Arc<Life>, LaunchError> {
+/// Caminho de um programa pelo nome digitado: no disco de boot e depois, a partir de `cwd`,
+/// no disco de dados. `.exe` pode ser omitido.
+pub fn locate(name: &str, cwd: &str) -> String {
+    let find = |name: &str| programs().find(|p| p.0.eq_ignore_ascii_case(name));
+    let path = resolve(cwd, name);
+    let mut found = find(name).ok_or(path);
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    if let Err(path) = &mut found
+        && !last.contains('.')
+        && Files::stat(&mut disk::Shared, path).is_err()
+    {
+        path.push_str(".exe");
+        if let Some(p) = find(&(String::from(name) + ".exe")) {
+            found = Ok(p);
+        }
+    }
+    found.map_or_else(|path| path, |(name, image)| disk::boot_path(name, image))
+}
+
+/// Executa uma linha como `ola um dois`, a pedido do console.
+pub fn spawn(line: &str, cwd: &str, rules: &Rules) -> Result<Arc<Life>, LaunchError> {
     let mut args = words(line);
     let name = args.first_mut().filter(|n| !n.is_empty()).ok_or(LaunchError::NotFound)?;
-    let find = |name: &str| programs().find(|p| p.0.eq_ignore_ascii_case(name));
-    let mut found = find(name);
-    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    if found.is_none() && !last.contains('.') && Files::stat(&mut disk::Shared, &resolve(cwd, name)).is_err() {
-        name.push_str(".exe");
-        found = find(name);
+    let boot = programs().any(|p| p.0.eq_ignore_ascii_case(name));
+    let program = locate(name, cwd);
+    if !boot {
+        name.clone_from(&program);
     }
-    let program = match found {
-        Some((name, image)) => disk::boot_path(name, image),
-        None => {
-            *name = resolve(cwd, name);
-            name.clone()
-        }
-    };
     let console = Open::device(Kind::Console, true, true);
     let mut launch = Launch {
         program,
@@ -528,7 +548,7 @@ pub fn spawn(line: &str, cwd: &str) -> Result<Arc<Life>, LaunchError> {
         suspended: false,
     };
     // As cópias do console que sobrarem não têm o que fechar.
-    start(&mut launch, None)
+    start(&mut launch, None, None, rules)
 }
 
 /// Programa carregado e ainda fora de qualquer processo.
@@ -540,8 +560,10 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn new(launch: &mut Launch) -> Result<Self, LaunchError> {
-        let mut image = disk::image(&launch.program, MAX_IMAGE)?;
+    /// Lê tudo como a sandbox do programa novo mostra.
+    fn new(launch: &mut Launch, sandbox: Option<&Arc<Sandbox>>) -> Result<Self, LaunchError> {
+        let mut files = sandbox::view(sandbox);
+        let mut image = disk::image(&mut files, &launch.program, MAX_IMAGE)?;
         // Um roteiro: o interpretador recebe o caminho dele como argumento.
         for _ in 0..4 {
             if !image.starts_with(b"#!") {
@@ -557,7 +579,7 @@ impl Prepared {
             let option = (!option.is_empty()).then(|| option.to_vec());
             let front = [Some(interpreter.into_bytes()), option, Some(script.into_bytes())];
             launch.args.splice(..launch.args.len().min(1), front.into_iter().flatten());
-            image = disk::image(&launch.program, MAX_IMAGE)?;
+            image = disk::image(&mut files, &launch.program, MAX_IMAGE)?;
         }
         let (personality, _) = abi::identify(&image).ok_or(LaunchError::Format)?;
         let subsystem = SUBSYSTEMS.iter().find(|s| s.personality() == personality).ok_or(LaunchError::Format)?;
@@ -573,8 +595,8 @@ impl Prepared {
     }
 
     /// Desiste dele. Seus arquivos já estavam abertos.
-    fn discard(mut self) {
-        self.program.process.finish(&mut Ending(disk::Shared));
+    fn discard(mut self, sandbox: Option<&Arc<Sandbox>>) {
+        self.program.process.finish(&mut Ending(sandbox::view(sandbox)));
     }
 }
 
@@ -582,33 +604,48 @@ impl Prepared {
 fn add_process(
     personality: Personality,
     parent: Option<&Life>,
+    sandbox: u32,
     task: impl FnOnce(Arc<Life>) -> Box<Task>,
 ) -> Option<Arc<Life>> {
     let mut s = SCHEDULER.lock();
-    if s.processes.len() >= MAX_PROCESSES {
+    if s.full(sandbox) {
         return None;
     }
     s.last_id += 1;
-    let life = Life::new(s.last_id, parent);
+    let life = Life::new(s.last_id, sandbox, parent);
     s.processes.push(Record { life: life.clone(), personality, threads: 1, code: None });
     s.tasks.push(task(life.clone()));
     Some(life)
 }
 
-fn processes_full() -> bool {
-    SCHEDULER.lock().processes.len() >= MAX_PROCESSES
+/// Número da sandbox; zero fora delas.
+fn number(sandbox: Option<&Arc<Sandbox>>) -> u32 {
+    sandbox.map_or(0, |s| s.number)
 }
 
-fn start(launch: &mut Launch, parent: Option<&Life>) -> Result<Arc<Life>, LaunchError> {
-    if processes_full() {
+/// Inicia um programa. `inherited` é a sandbox de quem pede: se houver, o programa novo
+/// fica nela. Sem ela, recebe a sua, com as permissões de `rules`.
+fn start(
+    launch: &mut Launch,
+    parent: Option<&Life>,
+    inherited: Option<Arc<Sandbox>>,
+    rules: &Rules,
+) -> Result<Arc<Life>, LaunchError> {
+    let sandbox = match inherited {
+        None if sandbox::is_tool(&launch.program) => None,
+        None => Some(Sandbox::new(&launch.program, rules)),
+        s => s,
+    };
+    let number = number(sandbox.as_ref());
+    if SCHEDULER.lock().full(number) {
         return Err(LaunchError::Limit);
     }
     let stack = KernelStack::new().ok_or(LaunchError::NoMemory)?;
-    let prepared = Prepared::new(launch)?;
+    let prepared = Prepared::new(launch, sandbox.as_ref())?;
     // Outros podem ter nascido durante a leitura do disco. Daqui em diante, ninguém cede
     // a vez.
-    if processes_full() {
-        prepared.discard();
+    if SCHEDULER.lock().full(number) {
+        prepared.discard(sandbox.as_ref());
         return Err(LaunchError::Limit);
     }
     // SAFETY: pilha recém-criada.
@@ -616,10 +653,11 @@ fn start(launch: &mut Launch, parent: Option<&Life>) -> Result<Arc<Life>, Launch
     let Prepared { name, personality, space, program } = prepared;
     let root = space.root();
     let suspended = launch.suspended;
-    let life = add_process(personality, parent, |life| {
+    let life = add_process(personality, parent, number, |life| {
         life.independent.store(true, Ordering::Relaxed);
         let user = Mutex::new(User { space: Arc::new(Mutex::new(space)), process: program.process });
-        let mut task = Task::new(life.pid, rsp, root, Arc::new(Shared { life, name: Lock::new(name), user }), stack);
+        let mut task =
+            Task::new(life.pid, rsp, root, Arc::new(Shared { life, name: Lock::new(name), sandbox, user }), stack);
         task.gs_base = program.gs_base;
         if suspended {
             task.state = State::Waiting { until: None, input: false, seen: None };
@@ -640,16 +678,17 @@ fn fork(
     let (fs, gs_base) = current(|t| (t.fs_base, t.gs_base));
     let fs_base = how.tls.unwrap_or(fs);
     let stack = how.stack.unwrap_or(caller.syscall_regs().rsp);
-    if processes_full() || fs_base >= USER_TOP || stack >= USER_TOP {
+    let me = self::process();
+    let number = number(me.sandbox.as_ref());
+    if SCHEDULER.lock().full(number) || fs_base >= USER_TOP || stack >= USER_TOP {
         return None;
     }
     let kernel_stack = KernelStack::new()?;
     let mut copy = if how.share { None } else { Some(space.duplicate()?) };
-    let me = self::process();
     let name = Lock::new(me.name.lock().clone());
     // SAFETY: pilha recém-criada.
     let rsp = unsafe { trap::prepare_stack(kernel_stack.top(), caller.fork(stack)) };
-    add_process(Personality::Linux, Some(&me.life), |life| {
+    add_process(Personality::Linux, Some(&me.life), number, |life| {
         if let Some(at) = how.number_at {
             // Como no Linux, um endereço inválido é ignorado.
             let _ = copy.as_mut().unwrap_or(space).write(at, &life.pid.to_le_bytes());
@@ -657,7 +696,8 @@ fn fork(
         let root = copy.as_ref().unwrap_or(space).root();
         let space = copy.map_or_else(|| shared.clone(), |c| Arc::new(Mutex::new(c)));
         let pid = life.pid;
-        let shared = Arc::new(Shared { life, name, user: Mutex::new(User { space, process }) });
+        let shared =
+            Arc::new(Shared { life, name, sandbox: me.sandbox.clone(), user: Mutex::new(User { space, process }) });
         let mut task = Task::new(pid, rsp, root, shared, kernel_stack);
         task.fpu.save();
         (task.fs_base, task.gs_base) = (fs_base, gs_base);
@@ -687,7 +727,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
             Some(false) => block(None, false, Some(seen)),
             // Encerrado, ou outra thread chegou primeiro.
             None => {
-                prepared.discard();
+                prepared.discard(me.sandbox.as_ref());
                 drop(me);
                 exit_if_stopped();
                 unreachable!("a thread deveria ter parado");
@@ -699,7 +739,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
     let root = space.root();
     let old = {
         let mut user = me.user.lock();
-        user.process.finish(&mut Ending(disk::Shared));
+        user.process.finish(&mut Ending(sandbox::view(me.sandbox.as_ref())));
         core::mem::replace(&mut *user, User { space: Arc::new(Mutex::new(space)), process: program.process })
     };
     *me.name.lock() = name;
@@ -853,10 +893,11 @@ fn with_layer<R>(
     caller: &mut trap::Frame,
     f: impl FnOnce(&mut dyn Process, &mut Sys) -> R,
 ) -> (R, Leftover) {
+    let files = sandbox::view(process.sandbox.as_ref());
     let mut user = process.user.lock();
     let User { space, process } = &mut *user;
     let mut locked = space.lock();
-    let mut sys = Sys { shared: space, space: &mut locked, files: disk::Shared, caller, after: Leftover::default() };
+    let mut sys = Sys { shared: space, space: &mut locked, files, caller, after: Leftover::default() };
     let result = f(&mut **process, &mut sys);
     (result, sys.after)
 }
@@ -925,7 +966,7 @@ impl Host for Sys<'_> {
 struct Sys<'a> {
     shared: &'a Arc<Mutex<AddressSpace>>,
     space: &'a mut AddressSpace,
-    files: disk::Shared,
+    files: sandbox::Disk,
     caller: &'a mut trap::Frame,
     after: Leftover,
 }
@@ -950,7 +991,7 @@ impl Common for Sys<'_> {
 }
 
 /// O que resta a um processo que está terminando.
-struct Ending(disk::Shared);
+struct Ending(sandbox::Disk);
 
 impl Common for Ending {
     fn files(&mut self) -> &mut dyn Files {
@@ -999,16 +1040,21 @@ impl Services for Sys<'_> {
         process().life.clone()
     }
     fn lives(&self) -> Vec<Arc<Life>> {
-        SCHEDULER.lock().processes.iter().map(|r| r.life.clone()).collect()
+        // Uma sandbox não vê os processos das outras nem os do console.
+        let me = process();
+        let own = |r: &&Record| me.sandbox.as_ref().is_none_or(|s| s.number == r.life.sandbox);
+        SCHEDULER.lock().processes.iter().filter(own).map(|r| r.life.clone()).collect()
     }
     fn signal(&mut self, life: &Life, signal: u32) {
         SCHEDULER.lock().signal(life.pid, signal);
     }
     fn launch(&mut self, launch: &mut Launch) -> Result<Arc<Life>, LaunchError> {
-        start(launch, Some(&self.life()))
+        let me = process();
+        let rules = if me.sandbox.is_none() { sandbox::rules() } else { Rules::default() };
+        start(launch, Some(&me.life), me.sandbox.clone(), &rules)
     }
     fn replace(&mut self, launch: &mut Launch) -> Result<(), LaunchError> {
-        self.after.prepared = Some(Box::new(Prepared::new(launch)?));
+        self.after.prepared = Some(Box::new(Prepared::new(launch, process().sandbox.as_ref())?));
         Ok(())
     }
     fn fork(&mut self, process: Box<dyn Process>, how: &Fork) -> Option<Arc<Life>> {

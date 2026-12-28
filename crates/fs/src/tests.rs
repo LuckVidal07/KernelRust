@@ -11,11 +11,11 @@ fn volume() -> Volume<RamDisk> {
     v
 }
 
-const NEW: OpenOptions = OpenOptions { create: true, exclusive: true, truncate: false };
-const OLD: OpenOptions = OpenOptions { create: false, exclusive: false, truncate: false };
+const NEW: OpenOptions = OpenOptions { create: true, exclusive: true, truncate: false, write: true };
+const OLD: OpenOptions = OpenOptions { create: false, exclusive: false, truncate: false, write: true };
 
 fn put(v: &mut Volume<RamDisk>, p: &str, data: &[u8]) {
-    let id = v.open(p, OpenOptions { create: true, exclusive: false, truncate: true }).unwrap();
+    let id = v.open(p, OpenOptions { create: true, exclusive: false, truncate: true, write: true }).unwrap();
     v.write_at(id, 0, data).unwrap();
     v.close(id);
 }

@@ -62,7 +62,7 @@ const SLOT_FLUSH: usize = 1;
 const SLOT_COMMAND: usize = 2;
 const FIRST_CLIENT: usize = 3;
 // Um envio que não começa no início de uma página ocupa uma a mais.
-const _: () = assert!(MAX_SUBMIT / PAGE as usize + 1 <= CLIENT_PIECES);
+const _: () = assert!(MAX_SUBMIT / (PAGE as usize) < CLIENT_PIECES);
 
 /// Parte da memória do hospedeiro que o kernel usa.
 const MAX_WINDOW: u64 = 1 << 30;

@@ -53,7 +53,7 @@ fn boot(path: &str) -> Option<(u32, &'static [u8])> {
     let i = process::programs().position(|p| p.0.eq_ignore_ascii_case(name))?;
     let (_, image) = process::programs().nth(i)?;
     let home = boot_path("", image);
-    (folder.is_empty() || home.trim_end_matches('/').eq_ignore_ascii_case(folder)).then_some((i as u32, image))
+    home.trim_end_matches('/').eq_ignore_ascii_case(folder).then_some((i as u32, image))
 }
 
 fn boot_image(id: FileId) -> Option<&'static [u8]> {
@@ -173,14 +173,21 @@ impl Files for Shared {
     }
 }
 
+/// Este caminho leva a um programa do disco de boot, e não a um arquivo do volume?
+pub fn from_boot(path: &str) -> bool {
+    boot(path).is_some() && with(|v| v.stat(path)).is_err_and(missing)
+}
+
 /// Conteúdo de um programa, sem copiá-lo se for do disco de boot.
-pub fn image(path: &str, max: u64) -> Result<Cow<'static, [u8]>, LaunchError> {
-    if let Some((_, image)) = boot(path)
-        && with(|v| v.stat(path)).is_err_and(missing)
-    {
-        return Ok(Cow::Borrowed(image));
+pub fn image(files: &mut impl Files, path: &str, max: u64) -> Result<Cow<'static, [u8]>, LaunchError> {
+    if let Ok(id) = files.open(path, OpenOptions::default()) {
+        let found = boot_image(id);
+        files.close(id);
+        if let Some(image) = found {
+            return Ok(Cow::Borrowed(image));
+        }
     }
-    read_file(path, max).map(Cow::Owned).map_err(|e| match e {
+    read_file(files, path, max).map(Cow::Owned).map_err(|e| match e {
         FsError::TooLarge => LaunchError::NoMemory,
         FsError::Io | FsError::Corrupt => LaunchError::Disk,
         FsError::IsDirectory => LaunchError::Format,
@@ -189,10 +196,10 @@ pub fn image(path: &str, max: u64) -> Result<Cow<'static, [u8]>, LaunchError> {
 }
 
 /// Lê um arquivo inteiro, de até `max` bytes.
-pub fn read_file(path: &str, max: u64) -> Res<Vec<u8>> {
-    let id = Shared.open(path, OpenOptions::default())?;
+pub fn read_file(files: &mut impl Files, path: &str, max: u64) -> Res<Vec<u8>> {
+    let id = files.open(path, OpenOptions::default())?;
     let result = (|| {
-        let info = Shared.info(id)?;
+        let info = files.info(id)?;
         if info.directory {
             return Err(FsError::IsDirectory);
         }
@@ -201,16 +208,16 @@ pub fn read_file(path: &str, max: u64) -> Res<Vec<u8>> {
             return Err(FsError::TooLarge);
         }
         data.resize(info.size as usize, 0);
-        let n = Shared.read_at(id, 0, &mut data)?;
+        let n = files.read_at(id, 0, &mut data)?;
         data.truncate(n);
         Ok(data)
     })();
-    Shared.close(id);
+    files.close(id);
     result
 }
 
 pub fn write_file(path: &str, data: &[u8]) -> Res<()> {
-    let id = Shared.open(path, OpenOptions { create: true, exclusive: false, truncate: true })?;
+    let id = Shared.open(path, OpenOptions { create: true, exclusive: false, truncate: true, write: true })?;
     let result = Shared.write_at(id, 0, data);
     Shared.close(id);
     result

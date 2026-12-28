@@ -40,6 +40,7 @@ impl From<FsError> for Errno {
             FsError::NoSpace => Nospc,
             FsError::InvalidName => Inval,
             FsError::Busy => Busy,
+            FsError::Denied => Acces,
             FsError::TooLarge => Fbig,
             FsError::Io | FsError::Corrupt => Io,
         }
@@ -369,7 +370,12 @@ impl Table {
         if want_dir && !files.stat(&path)?.directory {
             return Err(Notdir);
         }
-        let options = OpenOptions { create, exclusive: flags & O_EXCL != 0, truncate: flags & O_TRUNC != 0 };
+        let options = OpenOptions {
+            create,
+            exclusive: flags & O_EXCL != 0,
+            truncate: flags & O_TRUNC != 0,
+            write: flags & 3 != 0,
+        };
         let id = files.open(&path, options)?;
         let result = files.info(id).map_err(Errno::from).and_then(|info| match info.directory {
             true if flags & 3 != 0 || create => Err(Isdir),
@@ -457,7 +463,7 @@ impl Table {
     pub fn truncate(&mut self, addr: u64, len: u64, sys: &mut dyn Services) -> Res {
         let path = self.path(AT_FDCWD as u64, addr, sys)?;
         let files = sys.files();
-        let id = files.open(&path, OpenOptions::default())?;
+        let id = files.open(&path, OpenOptions { write: true, ..OpenOptions::default() })?;
         let result = files.set_len(id, len);
         files.close(id);
         result?;

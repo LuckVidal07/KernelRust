@@ -8,7 +8,7 @@ use crate::handles::{Item, drop_item};
 use crate::io::FILE_CHUNK;
 use crate::syscall::{Args, EPOCH_1601, NtProcess, Res, code, finish_io, read_u64};
 use crate::world::Object;
-use abi::fs::{DirEntry, FsError, Info, OpenOptions, path};
+use abi::fs::{DirEntry, FileId, FsError, Info, OpenOptions, path};
 use abi::io::{Kind, Open, Position};
 use abi::{Outcome, Services};
 use alloc::string::String;
@@ -41,6 +41,7 @@ pub fn status_of(e: FsError) -> u32 {
         FsError::NoSpace => status::DISK_FULL,
         FsError::InvalidName => status::OBJECT_NAME_INVALID,
         FsError::Busy => status::SHARING_VIOLATION,
+        FsError::Denied => status::ACCESS_DENIED,
         FsError::TooLarge => status::FILE_TOO_LARGE,
         FsError::Io => status::IO_DEVICE_ERROR,
         FsError::Corrupt => status::DISK_CORRUPT_ERROR,
@@ -178,7 +179,7 @@ impl NtProcess {
         let inherit = read_u64(sys.memory(), at.wrapping_add(24))? as u32 & ntabi::OBJ_INHERIT != 0;
         let name = if name == 0 { String::new() } else { unicode(name, sys)? };
         let name = name.strip_prefix("Local\\").or(name.strip_prefix("Global\\")).unwrap_or(&name);
-        Ok(((!name.is_empty()).then(|| String::from(name)), inherit))
+        Ok(((!name.is_empty()).then(|| own_name(name, sys)), inherit))
     }
 
     /// Interpreta OBJECT_ATTRIBUTES.
@@ -186,10 +187,10 @@ impl NtProcess {
         let root = read_u64(sys.memory(), at.wrapping_add(8))?;
         let name = read_u64(sys.memory(), at.wrapping_add(16))?;
         let name = if name == 0 { String::new() } else { unicode(name, sys)? };
-        self.target_name(root, &name)
+        self.target_name(root, &name, sys)
     }
 
-    fn target_name(&mut self, root: u64, name: &str) -> Result<Target, u32> {
+    fn target_name(&mut self, root: u64, name: &str, sys: &dyn Services) -> Result<Target, u32> {
         if name.contains('\0') {
             return Err(status::OBJECT_NAME_INVALID);
         }
@@ -198,7 +199,7 @@ impl NtProcess {
             let o = self.file(root)?;
             // Relativo à pasta dos canos, ou à ponta do servidor de um deles.
             if matches!(o.kind, Kind::Null) && o.at.with(|p| p.path == PIPES) {
-                return Ok(Target::Pipe(name.to_lowercase()));
+                return Ok(Target::Pipe(own_name(&name.to_lowercase(), sys)));
             }
             if matches!(o.kind, Kind::Pipe(_)) && name.is_empty() {
                 return self.pipe_name(&o).map(Target::Pipe).ok_or(status::OBJECT_NAME_NOT_FOUND);
@@ -231,7 +232,11 @@ impl NtProcess {
             if let Some((folder, name)) = device.split_once('\\')
                 && folder.eq_ignore_ascii_case("pipe")
             {
-                return Ok(if name.is_empty() { Target::Pipes } else { Target::Pipe(name.to_lowercase()) });
+                return Ok(if name.is_empty() {
+                    Target::Pipes
+                } else {
+                    Target::Pipe(own_name(&name.to_lowercase(), sys))
+                });
             }
             let (drive, rest) = device.split_at_checked(2).ok_or(status::OBJECT_PATH_NOT_FOUND)?;
             if !drive.eq_ignore_ascii_case("c:") {
@@ -328,10 +333,21 @@ impl NtProcess {
         if folder && found.is_none() {
             files.create_dir(&path).map_err(status_of)?;
         }
-        let id = files
-            .open(&path, OpenOptions { create: create && !folder, exclusive: exclusive && !folder, truncate })
-            .map_err(status_of)?;
         let directory = folder || found.is_some_and(|i| i.directory);
+        if at.delete && found.is_some() {
+            files.can_change(&path).map_err(status_of)?;
+        }
+        let id = files
+            .open(
+                &path,
+                OpenOptions {
+                    create: create && !folder,
+                    exclusive: exclusive && !folder,
+                    truncate,
+                    write: writes && !directory,
+                },
+            )
+            .map_err(status_of)?;
         let kind = if directory { Kind::Directory(id) } else { Kind::File(id) };
         let open = Open::new(kind, reads, writes, Position { path, ..at });
         let h = self.table.with(|t| t.insert(Item::File(open), inherit));
@@ -503,11 +519,12 @@ impl NtProcess {
                     let dir = path::split(&from).map_or("/", |p| p.0);
                     path::join(dir, &name.replace('\\', "/"))
                 } else {
-                    match self.target_name(word(8), &name)? {
+                    match self.target_name(word(8), &name, sys)? {
                         Target::Path(p, _) => p,
                         _ => return Err(status::OBJECT_NAME_INVALID),
                     }
                 };
+                self.owns(id, &from, sys)?;
                 sys.files().rename(&from, &to, replace).map_err(|e| match e {
                     FsError::NotFound | FsError::NotDirectory => status::OBJECT_PATH_NOT_FOUND,
                     FsError::IsDirectory => status::ACCESS_DENIED,
@@ -524,6 +541,10 @@ impl NtProcess {
                     if sys.files().next_entry(id, &mut 0).map_err(status_of)?.is_some() {
                         return Err(status::DIRECTORY_NOT_EMPTY);
                     }
+                }
+                if delete {
+                    let path = open.at.with(|p| p.path.clone());
+                    self.owns(id, &path, sys)?;
                 }
                 open.at.with(|p| p.delete = delete);
             }
@@ -543,6 +564,18 @@ impl NtProcess {
             _ => return Err(status::INVALID_INFO_CLASS),
         }
         finish_io(a.0.rdx, 0, sys)
+    }
+
+    /// O programa pode apagar o arquivo `id`, ou mudar seu nome, pelo caminho com que ele
+    /// foi aberto? Um handle herdado de outra sandbox tem um caminho que não vale aqui.
+    fn owns(&self, id: FileId, path: &str, sys: &mut dyn Services) -> Res {
+        let files = sys.files();
+        files.can_change(path).map_err(|e| match e {
+            FsError::NotFound | FsError::NotDirectory => status::ACCESS_DENIED,
+            e => status_of(e),
+        })?;
+        let same = files.info(id).is_ok_and(|a| files.stat(path).is_ok_and(|b| a.id == b.id));
+        if same { Ok(()) } else { Err(status::ACCESS_DENIED) }
     }
 
     pub fn list(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
@@ -670,6 +703,12 @@ impl NtProcess {
         sys.memory().write(a.0.r8, &b).map_err(code)?;
         finish_io(a.0.rdx, b.len() as u32, sys)
     }
+}
+
+/// Nome de um objeto ou cano dentro da sandbox: programas de sandboxes diferentes não veem
+/// os objetos uns dos outros. Um nome dado por um programa nunca contém o zero.
+fn own_name(name: &str, sys: &dyn Services) -> String {
+    if name.is_empty() { String::new() } else { alloc::format!("\0{}\0{name}", sys.life().sandbox) }
 }
 
 /// Tamanho do nome em bytes e o nome.

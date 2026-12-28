@@ -312,7 +312,9 @@ extern "system" fn mainCRTStartup() -> u32 {
         println!("uso: video.exe <negado|desenhar|alvo|invadir|limites|travar>");
         return 2;
     };
-    if result != Ok(true) {
+    if result == Err(Erro::Kernel(status::ACCESS_DENIED)) {
+        println!("Sem permissão. No console: permitir video.exe usar video");
+    } else if result != Ok(true) {
         println!("         video.exe {}: {result:?}", Wide(a));
     }
     u32::from(result != Ok(true))

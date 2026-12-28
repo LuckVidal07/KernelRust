@@ -104,7 +104,11 @@ fn muitos() -> Res {
 
 /// Programas de Windows, com um cano para dentro e outro para fora.
 fn de_windows() -> Res {
-    let mut filho = Command::new("/processos.exe").arg("eco").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut filho = Command::new("/windows/system32/processos.exe")
+        .arg("eco")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
     filho.stdin.take().unwrap().write_all(b"de um sistema para o outro")?;
     let saida = filho.wait_with_output()?;
     let cmd =
@@ -129,7 +133,7 @@ fn main() {
         Some("sair") => std::process::exit(a[2].parse().unwrap()),
         Some("dormir") => std::thread::sleep(std::time::Duration::from_secs(60)),
         // Vira outro programa, no mesmo processo.
-        Some("trocar") => panic!("{}", Command::new("/processos").args(["sair", "0"]).exec()),
+        Some("trocar") => panic!("{}", Command::new("/bin/processos").args(["sair", "0"]).exec()),
         _ => {}
     }
     let testes: [(&str, fn() -> Res); 7] = [

@@ -18,7 +18,8 @@ const PIE_BASE: u64 = 0x5555_0000_0000;
 /// Páginas sorteadas para cada região (28 bits de deslocamento em bytes).
 const SHUFFLE_PAGES: u64 = 1 << 16;
 
-const ENV: &[&str] = &["PATH=/", "HOME=/", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.UTF-8"];
+const ENV: &[&str] =
+    &["PATH=/bin:/windows/system32", "HOME=/users/usuario", "TMPDIR=/tmp", "TERM=dumb", "LANG=C.UTF-8"];
 
 pub fn load(
     image: &[u8],

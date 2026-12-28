@@ -22,7 +22,7 @@ DirectX 12 para Vulkan continua existindo.
 | | Etapa | Como se confere |
 |---|---|---|
 | 1 | **Pronta.** Driver virtio-gpu: console na placa, contexto Venus, memória compartilhada, sombreadores e desenho feitos pelo kernel | `cargo xtask testar` e `cargo xtask testar vulkan` |
-| 2 | Acesso para programas: um contexto por processo, com limites, atrás da permissão de vídeo do sandbox | programa de teste, e outro que tenta invadir o contexto alheio |
+| 2 | **Pronta**, para programas Windows. Um contexto por processo, com limites, atrás da permissão de vídeo da sandbox | `cargo xtask testar vulkan`: `video.exe` desenha, e outra cópia dele tenta invadir o contexto alheio |
 | 3 | `vulkan-1.dll` própria sobre o Venus, começando pelo que a etapa 1 usa | o mesmo triângulo, desenhado por um `.exe` |
 | 4 | Janela e entrada: o mínimo de `user32`, troca de imagens (`VK_KHR_swapchain`) e mouse | programas de demonstração do Vulkan sem alteração |
 | 5 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
@@ -30,7 +30,8 @@ DirectX 12 para Vulkan continua existindo.
 | 7 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
 Programas Linux que usam Vulkan carregam bibliotecas dinâmicas, que o Fusao ainda não
-aceita. Eles dependem dessa outra frente, e por isso o caminho do Windows vem antes.
+aceita. Eles dependem dessa outra frente, e por isso o caminho do Windows vem antes. O serviço
+do kernel (`abi::Video`) é o mesmo para os dois; falta só a chamada na camada Linux.
 
 ## O que dá para testar sem placa de vídeo
 
@@ -69,16 +70,42 @@ Nada da Microsoft é usado nem distribuído. Parte dos jogos traz DLLs da própr
 - `kernel/src/virtio.rs`: encontra o dispositivo e troca pedidos por uma fila.
 - `kernel/src/gpu.rs`: tela, contextos e memória compartilhada.
 - `crates/venus`: transforma comandos do Vulkan em bytes e confere as respostas.
-- `kernel/src/vulkan.rs`: desenha o triângulo. É uma conferência; esta sequência passa para
-  a `vulkan-1.dll` na etapa 3.
+- `kernel/src/vulkan.rs`: desenha o triângulo pelo próprio kernel, como conferência. A
+  sequência está em `venus::Scene`, que o `video.exe` também usa.
 
 Tudo o que vem do hospedeiro é conferido antes do uso: tamanhos, números e textos. O kernel
 lê a memória compartilhada por cópia, porque o outro lado pode mudá-la a qualquer momento.
 Se a placa parar de responder, deixa de ser usada, e a memória que ela ainda poderia ler não
 é reaproveitada.
 
-Limites: a tela fica no tamanho que a máquina virtual tinha ao iniciar; os comandos vão um
-por vez; e cada quadro passa pela memória do kernel antes de aparecer.
+Limites: a tela fica no tamanho que a máquina virtual tinha ao iniciar, e cada quadro passa
+pela memória do kernel antes de aparecer.
+
+## Como a etapa 2 funciona
+
+Um programa Windows usa `Call::Video` (`crates/ntabi`), com cinco operações: abrir, fechar,
+enviar comandos, mapear memória da placa e devolvê-la. A `vulkan-1.dll` será construída sobre
+elas.
+
+- **Permissão:** conferida em um só lugar, ao abrir. Sem ela, nada é criado na placa.
+- **Contexto próprio:** o kernel escolhe o contexto e os números dos recursos, que nunca se
+  repetem. O hospedeiro só aceita, em cada contexto, os recursos dele.
+- **Memória:** as áreas da placa aparecem direto no programa, sem cópia, e nunca aceitam
+  execução. Um processo filho não as recebe. Elas só voltam à placa depois de saírem das
+  tabelas de páginas, para que um programa não alcance a memória que passou a ser de outro.
+- **Lugar próprio na fila:** um contexto que trava não para a tela nem os outros programas. O
+  envio que não termina em 20 segundos inutiliza o contexto, e encerrar o programa interrompe
+  a espera.
+- **Limites:** 4 programas ao mesmo tempo; para cada um, 128 áreas, metade da janela de
+  memória da placa (que é de até 1 GiB) e 64 KiB por envio.
+
+O kernel não interpreta os comandos do Vulkan: confere tamanhos e destino, e a proteção
+entre contextos é a do `virglrenderer`, no hospedeiro. Um defeito nele fica fora do alcance
+do Fusao. Também não há limite para a memória que um programa reserva na placa sem mapear,
+nem para o tempo de placa que ele usa.
+
+Se um programa envia um comando inválido, o hospedeiro abandona o contexto sem avisar. O
+envio seguinte só falha depois dos 20 segundos.
 
 Os sombreadores em `crates/venus/shaders` são compilados com
 `glslangValidator -V --target-env vulkan1.0 triangulo.vert -o triangulo.vert.spv` (e o mesmo

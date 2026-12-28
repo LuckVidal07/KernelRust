@@ -51,7 +51,7 @@ impl Default for Fake {
             spawned: vec![],
             woken: vec![],
             context: Context { general: [0; 16], rip: 0, flags: 0, float: [0; 512] },
-            life: Life::new(7, None),
+            life: Life::new(7, 0, None),
             children: vec![],
             launched: vec![],
             forked: vec![],
@@ -143,7 +143,7 @@ impl Host for Fake {
 
 impl Fake {
     fn child(&mut self) -> Arc<Life> {
-        let life = Life::new(200 + self.children.len() as u32, Some(&self.life));
+        let life = Life::new(200 + self.children.len() as u32, self.life.sandbox, Some(&self.life));
         self.children.push(life.clone());
         life
     }
