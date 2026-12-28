@@ -2,6 +2,7 @@
 //! `rodar` ou `testar`, a máquina virtual oferece Vulkan (só em Linux).
 
 mod bibliotecas;
+mod controle;
 mod gravacao;
 
 use std::env;
@@ -32,13 +33,14 @@ const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const WINDOWS: &str = "x86_64-pc-windows-msvc";
 /// Pacote e nome da DLL. O nome da do Vulkan tem um hífen, que o Rust não aceita.
-const DLLS: [(&str, &str); 7] = [
+const DLLS: [(&str, &str); 8] = [
     ("ntdll", "ntdll"),
     ("kernel32", "kernel32"),
     ("msvcrt", "msvcrt"),
     ("outras", "outras"),
     ("ws2_32", "ws2_32"),
     ("vulkan", "vulkan-1"),
+    ("xinput", "xinput1_4"),
     ("janelas", "janelas"),
 ];
 const TEST_TIMEOUT: Duration = Duration::from_secs(180);
@@ -89,7 +91,7 @@ fn main() -> Res<()> {
                 &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"],
                 "exigir-placa",
             ),
-            ("pendrive", "max", "512", "16", Bus::Usb, &["-display", "none"], ""),
+            ("pendrive", "max", "512", "16", Bus::Usb, &["-display", "none"], "exigir-controle"),
         ]),
         ["testar", "vulkan"] => test(&[("vulkan", "max", "512", "4", Bus::Sata, VULKAN, "exigir-placa exigir-vulkan")]),
         _ => Err("uso: cargo xtask <imagem|rodar [vulkan]|testar [vulkan]>".into()),
@@ -585,6 +587,14 @@ fn test(configs: &[Config]) -> Res<()> {
                 .args(NETWORK);
         } else {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
+        }
+        if options.contains("exigir-controle") {
+            let socket = PathBuf::from(format!("target/teste-{name}.controle"));
+            controle::serve(&socket)?;
+            machine
+                .arg("-chardev")
+                .arg(format!("socket,id=controle,path={}", socket.display()))
+                .args(["-device", "usb-redir,chardev=controle,bus=usb.0,port=3"]);
         }
         let recording = PathBuf::from(format!("target/teste-{name}.wav"));
         if options.contains("exigir-som") {

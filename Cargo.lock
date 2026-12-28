@@ -819,6 +819,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "usb"
 version = "0.15.0"
+dependencies = [
+ "base",
+]
 
 [[package]]
 name = "uuid"
@@ -1052,6 +1055,14 @@ dependencies = [
 
 [[package]]
 name = "ws2_32"
+version = "0.15.0"
+dependencies = [
+ "apoio",
+ "ntabi",
+]
+
+[[package]]
+name = "xinput"
 version = "0.15.0"
 dependencies = [
  "apoio",

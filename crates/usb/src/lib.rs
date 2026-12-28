@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod descriptor;
 pub mod hid;
+pub mod pad;
 pub mod storage;
 
 /// Pedido de controle, com os oito bytes que abrem a conversa.

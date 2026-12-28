@@ -1,7 +1,7 @@
 //! Janelas, usadas pela nossa `user32.dll`.
 
 use crate::syscall::{Args, Res, code};
-use abi::window::{Change, Event, Options, Pointer, Rect, Show, WindowError};
+use abi::window::{Change, Event, Options, PadState, Pointer, Rect, Show, WindowError};
 use abi::{Memory, Services};
 use alloc::string::String;
 use ntabi::{status, window as w};
@@ -162,9 +162,28 @@ pub fn call(a: &Args, sys: &mut dyn Services) -> Res {
             let (line, folder) = (read(wide(l0, l1), line)?, read(wide(f0, f1), folder)?);
             sys.windows().open(line, folder)
         }
+        w::PADS => {
+            let pads = sys.windows().pads().map(|p| p.map_or([0; w::PAD], |p| encode_pad(&p)));
+            return put(id, pads.as_flattened(), sys.memory());
+        }
         _ => return Err(status::INVALID_PARAMETER),
     };
     done.map_err(refusal)
+}
+
+fn encode_pad(p: &PadState) -> [i32; w::PAD] {
+    let two = |a: u16, b: u16| (u32::from(a) | u32::from(b) << 16) as i32;
+    let ([a, b], [lx, ly, rx, ry]) = (p.pad.triggers, p.pad.sticks.map(|s| s as u16));
+    [
+        1,
+        two(p.vendor, p.product),
+        two(p.pad.buttons, u16::from_le_bytes([a, b])),
+        two(lx, ly),
+        two(rx, ry),
+        p.changes as i32,
+        p.time as i32,
+        (p.time >> 32) as i32,
+    ]
 }
 
 #[cfg(test)]
@@ -219,5 +238,15 @@ mod tests {
         put64(&mut s, 64, u64::from_le_bytes(b));
         put64(&mut s, 72, w::EVENTS);
         assert_eq!(go(&mut p, &mut s, Call::WaitForMultipleObjects, &[2, AREA + 64, 1, 0, 0]), 1);
+    }
+
+    #[test]
+    fn pads() {
+        let (mut p, mut s) = setup();
+        let mut call = |s: &mut _, at: u64| go(&mut p, s, Call::Window, &[w::PADS.into(), at, 0, 0]);
+        assert_eq!((call(&mut s, 8), call(&mut s, AREA)), (status::ACCESS_VIOLATION, 0));
+        let got: [i32; 4 * w::PAD] = words(AREA, &mut s).unwrap();
+        let pad = [1, 0x028e_045e, 0xff01_1001_u32 as i32, 0x0002_ffff, 0x7fff_8000, 7, 5, 1];
+        assert_eq!((&got[..8], &got[8..16], &got[16..]), (&[0; 8][..], &pad[..], &[0; 16][..]));
     }
 }

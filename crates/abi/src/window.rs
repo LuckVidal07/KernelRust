@@ -2,6 +2,7 @@
 //! kernel: botões e outras partes internas são desenhados pelo próprio programa.
 
 use alloc::string::String;
+pub use base::pad::{PADS, Pad};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -207,6 +208,18 @@ pub struct Desk {
     pub work: i32,
 }
 
+/// Um controle de jogo ligado.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadState {
+    pub vendor: u16,
+    pub product: u16,
+    pub pad: Pad,
+    /// Quantas vezes já mudou.
+    pub changes: u32,
+    /// Quando mudou, em microssegundos desde o início do sistema.
+    pub time: u64,
+}
+
 /// Um programa só alcança as próprias janelas, e só recebe teclas e cliques feitos nelas.
 /// Cada janela é da thread que a criou, e os eventos vão para a fila dela.
 pub trait Windows {
@@ -226,4 +239,6 @@ pub trait Windows {
     fn post(&mut self, thread: u32, window: u32, event: Event) -> Result<(), WindowError>;
     /// Abre um programa como o menu do sistema faria. Só para as ferramentas do sistema.
     fn open(&mut self, line: String, folder: String) -> Result<(), WindowError>;
+    /// Os controles de jogo. Só vê o que está apertado quem tem o teclado.
+    fn pads(&mut self) -> [Option<PadState>; PADS];
 }

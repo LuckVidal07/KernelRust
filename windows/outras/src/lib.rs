@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod crypt32;
+mod gaming;
 
 use apoio::{memcpy, wstr};
 use core::ptr::null_mut;
@@ -204,15 +205,6 @@ pub unsafe extern "system" fn AllocateLocallyUniqueId(out: *mut u64) -> i32 {
     1
 }
 
-/// As classes do Windows Runtime também não existem.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RoGetActivationFactory(_class: usize, _id: usize, out: *mut usize) -> u32 {
-    if !out.is_null() {
-        // SAFETY: contrato da função.
-        unsafe { out.write(0) };
-    }
-    0x8004_0154
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CoIncrementMTAUsage(out: *mut usize) -> u32 {
     if out.is_null() {

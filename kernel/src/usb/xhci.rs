@@ -6,6 +6,7 @@
 
 use crate::arch::{input, pci, timer};
 use crate::mm;
+use crate::pads;
 use crate::sync::{Lock, Mutex, wait};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -13,6 +14,7 @@ use base::layout::PAGE;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 use usb::Setup;
 use usb::hid;
+use usb::pad::Model;
 
 const CLASS_XHCI: u32 = 0x0c_03_30;
 
@@ -177,6 +179,8 @@ struct Pending {
 pub enum Listener {
     Keyboard(hid::Keyboard),
     Mouse,
+    /// Um controle de jogo e o lugar dele em `pads`.
+    Pad(Model, usize),
 }
 
 struct Endpoint {
@@ -184,7 +188,7 @@ struct Endpoint {
     max_packet: u32,
     pending: Option<Pending>,
     result: Option<Res<usize>>,
-    /// Teclado ou mouse, com a área dos relatórios.
+    /// Teclado, mouse ou controle, com a área dos relatórios.
     listener: Option<(Listener, Frame, usize)>,
 }
 
@@ -475,9 +479,12 @@ impl Host {
             e.result = Some(result);
             return false;
         };
-        let mut b = [0; 8];
-        frame.read(0, &mut b);
+        let mut whole = [0; 64];
+        let n = n.min(whole.len());
+        frame.read(0, &mut whole[..n]);
+        let mut b: [u8; 8] = *whole.first_chunk().expect("são 64");
         match listener {
+            Listener::Pad(model, i) => pads::update(*i, |old| model.read(&whole[..n], old)),
             Listener::Keyboard(k) if n >= 3 => {
                 b[n.min(8)..].fill(0);
                 k.report(b, timer::ticks(), input::key);
@@ -777,8 +784,10 @@ pub fn close(h: Handle) {
     });
     let Some(mut old) = old else { return };
     for e in old.endpoints.iter_mut().flatten() {
-        if let Some((Listener::Keyboard(k), ..)) = &mut e.listener {
-            k.release(input::key);
+        match &mut e.listener {
+            Some((Listener::Keyboard(k), ..)) => k.release(input::key),
+            Some((Listener::Pad(_, i), ..)) => pads::close(*i),
+            _ => {}
         }
     }
     if !stopped {
@@ -925,7 +934,7 @@ pub fn control(h: Handle, setup: Setup, frame: &Frame) -> Res<usize> {
     finish(h, 1, 2 * timer::HZ)
 }
 
-/// Passa a receber os relatórios de um teclado ou mouse.
+/// Passa a receber os relatórios de um teclado, mouse ou controle.
 pub fn listen(h: Handle, index: u8, listener: Listener, size: u16) -> Res<()> {
     let frame = Frame::new()?;
     with(h.host, |host| {

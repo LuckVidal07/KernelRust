@@ -16,6 +16,7 @@ mod hda;
 mod mm;
 mod net;
 mod nvme;
+mod pads;
 mod panic;
 mod process;
 mod realtek;
@@ -103,7 +104,8 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     // Sem isto, um teste que devia usar a placa passaria mesmo sem encontrá-la.
     let expected = (!option("exigir-placa") || gpu::present())
         && (!option("exigir-vulkan") || gpu::has_vulkan())
-        && (!option("exigir-som") || sound::present());
+        && (!option("exigir-som") || sound::present())
+        && (!option("exigir-controle") || pads::view(false)[0].is_some());
     // Já passou neste computador: não precisa atrasar o início toda vez.
     let known = format!("{} em {}\n", env!("CARGO_PKG_VERSION"), arch::cpu::brand());
     let tested = |data: &[u8]| data == known.as_bytes();

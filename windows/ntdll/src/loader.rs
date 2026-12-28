@@ -138,6 +138,9 @@ fn system_name(file: &[u8]) -> Option<Name> {
         b"outras.dll"
     } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") || same(b"shlwapi.dll", file) {
         b"kernel32.dll"
+    } else if starts(b"xinput") {
+        // Todas as versões têm as mesmas funções.
+        b"xinput1_4.dll"
     } else if OTHERS.iter().any(|o| same(o, file)) {
         b"outras.dll"
     } else if WINDOWS.iter().any(|o| same(o, file)) {

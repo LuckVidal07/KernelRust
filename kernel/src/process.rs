@@ -15,13 +15,13 @@ use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
-use crate::{area, console, disk, log, mm, net, sound, tty, windows};
+use crate::{area, console, disk, log, mm, net, pads, sound, tty, windows};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::net::Network;
 use abi::section::{self, Backing};
 use abi::sound::{Control, Frame, Queue, Sound, SoundError};
-use abi::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
+use abi::window::{Change, Desk, Event, Info, Options, PADS, PadState, Rect, WindowError, Windows};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
     Personality, Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
@@ -1264,6 +1264,9 @@ impl Windows for Sys<'_> {
             return Err(WindowError::Denied);
         }
         area::order(line, folder)
+    }
+    fn pads(&mut self) -> [Option<PadState>; PADS] {
+        pads::view(self.desk().is_ok_and(|d| d.focus != 0))
     }
 }
 

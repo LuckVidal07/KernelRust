@@ -8,10 +8,11 @@ mod storage;
 mod xhci;
 
 use crate::arch::timer;
+use crate::pads;
 use crate::sync::{Mutex, wait};
 use ::usb::Setup;
 use ::usb::descriptor::{self, Kind};
-use ::usb::hid;
+use ::usb::{hid, pad};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,7 +29,7 @@ struct Device {
     ports: u8,
     /// É um disco?
     drive: bool,
-    /// Pontos de teclado e mouse.
+    /// Pontos de teclado, mouse e controle.
     listeners: Vec<u8>,
     name: String,
 }
@@ -279,7 +280,17 @@ impl Tree {
         let main = config.interfaces.iter().filter(|i| i.alternate == 0);
         let mut points = Vec::new();
         let (mut listeners, mut drives) = (Vec::new(), Vec::new());
+        let mut joystick = None;
         for i in main {
+            if let Some(model) = pad::model(device.vendor, device.product, i) {
+                if let (Some(e), None) = (i.endpoint(Kind::Interrupt, true), &joystick) {
+                    let output = i.endpoint(Kind::Interrupt, false);
+                    points.push(e);
+                    points.extend(output);
+                    joystick = Some((model, e, output));
+                }
+                continue;
+            }
             match i.class {
                 [3, 1, kind @ (1 | 2)] => {
                     if let Some(e) = i.endpoint(Kind::Interrupt, true) {
@@ -299,6 +310,7 @@ impl Tree {
         let is_hub = device.class == 9 && place.depth < MAX_DEPTH;
         let role = match (is_hub, listeners.first(), drives.is_empty()) {
             (true, ..) => "hub",
+            _ if joystick.is_some() => "controle de jogo",
             (_, Some((_, _, true)), _) => "teclado",
             (_, Some(_), _) => "mouse",
             (.., false) => "disco",
@@ -331,7 +343,25 @@ impl Tree {
         for (interface, input, output) in drives {
             self.disks.extend(Disk::attach(handle, interface, input, output)?);
         }
-        let listeners = listeners.iter().map(|l| xhci::index(l.1.address)).collect();
+        let mut listeners: Vec<u8> = listeners.iter().map(|l| xhci::index(l.1.address)).collect();
+        if let Some((model, e, output)) = joystick
+            && let Some(i) = pads::open(device.vendor, device.product)
+        {
+            let index = xhci::index(e.address);
+            // Daqui em diante, quem devolve o lugar é `xhci::close`.
+            xhci::listen(handle, index, Listener::Pad(model, i), e.max_packet).inspect_err(|_| pads::close(i))?;
+            listeners.push(index);
+            if let (Some(start), Some(output)) = (model.start(i), output) {
+                frame.write(0, &start);
+                let piece = (frame.address(), model.start_len() as u32);
+                match xhci::transfer(handle, xhci::index(output.address), &[piece], timer::HZ) {
+                    Err(Error::Gone) => return Err(Error::Gone),
+                    // Sem o aviso de ligar, alguns não mandam nada. Que fique no registro.
+                    Err(e) => crate::log!("usb: o controle recusou o primeiro aviso, {e:?}"),
+                    Ok(_) => {}
+                }
+            }
+        }
         self.devices.push(Device { place, handle, ports, drive: role == "disco", listeners, name });
         Ok(())
     }

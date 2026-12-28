@@ -10,4 +10,5 @@ pub mod frames;
 pub mod heap;
 pub mod keyboard;
 pub mod layout;
+pub mod pad;
 pub mod paging;

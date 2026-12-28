@@ -3,7 +3,7 @@
 use crate::io::Locked;
 use crate::section::{Backing, View};
 use crate::sound::{Control, Frame as Sample, Queue, Sound, SoundError};
-use crate::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
+use crate::window::{Change, Desk, Event, Info, Options, PADS, Pad, PadState, Rect, WindowError, Windows};
 use crate::{
     Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, Mapping, MemError, Memory, Process, Prot,
     Services, Shared, Start, Video, VideoError,
@@ -385,6 +385,11 @@ impl Windows for Fake {
     fn open(&mut self, line: String, folder: String) -> Result<(), WindowError> {
         self.windows.push(format!("{line} em {folder}"));
         Ok(())
+    }
+    /// Um controle, no segundo lugar.
+    fn pads(&mut self) -> [Option<PadState>; PADS] {
+        let pad = Pad { buttons: 0x1001, triggers: [1, 255], sticks: [-1, 2, -32768, 32767] };
+        [None, Some(PadState { vendor: 0x45e, product: 0x28e, pad, changes: 7, time: 1 << 32 | 5 }), None, None]
     }
 }
 

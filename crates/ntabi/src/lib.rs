@@ -488,8 +488,6 @@ pub mod video {
     pub const UNSHARE: u32 = 4;
 }
 
-/// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
-/// valores dos recados ocupam dois, primeiro a metade baixa.
 /// Operações de `Call::Sound`.
 pub mod sound {
     /// Lugar para quantas amostras, e onde gravar o número da fila (32 bits).
@@ -513,6 +511,8 @@ pub mod sound {
     pub const MAX_WRITE: u32 = 4800;
 }
 
+/// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
+/// valores dos recados ocupam dois, primeiro a metade baixa.
 pub mod window {
     /// Onde gravar: largura, altura, x, y, botões, teclas de combinação, janela com o teclado e
     /// altura sem a barra de tarefas.
@@ -576,6 +576,11 @@ pub mod window {
 
     pub const MAX_TITLE: usize = 512;
     pub const MAX_LINE: usize = 2048;
+    /// Onde gravar os quatro controles de jogo, com `PAD` números cada: se existe, fabricante e
+    /// produto, botões e gatilhos, as duas alavancas, quantas vezes mudou e quando. Os botões e
+    /// eixos são os do XInput.
+    pub const PADS: u32 = 9;
+    pub const PAD: usize = 8;
     /// Em uma espera por objetos: a fila de eventos desta thread.
     pub const EVENTS: u64 = 0xffff_ffff_ffff_ff00;
 }
