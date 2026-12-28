@@ -18,6 +18,7 @@ mod mapping;
 mod memory;
 mod module;
 mod process;
+mod regional;
 mod resource;
 mod shlwapi;
 mod sync;

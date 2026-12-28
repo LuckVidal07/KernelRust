@@ -10,21 +10,23 @@ use alloc::vec::Vec;
 use core::ptr::{null, null_mut};
 use programas_windows::*;
 
+fn quit() -> ! {
+    // SAFETY: não retorna.
+    unsafe { ExitProcess(1) }
+}
 /// Encerra com erro, dizendo a linha, se a condição não valer.
 macro_rules! check {
     ($ok:expr) => {
         if !$ok {
             println!("registro.exe: falhou na linha {}", line!());
-            // SAFETY: não retorna.
-            unsafe { ExitProcess(1) };
+            quit();
         }
     };
     ($a:expr, $b:expr) => {
         let (a, b) = ($a, $b);
         if a != b {
             println!("registro.exe: linha {}: veio {a:?}, e não {b:?}", line!());
-            // SAFETY: não retorna.
-            unsafe { ExitProcess(1) };
+            quit();
         }
     };
 }
@@ -85,6 +87,14 @@ unsafe extern "system" {
     fn RegDeleteValueW(key: usize, name: *const u16) -> u32;
     fn RegDeleteKeyW(key: usize, sub: *const u16) -> u32;
     fn RegDeleteTreeW(key: usize, sub: *const u16) -> u32;
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetDateFormatW(id: u32, flags: u32, t: *const [u16; 8], model: *const u16, out: *mut u16, cap: i32) -> i32;
+    fn GetTimeFormatW(id: u32, flags: u32, t: *const [u16; 8], model: *const u16, out: *mut u16, cap: i32) -> i32;
+    fn GetNumberFormatW(id: u32, flags: u32, n: *const u16, f: usize, out: *mut u16, cap: i32) -> i32;
+    fn GetCurrencyFormatW(id: u32, flags: u32, n: *const u16, f: usize, out: *mut u16, cap: i32) -> i32;
 }
 
 const USER: usize = 0xffff_ffff_8000_0001;
@@ -253,11 +263,45 @@ fn test() {
     check!(unsafe { RegDeleteTreeW(USER, w(HOME).as_ptr()) }, 0);
 }
 
+/// Datas e números no formato do Brasil e, para quem pede, no dos Estados Unidos.
+fn formats() {
+    const DEFAULT: u32 = 0x400;
+    const ENGLISH: u32 = 0x409;
+    let call = |f: &dyn Fn(*mut u16, i32) -> i32| {
+        let mut out = [0u16; 100];
+        let n = f(out.as_mut_ptr(), 100);
+        check!(n > 0);
+        String::from_utf16_lossy(&out[..n as usize - 1])
+    };
+    // Terça-feira, 3 de março de 2026, 14:05:09.
+    let t = [2026, 3, 2, 3, 14, 5, 9, 0];
+    // SAFETY: áreas e textos locais, aqui e abaixo.
+    let date = |id, flags| call(&|o, c| unsafe { GetDateFormatW(id, flags, &t, null(), o, c) });
+    let time = |id, flags| call(&|o, c| unsafe { GetTimeFormatW(id, flags, &t, null(), o, c) });
+    let number = |id, n: &str| call(&|o, c| unsafe { GetNumberFormatW(id, 0, w(n).as_ptr(), 0, o, c) });
+    let money = |id, n: &str| call(&|o, c| unsafe { GetCurrencyFormatW(id, 0, w(n).as_ptr(), 0, o, c) });
+    check!(date(DEFAULT, 0), "03/03/2026");
+    check!(date(DEFAULT, 2), "terça-feira, 3 de março de 2026");
+    check!(date(ENGLISH, 0), "3/3/2026");
+    check!(date(ENGLISH, 2), "Tuesday, March 3, 2026");
+    check!(time(DEFAULT, 0), "14:05:09");
+    check!(time(DEFAULT, 2), "14:05");
+    check!(time(ENGLISH, 0), "2:05:09 PM");
+    check!(number(DEFAULT, "-1234567.895"), "-1.234.567,90");
+    check!(number(DEFAULT, "999.999"), "1.000,00");
+    check!(number(ENGLISH, "0.5"), "0.50");
+    check!(money(DEFAULT, "1234.5"), "R$ 1.234,50");
+    check!(money(DEFAULT, "-0.001"), "R$ 0,00");
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn mainCRTStartup() -> u32 {
     let a = String::from_utf16_lossy(arguments());
     match a.split_once(' ').unwrap_or((&a, "")) {
-        ("teste", _) => test(),
+        ("teste", _) => {
+            test();
+            formats();
+        }
         ("filho", i) => {
             for n in 0..50u32 {
                 let (key, _) = Key::create(USER, &format!(r"Software\Fusao\Teste\filho{i}"));
