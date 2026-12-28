@@ -2,6 +2,7 @@
 
 use crate::io::Locked;
 use crate::section::{Backing, View};
+use crate::sound::{Control, Frame as Sample, Queue, Sound, SoundError};
 use crate::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use crate::{
     Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, Mapping, MemError, Memory, Process, Prot,
@@ -381,9 +382,41 @@ impl Windows for Fake {
         self.events.push_back((window, event));
         Ok(())
     }
+    fn open(&mut self, line: String, folder: String) -> Result<(), WindowError> {
+        self.windows.push(format!("{line} em {folder}"));
+        Ok(())
+    }
+}
+
+/// Só a fila 3 existe, com lugar para 100 amostras.
+impl Sound for Fake {
+    fn open(&mut self, size: usize) -> Result<u32, SoundError> {
+        self.windows.push(format!("som {size}"));
+        if size == 100 { Ok(3) } else { Err(SoundError::Invalid) }
+    }
+    fn close(&mut self, queue: u32) -> Result<(), SoundError> {
+        self.state(queue).map(drop)
+    }
+    fn write(&mut self, queue: u32, frames: &[Sample]) -> Result<usize, SoundError> {
+        self.state(queue)?;
+        let n = frames.len().min(100);
+        self.windows.push(format!("{:?}", &frames[..n.min(2)]));
+        Ok(n)
+    }
+    fn state(&mut self, queue: u32) -> Result<Queue, SoundError> {
+        if queue == 3 { Ok(Queue { waiting: 7, played: 1 << 40 }) } else { Err(SoundError::Invalid) }
+    }
+    fn control(&mut self, queue: u32, control: Control) -> Result<(), SoundError> {
+        self.state(queue)?;
+        self.windows.push(format!("{control:?}"));
+        Ok(())
+    }
 }
 
 impl Services for Fake {
+    fn sound(&mut self) -> &mut dyn Sound {
+        self
+    }
     fn video(&mut self) -> &mut dyn Video {
         self
     }

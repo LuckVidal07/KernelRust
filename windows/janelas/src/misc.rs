@@ -852,6 +852,7 @@ constant! {
     ChangeClipboardChain(Hwnd, Hwnd) -> i32 = 1;
     AddClipboardFormatListener(Hwnd) -> i32 = 1;
     RemoveClipboardFormatListener(Hwnd) -> i32 = 1;
+    GetClipboardFormatNameA(u32, usize, i32) -> i32 = 0;
     GetClipboardFormatNameW(u32, usize, i32) -> i32 = 0;
 }
 

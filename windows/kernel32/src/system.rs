@@ -44,12 +44,17 @@ constant! {
     FindVolumeClose(u64) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstChangeNotificationW(usize, i32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     WriteConsoleInputW(u64, usize, u32, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateHardLinkA(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateSymbolicLinkA(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     CreateHardLinkW(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     CreateSymbolicLinkW(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     ReadDirectoryChangesW(u64, usize, u32, i32, u32, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     GetLogicalProcessorInformationEx(u32, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    GlobalMemoryStatusEx(usize) -> i32 = fail(error::NOT_SUPPORTED);
     K32GetProcessMemoryInfo(u64, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateToolhelp32Snapshot(u32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
+    Module32FirstW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    Module32NextW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    AttachConsole(u32) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstVolumeW(usize, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     // Os arquivos só têm o conteúdo principal.
     FindFirstStreamW(usize, u32, usize, u32) -> u64 = { fail(38); u64::MAX };
@@ -800,4 +805,43 @@ pub unsafe extern "system" fn DelayLoadFailureHook(_: *const u8, _: *const u8) -
         0
     }
     absent as *const () as usize
+}
+
+/// MEMORYSTATUSEX, com a memória do computador e os endereços do processo.
+#[repr(C)]
+pub struct MemoryStatus {
+    size: u32,
+    load: u32,
+    total: u64,
+    free: u64,
+    page_total: u64,
+    page_free: u64,
+    virtual_total: u64,
+    virtual_free: u64,
+    extended: u64,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> i32 {
+    const ADDRESSES: u64 = 0x7fff_fffe_0000;
+    let mut ram = [0; 2];
+    // SAFETY: contrato da função; o resto são áreas locais.
+    let Some(out) = (unsafe { out.as_mut() }).filter(|o| o.size as usize == size_of::<MemoryStatus>()) else {
+        return fail(error::INVALID_PARAMETER);
+    };
+    // SAFETY: idem.
+    unsafe { nt::FusaoRam(&mut ram) };
+    let [total, free] = ram;
+    // Não há memória em disco: o limite é o da memória do computador.
+    *out = MemoryStatus {
+        size: out.size,
+        load: (total.saturating_sub(free) * 100 / total.max(1)) as u32,
+        total,
+        free,
+        page_total: total,
+        page_free: free,
+        virtual_total: ADDRESSES,
+        virtual_free: ADDRESSES,
+        extended: 0,
+    };
+    1
 }

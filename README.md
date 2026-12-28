@@ -14,7 +14,8 @@ compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
 deles, como bash, git, make, Python 3.14, perl e sqlite. Programas Windows já abrem janelas,
 com mouse e teclado, menus, listas e janelas de abrir arquivo. Há rede com placas
-Realtek, que cada programa só usa com permissão. Ainda **não** há som nem programas de 32 bits.
+Realtek, que cada programa só usa com permissão, e som nos programas Windows, pelas saídas da
+placa-mãe. Ainda **não** há programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -30,7 +31,27 @@ Windows foi usado ou consultado.
 e use `dist/fusao.vhd` como disco existente. Lá não há rede: ela só oferece placas de outras
 marcas.
 
-No console, digite `ajuda`. Para começar:
+## Usar
+
+Embaixo fica a barra de tarefas. O botão **Fusao**, ou a tecla Windows, abre o menu: digite parte
+do nome de um programa para achá-lo, e Enter o abre. Win+E abre os arquivos, e Win+D minimiza tudo
+e mostra o console, que é o fundo da tela. À direita fica o volume: arraste a régua, use a roda do
+mouse sobre ela ou clique no alto-falante para calar. As teclas de volume também funcionam.
+
+- **Arquivos** abre, copia, move, renomeia e apaga. Não há lixeira: o que é apagado não volta.
+- Um arquivo de texto abre no **Bloco de notas**, que pode mudar aquele arquivo e a pasta
+  `Documentos`.
+- Programas de janela guardados em `C:\programas\NOME`, ou em uma pasta na raiz do disco, aparecem
+  sozinhos no menu. Os de console, de Windows ou de Linux, rodam no console.
+- Quando um programa aberto assim tenta usar a rede, a placa de vídeo ou uma pasta sem poder, o
+  sistema impede e pergunta se você quer permitir. A permissão vale da próxima vez que ele abrir.
+
+O autoteste roda no primeiro início de cada versão em cada computador. Para repeti-lo, digite
+`testes`.
+
+### No console
+
+Digite `ajuda`. Para começar:
 
     ola Maria
     ola.exe Maria
@@ -44,12 +65,17 @@ No console, digite `ajuda`. Para começar:
     cmd /c "C:\bin\ola & ola.exe"
     janela.exe
     controles.exe
+    som.exe teste
+    volume 50
 
 `nucleos medir` mostra quanto se ganha com mais núcleos. `threads`, `processos`, `eventos`, `dinamico`, `excecoes.exe` e `biblioteca.exe` são testes: não
 mostram nada quando dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
 
 `janela.exe` abre uma janela com botões e uma área para desenhar com o mouse. Arraste-a pelo
 título. Alt+Tab passa por todas as janelas e pelo console, e Alt+F4 fecha a que está em uso.
+
+`som.exe teste` toca algumas notas, e `som.exe ARQUIVO.wav` toca um arquivo. Sem ouvir nada, veja
+[docs/testar-no-pc.md](docs/testar-no-pc.md).
 
 `controles.exe` mostra menus, uma árvore, uma lista e o calendário, e abre as janelas de escolher
 arquivo e cor.
@@ -134,16 +160,19 @@ programas de Windows feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas
 instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
 sistema diz qual é.
 
-Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format), os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
-DirectX ou objetos COM, como muitos dos programas grandes com janelas.
+A `msvcp140`, com `iostream` e `locale`, é a do Wine.
+
+Ainda não rodam os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
+DirectX até o 11 ou objetos COM, como muitos dos programas grandes com janelas.
 O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
 pelo caminho, como `/prog/meu.exe`. Dê uma pasta a cada programa: soltos na raiz ou em
 `/documentos`, eles não veem as DLLs ao lado. Ou coloque-os na pasta `extras` antes de
-`cargo xtask imagem`: o nome do arquivo vira o comando.
+`cargo xtask imagem`: o nome do arquivo vira o
+comando. Uma pasta dentro de `extras` vai inteira para a raiz da partição de dados, como
+`extras/jogo/jogo.exe`, chamado por `/jogo/jogo.exe`.
 
 ### Programas do Linux
 
@@ -174,9 +203,9 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
 Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
 SHA-256 de cada pacote. Sem internet, o disco é gerado sem elas, e só os programas dinâmicos do
-Linux deixam de abrir. Baixa também a biblioteca de controles do Wine, que vem em um pacote de
-200 MB; só ela é guardada. Elas não ficam neste repositório; versões, licenças e código-fonte
-estão em [docs/terceiros.md](docs/terceiros.md).
+Linux deixam de abrir. Baixa também as bibliotecas de controles, de DirectX 12 e de C++ do Wine,
+que vêm em um pacote de 200 MB; só elas são guardadas. As bibliotecas não ficam neste
+repositório, fora duas, em [terceiros](terceiros/LEIAME.md), compiladas para o Fusao. Versões, licenças e código-fonte estão em [docs/terceiros.md](docs/terceiros.md).
 
 ### Com Vulkan
 
@@ -189,9 +218,12 @@ normal do Vulkan:
 
     permitir triangulo.exe usar video
     triangulo.exe janela
+    permitir directx.exe usar video
+    directx.exe janela               # o mesmo, em DirectX 12
 
-Sem `janela`, ele só confere o desenho e mostra o nome da placa. **Jogos em DirectX ainda não
-rodam**: falta a `d3d12.dll`, a próxima etapa de [docs/graficos.md](docs/graficos.md). **Em um PC de
+Sem `janela`, ele só confere o desenho e mostra o nome da placa. Programas
+de outros que usam o SDL3 ou o motor ggez já abrem em DirectX 12, e nenhum jogo comercial foi
+testado: veja [docs/graficos.md](docs/graficos.md). **Em um PC de
 verdade não há Vulkan**, porque isso exige um driver próprio para a placa; lá, as janelas são
 desenhadas pelo processador.
 
@@ -213,6 +245,8 @@ teste, por um defeito dele já corrigido.
 | `crates/net` | TCP/IP e soquetes, sobre a smoltcp |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/desktop` | Janelas: ordem, foco, molduras e composição da tela |
+| `crates/som` | Mistura do som e caminho até a saída dentro da placa |
+| `crates/ondas` | Formatos de som dos programas e conversão para o da placa |
 | `crates/registro` | Registro do Windows: chaves, valores e o arquivo que os guarda |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |

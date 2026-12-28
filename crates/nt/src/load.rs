@@ -27,6 +27,8 @@ const ENVIRONMENT: &[&str] = &[
     "ComSpec=C:\\Windows\\System32\\cmd.exe",
     "PROCESSOR_ARCHITECTURE=AMD64",
     "OS=Windows_NT",
+    // As DLLs do Wine só escrevem no console o que for erro.
+    "WINEDEBUG=fixme-all,err-winediag",
 ];
 
 /// Mapeia o programa e a `ntdll`, e começa a execução pela `ntdll`, que liga as

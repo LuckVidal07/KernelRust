@@ -1007,7 +1007,7 @@ fn drop_down(h: Hwnd) {
     };
     notify(h, DROPDOWN);
     let Some(field) = state().screen_area(h) else { return };
-    let screen = screen::size();
+    let screen = screen::work();
     let (count, each) = with(list, |l| (l.items.len() as i32, l.height)).unwrap_or((0, 16));
     // A lista não passa do que há para mostrar, nem do tamanho que o programa deu.
     let tall = if st & cbs::ANY_HEIGHT != 0 { drop } else { drop.min(count.max(1).saturating_mul(each) + 2) };

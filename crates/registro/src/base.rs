@@ -145,6 +145,9 @@ pub fn base() -> Key {
         set(&format!(r"{explorer}\User Shell Folders"), name, EXPAND_SZ, &expand);
     }
 
+    // O DirectX é o do Wine, e só há driver de Vulkan.
+    set(&format!(r"{user}\Software\Wine\Direct3D"), "renderer", SZ, &text_data("vulkan"));
+
     let mut create = |path: &str| apply(&mut root, &split(&text(path)), 0, Change::Create);
     create(r"Machine\Hardware");
     create(&format!(r"{user}\Software\Classes\Local Settings"));
