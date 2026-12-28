@@ -36,6 +36,22 @@ pub unsafe fn inl(port: u16) -> u32 {
 }
 
 /// # Safety
+/// Ver `outb`.
+pub unsafe fn outw(port: u16, v: u16) {
+    // SAFETY: responsabilidade de quem chama.
+    unsafe { asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }
+}
+
+/// # Safety
+/// Ver `inb`.
+pub unsafe fn inw(port: u16) -> u16 {
+    let v;
+    // SAFETY: responsabilidade de quem chama.
+    unsafe { asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags)) }
+    v
+}
+
+/// # Safety
 /// O registrador deve existir neste processador.
 pub unsafe fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
@@ -82,6 +98,24 @@ pub fn halt_forever() -> ! {
     loop {
         wait();
     }
+}
+
+/// Falha sem tratador possível: o processador reinicia a máquina.
+pub fn triple_fault() -> ! {
+    // SAFETY: nada mais precisa funcionar depois disto.
+    unsafe {
+        asm!("cli", "push 0", "push 0", "lidt [rsp]", "int3", options(noreturn));
+    }
+}
+
+/// Tipos de memória que os bits das tabelas de páginas escolhem. O segundo passa a ser
+/// escrita combinada (`base::paging::COMBINED`); os outros ficam como já eram.
+pub fn set_memory_types() {
+    const PAT: u32 = 0x277;
+    // SAFETY: todo processador x86_64 tem a PAT, e o único mapeamento com esse tipo é o
+    // da memória de vídeo, em que a ordem das escritas não importa.
+    unsafe { wrmsr(PAT, 0x0007_0406_0007_0106) };
+    flush_all();
 }
 
 pub fn page_table_root() -> u64 {
@@ -152,8 +186,9 @@ pub fn protections_active() -> bool {
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
 /// Recursos que exporiam estado que o kernel não salva por processo:
-/// contadores (PCE), escrita direta de FS/GS (FSGSBASE) e AVX (OSXSAVE).
-const CR4_REFUSED: u64 = 1 << 8 | 1 << 16 | 1 << 18;
+/// contadores (PCE), escrita direta de FS/GS (FSGSBASE), AVX (OSXSAVE) e pilhas de
+/// retorno protegidas (CET).
+const CR4_REFUSED: u64 = 1 << 8 | 1 << 16 | 1 << 18 | 1 << 23;
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;

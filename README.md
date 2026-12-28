@@ -3,10 +3,10 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.10.0):** o kernel inicia por UEFI numa máquina virtual, passa no
-próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
+**Situação (0.11.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
+próprio autoteste em máquinas virtuais e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
-leem e gravam os mesmos arquivos em um disco SATA. Um programa pode iniciar outro, também
+leem e gravam os mesmos arquivos. Um programa pode iniciar outro, também
 do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sandbox, no
 estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
@@ -57,9 +57,19 @@ grava, o outro lê, e continua lá depois de reiniciar.
 
 `ajuda` lista os outros comandos (`disco`, `entrar`, `copiar`, `mover`, `apagar`).
 
-**Use só em máquina virtual.** O kernel grava apenas em uma partição de dados chamada
-"Fusao dados", nunca formata nada e não acessa outros discos ou partições, mas ainda
-não foi testado em um computador de verdade.
+O kernel grava apenas na partição "Fusao dados" do disco de onde iniciou e nunca formata nada.
+Iniciado por USB, não acessa os discos internos.
+
+## Testar em um PC de verdade
+
+Já dá para tentar, por pendrive, mas ninguém tentou ainda. Leia antes os riscos e o passo a
+passo em [docs/testar-no-pc.md](docs/testar-no-pc.md).
+
+    hardware                 # peças e dispositivos USB encontrados
+    teclado abnt2            # ou internacional (o padrão) ou americano; a escolha fica gravada
+    registro                 # grava o diagnóstico em /sistema/registro.txt
+    desligar
+    reiniciar
 
 `cargo xtask imagem` e `cargo xtask rodar` recriam `dist/fusao.img` do zero: guarde
 antes o que quiser manter.
@@ -162,7 +172,9 @@ teste, por um defeito dele já corrigido.
 |---|---|
 | `loader` | Carregador UEFI |
 | `kernel` | Kernel |
-| `crates/base` | Memória, tabelas de páginas e leitura de ELF, testáveis fora do kernel |
+| `crates/base` | Memória, tabelas de páginas, disposições de teclado e leitura de ELF, testáveis fora do kernel |
+| `crates/acpi` | Leitura das tabelas ACPI |
+| `crates/usb` | Descritores, teclado, mouse e discos USB, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |

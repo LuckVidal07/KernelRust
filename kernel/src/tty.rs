@@ -47,7 +47,7 @@ fn edit(line: &mut String, echo: bool) -> Option<Edited> {
                 }
             }
             '\u{4}' | '\u{1a}' if line.is_empty() => return Some(Edited::End),
-            c if (c.is_ascii_graphic() || c == ' ') && line.len() < MAX_LINE => {
+            c if !c.is_control() && line.len() < MAX_LINE => {
                 line.push(c);
                 if echo {
                     print!("{c}");

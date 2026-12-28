@@ -1,37 +1,78 @@
 //! O volume de dados, compartilhado por todos os programas e pelo console.
 //!
-//! O kernel só monta uma partição criada pela própria ferramenta de imagem, e só
-//! enxerga o disco por uma janela limitada a ela. Nunca formata nada.
+//! O kernel só monta uma partição criada pela própria ferramenta de imagem, no disco de
+//! onde ele mesmo iniciou, e só enxerga o disco por uma janela limitada a ela. Nunca formata nada.
 
-use crate::ahci::{self, Disk};
-use crate::process;
-use crate::sync::Mutex;
+use crate::arch::timer;
+use crate::sync::{Mutex, wait};
+use crate::{ahci, println, process, usb};
 use abi::LaunchError;
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use base::bootinfo::BootInfo;
 use fs::gpt::{self, Slice};
-use fs::{DirEntry, FileId, Files, FsError, Info, OpenOptions, Volume};
+use fs::{Device, DirEntry, FileId, Files, FsError, Info, OpenOptions, Volume};
 
 type Res<T> = Result<T, FsError>;
 
+type Disk = Box<dyn Device + Send>;
+
 static VOLUME: Mutex<Option<Volume<Slice<Disk>>>> = Mutex::new(None);
 
-/// Procura os discos e monta a partição do Fusao. Devolve o modelo do disco.
-pub fn init() -> Option<String> {
-    for mut disk in ahci::disks() {
-        let parts = gpt::partitions(&mut disk).unwrap_or_default();
-        let Some(p) = parts.iter().find(|p| p.kind == gpt::BASIC_DATA && p.name == fs::PARTITION) else { continue };
-        let model = disk.model.clone();
-        match Volume::mount(Slice::new(disk, p)) {
-            Ok(v) => {
-                *VOLUME.lock() = Some(v);
-                return Some(model);
-            }
-            Err(e) => crate::log!("disco: partição de dados recusada: {e:?}"),
+/// Monta a partição de dados do disco de onde o sistema iniciou, e só dele. Devolve o
+/// modelo do disco.
+///
+/// Quem inicia por um dispositivo USB não quer que os discos internos sejam usados: nesse
+/// caso, os controladores deles nem são ligados.
+pub fn init(info: &BootInfo) -> Option<String> {
+    let mut found = Vec::new();
+    if !info.boot_usb {
+        found.extend(ahci::disks().into_iter().filter_map(|d| system_disk(d.model.clone(), Box::new(d), info)));
+        return mount(found);
+    }
+    // O pendrive pode levar alguns segundos para voltar depois que o controlador reinicia.
+    let limit = timer::ticks() + 10 * timer::HZ;
+    loop {
+        let new = usb::take_disks().into_iter();
+        found.extend(new.filter_map(|d| system_disk(d.model.clone(), Box::new(d), info)));
+        if !found.is_empty() || timer::ticks() > limit {
+            return mount(found);
+        }
+        wait(timer::HZ / 10, || false);
+        usb::update();
+    }
+}
+
+type Found = (String, Slice<Disk>);
+
+/// A partição de dados, se este for o disco do sistema.
+fn system_disk(model: String, mut disk: Disk, info: &BootInfo) -> Option<Found> {
+    let parts = gpt::partitions(&mut disk).unwrap_or_default();
+    if info.boot_partition == [0; 16] || !parts.iter().any(|p| p.id == info.boot_partition) {
+        return None;
+    }
+    let p = parts.iter().find(|p| p.kind == gpt::BASIC_DATA && p.name == fs::PARTITION)?;
+    Some((model, Slice::new(disk, p)))
+}
+
+fn mount(mut found: Vec<Found>) -> Option<String> {
+    if found.len() > 1 {
+        println!("Disco      há {} cópias idênticas do sistema ligadas; retire as outras", found.len());
+        return None;
+    }
+    let (model, part) = found.pop()?;
+    match Volume::mount(part) {
+        Ok(v) => {
+            *VOLUME.lock() = Some(v);
+            Some(model)
+        }
+        Err(e) => {
+            crate::log!("disco: partição de dados recusada: {e:?}");
+            None
         }
     }
-    None
 }
 
 /// Acesso ao volume, com uma operação de cada vez. Os programas do disco de boot aparecem

@@ -7,6 +7,9 @@ pub const WRITE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 /// Sem cache, para registradores de dispositivos.
 pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
+/// Escrita combinada, para a memória de vídeo: muito mais rápida que sem cache. Vale
+/// depois que o kernel ajusta a PAT; antes disso, é só um cache comum.
+pub const COMBINED: u64 = 1 << 3;
 const HUGE: u64 = 1 << 7;
 /// Página prometida, mas ainda sem quadro. É um dos bits que o processador ignora.
 const LAZY: u64 = 1 << 9;

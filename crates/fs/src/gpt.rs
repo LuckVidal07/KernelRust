@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
     pub kind: [u8; 16],
+    /// Identificador único desta partição.
+    pub id: [u8; 16],
     pub first: u64,
     pub sectors: u64,
     pub name: String,
@@ -64,7 +66,13 @@ pub fn partitions(dev: &mut impl Device) -> Result<Vec<Partition>, FsError> {
         }
         let units = e[56..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0);
         let name = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
-        out.push(Partition { kind: *e.first_chunk().unwrap(), first, sectors: last - first + 1, name });
+        out.push(Partition {
+            kind: *e.first_chunk().unwrap(),
+            id: e[16..32].try_into().unwrap(),
+            first,
+            sectors: last - first + 1,
+            name,
+        });
     }
     Ok(out)
 }

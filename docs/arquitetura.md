@@ -8,6 +8,24 @@
 3. O kernel instala segmentos, exceções, memória, vídeo e interrupções, executa o
    autoteste e abre o console.
 
+## Hardware
+
+Nada depende das peças antigas do PC, que placas atuais podem trazer desligadas.
+
+- **Interrupções:** APIC local e I/O APICs. O 8259 fica calado, e tudo o que o firmware
+  deixou ligado é bloqueado.
+- **Relógio:** o temporizador do APIC local, 100 vezes por segundo, acertado pelo temporizador
+  do ACPI ou, na falta dele, por HPET, 8254 ou CPUID, nesta ordem. São cinco medidas e vale a
+  do meio, porque o firmware pode interromper uma delas.
+- **Núcleos:** só um é usado. Os outros recebem um INIT e ficam à espera, porque o laço em que
+  alguns firmwares os deixam gasta energia sem parar.
+- **ACPI:** só as tabelas fixas. O AML não é executado; o estado de desligamento é procurado
+  no DSDT pelo nome `_S5_`.
+- **USB:** driver xHCI próprio, por consulta a cada tique, com hubs, teclados e mouses no
+  protocolo de boot do HID e discos SCSI por Bulk-Only. O que é ligado ou retirado com o sistema
+  funcionando é percebido. Portas atendidas só por EHCI, de PCs antigos, não funcionam.
+- **Vídeo:** a memória que o firmware entrega, em modo write-combining.
+
 ## Memória virtual
 
 A metade baixa fica inteira para os processos. O mapa da metade alta está em
@@ -92,7 +110,11 @@ Windows e Linux também o abrem e a especificação é pública.
 Proteções dos dados de quem usa:
 
 - O kernel só monta uma partição GPT do tipo "dados básicos" cujo nome seja
-  exatamente `Fusao dados`. Discos sem ela são apenas lidos na identificação.
+  exatamente `Fusao dados`, e só no disco de onde iniciou. O carregador informa o GUID da
+  partição de boot, e o disco precisa ter essa partição.
+- Iniciado por USB, o kernel nem liga os controladores dos discos internos.
+- Com duas cópias idênticas ligadas ao mesmo tempo, não há como saber qual é a certa: o
+  kernel não monta nenhuma.
 - Todo acesso passa por uma janela que não alcança setores fora dessa partição.
 - O kernel não sabe formatar nem criar partições; só `xtask`, em arquivos de imagem.
 - As escritas seguem uma ordem fixa. Desligar no meio de uma gravação perde essa
@@ -249,6 +271,7 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 - Na sandbox, a pasta de um programa é só de leitura para ele e a permissão vale para a
   pasta inteira, não para cada executável.
+- O teclado começa como Estados Unidos (Internacional), o de quem pediu o projeto.
 - O nome "Fusao" veio do nome do projeto.
 - Só x86_64 com UEFI. PCs que só têm BIOS antigo não iniciam.
 - O sistema se apresenta aos programas Windows como Windows 10, porque ferramentas
@@ -264,9 +287,11 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 ## Limites atuais
 
-Um só núcleo, teclado PS/2 em disposição americana, sem rede, USB ou discos
-NVMe e IDE. Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de
-uma placa virtio-gpu, e nenhum programa tem acesso à aceleração.
+Um só núcleo, sem rede e sem discos NVMe e IDE. Discos USB só com setores de 512 bytes.
+O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
+as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
+Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de uma placa
+virtio-gpu, e nenhum programa tem acesso à aceleração.
 O relógio tem resolução de 10 ms.
 
 ## Próximos passos sugeridos
@@ -276,8 +301,9 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
-4. Rede, com uma permissão própria na sandbox.
-5. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+4. Discos NVMe e vários núcleos.
+5. Rede, com uma permissão própria na sandbox.
+6. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
    firmware assinado pelo fabricante.
-6. Programas de 32 bits.
+7. Programas de 32 bits.
