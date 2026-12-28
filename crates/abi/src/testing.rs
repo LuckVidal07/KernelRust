@@ -1,7 +1,10 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
 use crate::io::Locked;
-use crate::{Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services, Start};
+use crate::{
+    Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services,
+    Start,
+};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
 use std::collections::BTreeMap;

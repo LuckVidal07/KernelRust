@@ -238,10 +238,7 @@ impl Open {
     pub fn pipe() -> [Arc<Self>; 2] {
         let c = Channel::new(false);
         let end = |ends: Ends, read| Self::device(Kind::Pipe(Locked::new(ends)), read, !read);
-        [
-            end(Ends { input: Some(c.clone()), output: None }, true),
-            end(Ends { input: None, output: Some(c) }, false),
-        ]
+        [end(Ends { input: Some(c.clone()), output: None }, true), end(Ends { input: None, output: Some(c) }, false)]
     }
     pub fn is_console(&self) -> bool {
         matches!(self.kind, Kind::Console)

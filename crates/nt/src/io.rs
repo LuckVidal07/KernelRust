@@ -83,7 +83,15 @@ impl NtProcess {
     }
 
     /// Anuncia o fim de uma operação.
-    fn complete(&mut self, open: &Open, thread: u32, n: Notice, now: bool, (s, done): (u32, u32), sys: &mut dyn Services) -> Res {
+    fn complete(
+        &mut self,
+        open: &Open,
+        thread: u32,
+        n: Notice,
+        now: bool,
+        (s, done): (u32, u32),
+        sys: &mut dyn Services,
+    ) -> Res {
         let mut b = [0; 16];
         b[..4].copy_from_slice(&s.to_le_bytes());
         b[8..12].copy_from_slice(&done.to_le_bytes());
@@ -163,7 +171,13 @@ impl NtProcess {
     }
 
     /// Espera o fim da operação de um bloco, ou de todas de um handle.
-    pub fn until_done(&mut self, block: Option<u64>, time: u64, h: u64, sys: &mut dyn Services) -> Result<Outcome, u32> {
+    pub fn until_done(
+        &mut self,
+        block: Option<u64>,
+        time: u64,
+        h: u64,
+        sys: &mut dyn Services,
+    ) -> Result<Outcome, u32> {
         let busy = match block {
             Some(b) => self.pending.iter().any(|o| o.notice.block == b),
             None => self.moving(h),
@@ -224,7 +238,15 @@ impl NtProcess {
         }
     }
 
-    fn step(&mut self, open: &Arc<Open>, action: Action, addr: u64, len: u32, done: &mut u32, sys: &mut dyn Services) -> Step {
+    fn step(
+        &mut self,
+        open: &Arc<Open>,
+        action: Action,
+        addr: u64,
+        len: u32,
+        done: &mut u32,
+        sys: &mut dyn Services,
+    ) -> Step {
         let result = match action {
             Action::Read if open.is_console() => self.read_console(addr, len, sys),
             Action::Read => self.read_pipe(open, addr, len, done, sys),

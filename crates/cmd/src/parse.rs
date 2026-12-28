@@ -12,8 +12,17 @@ pub enum Node {
     Or(Box<Node>, Box<Node>),
     /// Textos originais, um por programa: cada um roda em outro interpretador.
     Pipe(Vec<String>),
-    If { not: bool, condition: Condition, then: Box<Node>, other: Option<Box<Node>> },
-    For { variable: char, items: Items, body: Box<Node> },
+    If {
+        not: bool,
+        condition: Condition,
+        then: Box<Node>,
+        other: Option<Box<Node>>,
+    },
+    For {
+        variable: char,
+        items: Items,
+        body: Box<Node>,
+    },
     Redirected(Box<Node>, Vec<Redirect>),
 }
 
@@ -24,7 +33,12 @@ pub enum Condition {
     /// O último código é maior ou igual.
     ErrorLevel(String),
     /// Operador em maiúsculas (`==`, `EQU`…) e se ignora maiúsculas.
-    Compare { left: String, op: String, right: String, fold: bool },
+    Compare {
+        left: String,
+        op: String,
+        right: String,
+        fold: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,7 +142,10 @@ impl Parser {
     /// Palavra reservada, seguida de algo que não a continue.
     fn keyword(&mut self, word: &str) -> bool {
         let n = word.len();
-        let same = word.chars().enumerate().all(|(i, c)| self.text.get(self.at + i).is_some_and(|t| t.eq_ignore_ascii_case(&c)));
+        let same = word
+            .chars()
+            .enumerate()
+            .all(|(i, c)| self.text.get(self.at + i).is_some_and(|t| t.eq_ignore_ascii_case(&c)));
         let ends = self.text.get(self.at + n).is_none_or(|&c| c.is_whitespace() || c == '(' || c == '"' || c == '/');
         if same && ends {
             self.at += n;
@@ -460,7 +477,10 @@ mod tests {
             parse("cd . && x -o \"a & b\" || y").unwrap(),
             Node::Or(b(Node::And(b(s("cd . ")), b(s("x -o \"a & b\" ")))), b(s("y")))
         );
-        assert_eq!(parse("a ^& b|c 'x|y'|d").unwrap(), Node::Pipe(vec!["a ^& b".into(), "c 'x".into(), "y'".into(), "d".into()]));
+        assert_eq!(
+            parse("a ^& b|c 'x|y'|d").unwrap(),
+            Node::Pipe(vec!["a ^& b".into(), "c 'x".into(), "y'".into(), "d".into()])
+        );
         assert_eq!(parse("echo a^&b").unwrap(), s("echo a&b"));
         assert_eq!(parse("echo ok)").unwrap(), s("echo ok)"));
         assert_eq!(parse("").unwrap(), Node::Sequence(vec![]));
@@ -522,7 +542,9 @@ mod tests {
                 body: b(s("echo %i"))
             }
         );
-        let Node::For { items, .. } = parse("for /f \"tokens=1,2\" %a in ('dir (x)') do echo").unwrap() else { panic!() };
+        let Node::For { items, .. } = parse("for /f \"tokens=1,2\" %a in ('dir (x)') do echo").unwrap() else {
+            panic!()
+        };
         assert_eq!(items, Items::Lines { options: "\"tokens=1,2\"".into(), source: "'dir (x)'".into() });
         assert_eq!(parse("if 1"), Err(Error::Incomplete));
         assert_eq!(parse("rem a & b | (\necho").unwrap(), Node::Sequence(vec![Node::Sequence(vec![]), s("echo")]));
@@ -532,7 +554,10 @@ mod tests {
     /// Nenhum texto pode derrubar o interpretador.
     #[test]
     fn any_text() {
-        let pieces = ["(", ")", "&", "&&", "|", "||", "\"", "^", " ", "\n", "if ", "for ", "%a", " in ", "do ", ">", "<", "2", "x", "else ", "not ", "==", "/f "];
+        let pieces = [
+            "(", ")", "&", "&&", "|", "||", "\"", "^", " ", "\n", "if ", "for ", "%a", " in ", "do ", ">", "<", "2",
+            "x", "else ", "not ", "==", "/f ",
+        ];
         let mut seed = 1u64;
         for _ in 0..200_000 {
             let mut t = String::new();

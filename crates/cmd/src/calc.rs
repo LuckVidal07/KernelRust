@@ -73,10 +73,13 @@ impl<V: Variables> Calc<'_, V> {
         self.binary(0)
     }
     fn value(&self, name: &str) -> i32 {
-        self.variables.get(name).and_then(|v| match v.trim().strip_prefix('-') {
-            Some(v) => number(v).map(i32::wrapping_neg),
-            None => number(v.trim()),
-        }).unwrap_or(0)
+        self.variables
+            .get(name)
+            .and_then(|v| match v.trim().strip_prefix('-') {
+                Some(v) => number(v).map(i32::wrapping_neg),
+                None => number(v.trim()),
+            })
+            .unwrap_or(0)
     }
 
     fn binary(&mut self, level: usize) -> Option<i32> {

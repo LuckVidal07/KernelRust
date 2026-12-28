@@ -62,7 +62,9 @@ impl Actions {
     }
     /// Depois de `exec`, só o que era ignorado continua assim.
     pub fn after_exec(&self) -> Self {
-        Self(self.0.map(|a| Action { handler: if a.handler == IGNORE { IGNORE } else { DEFAULT }, ..Action::default() }))
+        Self(
+            self.0.map(|a| Action { handler: if a.handler == IGNORE { IGNORE } else { DEFAULT }, ..Action::default() }),
+        )
     }
 }
 

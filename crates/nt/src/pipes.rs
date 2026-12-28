@@ -160,8 +160,7 @@ impl NtProcess {
             }
             let free = n.instances.iter_mut().find(|i| i.stage == Stage::Free);
             let i = free.ok_or(status::PIPE_NOT_AVAILABLE)?;
-            let [to_server, to_client] =
-                [1, 2].map(|d| (n.directions & d != 0).then(|| Channel::new(n.messages)));
+            let [to_server, to_client] = [1, 2].map(|d| (n.directions & d != 0).then(|| Channel::new(n.messages)));
             let server = i.server.upgrade().ok_or(status::OBJECT_NAME_NOT_FOUND)?;
             if let Kind::Pipe(e) = &server.kind {
                 e.with(|e| *e = Ends { input: to_server.clone(), output: to_client.clone() });

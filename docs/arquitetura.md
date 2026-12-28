@@ -46,6 +46,10 @@ permissões nas tabelas de páginas e acessa a memória pela janela de RAM. Por 
 SMAP fica sempre ligado. Páginas graváveis e executáveis são recusadas, o que
 impede, por enquanto, programas com compilador JIT.
 
+Um programa pode iniciar outro, do mesmo sistema ou do outro. Os dois compartilham só o
+que foi herdado de propósito: arquivos abertos, canos e, no Windows, objetos com nome.
+O limite é de 128 programas ao mesmo tempo.
+
 As posições do programa, da pilha e da memória são sorteadas quando o processador
 tem RDRAND. Sem ele, ficam fixas, e `getrandom` é recusada em vez de devolver bytes
 previsíveis.
@@ -77,8 +81,8 @@ PE vai para NT, ELF vai para Linux.
 
 - **Linux:** a interface estável são as chamadas de sistema, documentadas
   publicamente. A camada as implementa direto. Hoje atende memória, console, arquivos,
-  tempo, identificação e threads (`clone` e `futex`). Faltam `fork`, `exec` e entrega
-  de sinais.
+  tempo, identificação, threads (`clone` e `futex`), processos (`fork`, `vfork`,
+  `execve`, `wait4`), canos e sinais.
 - **NT/Win32:** a interface estável são as DLLs, não os números de chamada, que
   mudam entre versões do Windows. As DLLs são próprias, em Rust, com números de chamada
   nossos. O kernel mapeia o programa e a `ntdll`; ela, já com as permissões do programa,
@@ -105,6 +109,23 @@ nome dela e encerra o programa. Um pedido que ainda não pode
 ser atendido devolve um erro do Windows. As poucas exceções, aceitas sem efeito porque
 programas comuns param sem elas, estão nos limites abaixo.
 
+### Programas que iniciam outros
+
+- **Linux:** `fork` copia na hora toda a memória usada pelo programa; `vfork` e
+  `posix_spawn` compartilham a memória até o `execve`, como no Linux. Roteiros com `#!`
+  chamam o interpretador indicado.
+- **Windows:** o kernel monta o processo novo de uma vez, com os handles herdáveis ou só os
+  da lista pedida. `.bat` e `.cmd` passam pelo `cmd.exe`, que é próprio e está em
+  `C:\Windows\System32`. Operações em segundo plano (`OVERLAPPED`) funcionam em canos,
+  com eventos, rotinas de conclusão ou portas de conclusão.
+- **Entre os dois:** um programa Linux chama um `.exe` pelo caminho, e um programa Windows
+  chama um programa Linux do mesmo jeito. Sem caminho, `ola` é primeiro `ola.exe`, como
+  no Windows; `C:\bin\ola` é o de Linux. Passam a entrada, a saída, a saída de erros, as
+  variáveis de ambiente, a pasta atual e o código de saída.
+
+Os programas do disco de boot aparecem em `/bin` (Linux) e `/windows/system32` (Windows)
+quando são chamados pelo nome, mas não na listagem dessas pastas.
+
 ### Exceções no Windows
 
 Quando um programa Windows causa uma falha, o kernel guarda os registradores dele na
@@ -121,14 +142,25 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 - `clone` só cria threads. `futex` atende esperar, acordar e transferir; mutexes com
   herança de prioridade ou "robustos" não são atendidos.
-- Um sinal sempre encerra o programa inteiro.
+- Os sinais que param um programa (`SIGSTOP`, `SIGTSTP`) são ignorados.
+- A máscara de sinais de `ppoll` e `pselect` é ignorada.
+- Os tempos de processador em `wait4`, `times` e `getrusage` não são medidos.
 
 ### Limites da camada Windows
 
 - Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
 - Da `msvcp140`, existem as exceções padrão, `exception_ptr`, mutexes, variáveis de
   condição e threads. Faltam `iostream` e `locale`.
-- `CreateProcess` e canos (`CreatePipe`, `CreateNamedPipe`) são recusados.
+- Só há um console: pedir outro (`CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`) é aceito, mas o
+  programa novo usa o mesmo. A função dada a `SetConsoleCtrlHandler` nunca é chamada:
+  Ctrl+C encerra os programas Windows, também os que estão em segundo plano.
+- Dos limites de um grupo de processos (`JobObject`), valem encerrar todos ao fechar e
+  deixar sair do grupo. Os outros são recusados.
+- Memória compartilhada com nome entre programas não existe: `OpenFileMapping` falha.
+- `SetWaitableTimer` com rotina de conclusão é recusada.
+- Os descritores do C acima de 2 não passam ao programa iniciado; os handles passam.
+- `asyncio` do Python não inicia, porque depende de rede.
+- O `cmd.exe` não tem `start` com janela, associações de arquivos nem `more`.
 - Um arquivo mapeado na memória é uma cópia: as alterações voltam ao disco em
   `FlushViewOfFile` ou `UnmapViewOfFile`, e outro programa não as vê antes disso.
 - `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
@@ -142,10 +174,7 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - O valor FLS de uma fibra parada não é limpo quando a posição é liberada.
 - Os sinais do C (`signal`) só chegam por `raise` e `abort`.
 - Sem janelas.
-- Eventos, mutexes e semáforos funcionam só dentro do programa que os criou: nomes são
-  aceitos e ignorados.
-- `SuspendThread` e temporizadores de espera sempre falham, e `TerminateThread` só encerra
-  a própria thread.
+- `SuspendThread` sempre falha, e `TerminateThread` só encerra a própria thread.
 - `longjmp` restaura os registradores, sem executar blocos `__finally` nem destrutores
   no caminho.
 - Abrir um arquivo sem compartilhá-lo não impede outro programa de abri-lo.
@@ -171,15 +200,14 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 Um só núcleo, teclado PS/2 em disposição americana, sem rede, USB ou discos
 NVMe e IDE. Os horários dos arquivos são gravados em UTC. O vídeo é o que o firmware entrega, sem aceleração.
-O relógio tem resolução de 10 ms. O console tem eco sempre ligado, então
-programas que controlam o próprio eco mostram o texto duas vezes.
+O relógio tem resolução de 10 ms.
 
 ## Próximos passos sugeridos
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Sinais, `fork`, `exec` e programas dinâmicos no Linux.
-2. `CreateProcess` e canos no Windows, que ninja e cmake exigem.
+1. Isolamento por programa (sandbox), com permissões escolhidas por quem usa.
+2. Programas dinâmicos no Linux.
 3. `iostream` e `locale` da `msvcp140`.
 4. Janelas e desenho (`user32` e `gdi32`), com mouse.
 5. Rede.

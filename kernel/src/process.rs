@@ -33,7 +33,11 @@ static BOOT_TIME: AtomicU64 = AtomicU64::new(0);
 enum State {
     Ready,
     /// `seen`: valor de `EVENTS` quando a condição foi conferida.
-    Waiting { until: Option<u64>, input: bool, seen: Option<u64> },
+    Waiting {
+        until: Option<u64>,
+        input: bool,
+        seen: Option<u64>,
+    },
     Exited,
 }
 
@@ -482,11 +486,18 @@ pub fn words(line: &str) -> Vec<String> {
 }
 
 /// Executa uma linha como `ola um dois`, a pedido do console. O programa é procurado no
-/// disco de boot e depois, a partir de `cwd`, no disco de dados.
+/// disco de boot e depois, a partir de `cwd`, no disco de dados. `.exe` pode ser omitido.
 pub fn spawn(line: &str, cwd: &str) -> Result<Arc<Life>, LaunchError> {
     let mut args = words(line);
     let name = args.first_mut().filter(|n| !n.is_empty()).ok_or(LaunchError::NotFound)?;
-    let program = match programs().find(|p| p.0.eq_ignore_ascii_case(name)) {
+    let find = |name: &str| programs().find(|p| p.0.eq_ignore_ascii_case(name));
+    let mut found = find(name);
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    if found.is_none() && !last.contains('.') && Files::stat(&mut disk::Shared, &resolve(cwd, name)).is_err() {
+        name.push_str(".exe");
+        found = find(name);
+    }
+    let program = match found {
         Some((name, image)) => disk::boot_path(name, image),
         None => {
             *name = resolve(cwd, name);
@@ -791,6 +802,27 @@ pub fn kill(life: &Life) {
     SCHEDULER.lock().kill(life.pid, INTERRUPTED);
 }
 
+/// Programas em execução: número, threads e nome.
+pub fn running() -> Vec<(u32, usize, String)> {
+    let mut found: Vec<(u32, usize, Arc<Shared>)> = Vec::new();
+    for t in &SCHEDULER.lock().tasks {
+        let (Some(p), false) = (&t.process, matches!(t.state, State::Exited)) else { continue };
+        match found.iter_mut().find(|f| f.0 == t.pid) {
+            Some(f) => f.1 += 1,
+            None => found.push((t.pid, 1, p.clone())),
+        }
+    }
+    found.into_iter().map(|(pid, threads, p)| (pid, threads, p.name.lock().clone())).collect()
+}
+
+/// Encerra o programa de número `pid`. `false` se não houver.
+pub fn stop(pid: u32) -> bool {
+    let mut s = SCHEDULER.lock();
+    let exists = s.record(pid).is_some();
+    s.kill(pid, INTERRUPTED);
+    exists
+}
+
 /// Dá a vez aos programas ou, se nenhum puder rodar, dorme até algo acontecer.
 pub fn idle() {
     sweep();
@@ -831,9 +863,8 @@ pub extern "sysv64" fn syscall(f: &mut trap::Frame) {
     let mut first = true;
     let (outcome, prepared) = loop {
         let seen = EVENTS.load(Ordering::Relaxed);
-        let (outcome, after) = with_layer(&process(), f, |p, sys| {
-            if first { p.syscall(&regs, sys) } else { p.resume(&regs, sys) }
-        });
+        let (outcome, after) =
+            with_layer(&process(), f, |p, sys| if first { p.syscall(&regs, sys) } else { p.resume(&regs, sys) });
         first = false;
         match outcome {
             Outcome::Wait { until, input, shared } => {

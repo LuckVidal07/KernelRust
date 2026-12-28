@@ -127,9 +127,15 @@ impl Files for Shared {
             if let Some((i, image)) = boot(path) {
                 return Ok(boot_info(i, image));
             }
-            let folder = ["/bin", "/windows", "/windows/system32"].iter().position(|p| p.eq_ignore_ascii_case(path));
+            let folder =
+                ["/", "/bin", "/windows", "/windows/system32"].iter().position(|p| p.eq_ignore_ascii_case(path));
             let i = folder.ok_or(e)? as u64;
-            Ok(Info { size: 0, directory: true, modified: process::boot_time(), id: u64::from(BOOT) << 32 | 1 << 31 | i })
+            Ok(Info {
+                size: 0,
+                directory: true,
+                modified: process::boot_time(),
+                id: u64::from(BOOT) << 32 | 1 << 31 | i,
+            })
         })
     }
     fn set_modified(&mut self, path: &str, unix: u64) -> Res<()> {

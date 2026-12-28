@@ -291,6 +291,11 @@ impl Table {
         }
     }
 
+    pub fn set_nonblocking(&mut self, fd: u64, on: bool) -> Res {
+        self.open(fd)?.at.with(|p| p.nonblocking = on);
+        Ok(0)
+    }
+
     pub fn ready(&self, fd: u64, sys: &mut dyn Services) -> Result<Ready, Errno> {
         let o = self.open(fd)?;
         Ok(match &o.kind {
@@ -333,11 +338,7 @@ impl Table {
         if text.is_empty() {
             return Err(Noent);
         }
-        let base = if text.starts_with('/') || dir as i32 == AT_FDCWD {
-            self.cwd.clone()
-        } else {
-            self.folder(dir)?
-        };
+        let base = if text.starts_with('/') || dir as i32 == AT_FDCWD { self.cwd.clone() } else { self.folder(dir)? };
         Ok((path::join(&base, &text), text.ends_with('/')))
     }
 
@@ -619,15 +620,7 @@ impl Table {
     }
 
     /// `before` é o que uma escrita interrompida pela espera já tinha entregado.
-    pub fn write(
-        &mut self,
-        fd: u64,
-        addr: u64,
-        len: u64,
-        at: At,
-        before: &mut u64,
-        sys: &mut dyn Services,
-    ) -> Res {
+    pub fn write(&mut self, fd: u64, addr: u64, len: u64, at: At, before: &mut u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
         if !o.write {
             return Err(Badf);

@@ -1531,7 +1531,11 @@ pub unsafe extern "C" fn _pipe(fds: *mut [i32; 2], _size: u32, flags: i32) -> i3
         let a = open_descriptor(flags & O_BINARY, |_, _, _| read);
         let b = if a < 0 { -1 } else { open_descriptor(flags & O_BINARY, |_, _, _| write) };
         if b < 0 {
-            if a >= 0 { _close(a) } else { k32::CloseHandle(read) };
+            if a >= 0 {
+                _close(a)
+            } else {
+                k32::CloseHandle(read)
+            };
             k32::CloseHandle(write);
             return -1;
         }

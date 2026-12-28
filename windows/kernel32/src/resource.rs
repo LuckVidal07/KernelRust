@@ -136,7 +136,8 @@ impl Image {
 }
 
 fn find(module: usize, kind: &Key, name: &Key, language: u16) -> usize {
-    let found = Image::of(module).ok_or(DATA_NOT_FOUND).and_then(|i| Ok(i.bytes[i.find(kind, name, language)?..].as_ptr()));
+    let found =
+        Image::of(module).ok_or(DATA_NOT_FOUND).and_then(|i| Ok(i.bytes[i.find(kind, name, language)?..].as_ptr()));
     found.map_or_else(|e| fail(e) as usize, |p| p.addr())
 }
 
@@ -225,9 +226,8 @@ pub fn open(name: &[u16]) -> usize {
         return 0;
     }
     let image = Image::of(base | 1);
-    let is_program = image.is_some_and(|i| {
-        i.u16(0) == Some(0x5a4d) && i.u32(0x3c).and_then(|pe| i.u32(pe)) == Some(0x4550)
-    });
+    let is_program =
+        image.is_some_and(|i| i.u16(0) == Some(0x5a4d) && i.u32(0x3c).and_then(|pe| i.u32(pe)) == Some(0x4550));
     if !is_program {
         mapping::UnmapViewOfFile(base);
         return fail(193) as usize; // ERROR_BAD_EXE_FORMAT

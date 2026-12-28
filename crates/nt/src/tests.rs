@@ -2,8 +2,8 @@
 
 use crate::syscall::tests::*;
 use crate::syscall::{NtProcess, read_u64};
-use abi::testing::Fake;
 use abi::fs::Files as _;
+use abi::testing::Fake;
 use abi::{Memory, Outcome, Process, Prot, Services};
 use alloc::sync::Arc;
 use base::layout::PAGE;

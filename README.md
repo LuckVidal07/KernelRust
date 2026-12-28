@@ -3,13 +3,14 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.7.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.8.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
-leem e gravam os mesmos arquivos em um disco SATA. Do lado Windows, rodam programas já
-compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff e uv. Ainda
-**não** há janelas, rede, programas de 32 bits nem um programa que inicia outro. No
-Linux, só rodam programas estáticos.
+leem e gravam os mesmos arquivos em um disco SATA. Um programa pode iniciar outro, também
+do outro sistema, e trocar dados com ele por canos. Do lado Windows, rodam programas já
+compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
+ninja. Ainda **não** há janelas, rede nem programas de 32 bits. No Linux, só rodam
+programas estáticos.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -33,8 +34,12 @@ No console, digite `ajuda`. Para começar:
     excecoes.exe
     biblioteca.exe
     violar.exe kernel
+    cmd
+    cmd /c "C:\bin\ola & ola.exe"
 
-`threads`, `excecoes.exe` e `biblioteca.exe` são testes: não mostram nada quando dá tudo certo.
+`threads`, `processos`, `excecoes.exe` e `biblioteca.exe` são testes: não mostram nada quando
+dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
+`tarefas` lista os programas em execução, e `encerrar NÚMERO` encerra um deles.
 
 ## Arquivos
 
@@ -64,8 +69,8 @@ instalar nada da Microsoft. Se um programa chamar uma função que ainda não ex
 sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format) nem o que depende de iniciar outro programa: o ninja lista o que faria, mas
-não compila, e o cmake só executa roteiros (`-P`).
+clang-format) nem o que depende de rede. O cmake e o ninja já compilam projetos em C com
+um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
 pelo caminho, como `/prog/meu.exe`. Ou coloque-os na pasta `extras` antes de
@@ -88,6 +93,7 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 | `kernel` | Kernel |
 | `crates/base` | Memória, tabelas de páginas e leitura de ELF, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
+| `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/abi` | Contrato entre o kernel e as camadas |
 | `crates/linux` | Camada Linux |
 | `crates/nt` | Camada NT, parte do kernel |

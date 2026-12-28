@@ -484,8 +484,8 @@ fn commit(m: &mut dyn Memory, base: u64, len: u64, prot: Prot, fresh: bool) -> R
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use abi::testing::Fake;
     use abi::fs::Files as _;
+    use abi::testing::Fake;
     use ntabi::{STDIN, STDOUT, info};
 
     pub const AREA: u64 = 0x10_0000;

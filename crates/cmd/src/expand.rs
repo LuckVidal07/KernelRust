@@ -205,11 +205,17 @@ mod tests {
     fn variables() {
         let line = |t| percent(t, None, &get, &full);
         assert_eq!(line("x %a% %D%\\y %nada% 100% %i"), "x valor é um C:\\x\\y %nada% 100% %i");
-        assert_eq!(line("%a:~0,5%|%a:~-2%|%a:~2,-3%|%a:UM=dois%|%a:*r=%|%a:~9,99%"), "valor|um|lor é|valor é dois| é um|m");
+        assert_eq!(
+            line("%a:~0,5%|%a:~-2%|%a:~2,-3%|%a:UM=dois%|%a:*r=%|%a:~9,99%"),
+            "valor|um|lor é|valor é dois| é um|m"
+        );
         assert_eq!(line("%nada%a%"), "%nadavalor é um");
         let args = ["r.bat", "\"a b.txt\"", "c"].map(String::from);
         let script = |t| percent(t, Some(&args), &get, &full);
-        assert_eq!(script("%1 %~1 %~nx1 %~dp0 %* %3. %%i %nada%."), "\"a b.txt\" a b.txt a b.txt C:\\b\\ \"a b.txt\" c . %i .");
+        assert_eq!(
+            script("%1 %~1 %~nx1 %~dp0 %* %3. %%i %nada%."),
+            "\"a b.txt\" a b.txt a b.txt C:\\b\\ \"a b.txt\" c . %i ."
+        );
         assert_eq!(delayed("a!A!b!x!c", &get), "avalor é umbc");
         let v = [('i', "p\\q.c".to_string()), ('n', "z".to_string())];
         assert_eq!(loops("%i %~ni %~xi %n %~fn %z%", &v, &full), "p\\q.c q .c z C:\\b\\z %z%");

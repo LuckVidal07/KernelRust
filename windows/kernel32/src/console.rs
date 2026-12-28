@@ -1,6 +1,6 @@
+use crate::io::{finish, read, write};
 use crate::*;
 use core::ptr::null;
-use crate::io::{finish, read, write};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const UTF8: u32 = 65001;

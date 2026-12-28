@@ -336,9 +336,9 @@ pub fn device(h: u64) -> Res<(u32, bool)> {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetFileType(h: u64) -> u32 {
     match device(h) {
-        Ok((7, _)) => 1, // FILE_TYPE_DISK
+        Ok((7, _)) => 1,    // FILE_TYPE_DISK
         Ok((0x11, _)) => 3, // FILE_TYPE_PIPE
-        Ok(_) => 2, // FILE_TYPE_CHAR
+        Ok(_) => 2,         // FILE_TYPE_CHAR
         Err(e) => fail(e) as u32,
     }
 }

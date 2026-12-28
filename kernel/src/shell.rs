@@ -35,10 +35,20 @@ fn execute(line: &str, cwd: &mut String) {
         }
         return;
     }
+    if command == "encerrar" {
+        match rest.trim().parse() {
+            Ok(pid) if process::stop(pid) => {}
+            Ok(pid) => println!("encerrar: nenhum programa com o número {pid}"),
+            Err(_) => println!("uso: encerrar NÚMERO (veja em \"tarefas\")"),
+        }
+        return;
+    }
     match line {
         "" => {}
         "ajuda" => {
             println!("programas  lista os programas do disco");
+            println!("tarefas    lista os programas em execução");
+            println!("encerrar   encerra um programa pelo número: encerrar 950");
             println!("memoria    uso de memória");
             println!("tempo      há quanto tempo o sistema está ligado");
             println!("camadas    situação das camadas de compatibilidade");
@@ -62,6 +72,14 @@ fn execute(line: &str, cwd: &mut String) {
         "programas" => {
             for (name, data) in process::commands() {
                 println!("{name:12} {} KiB", data.len().div_ceil(1024));
+            }
+        }
+        "tarefas" => {
+            for (pid, threads, name) in process::running() {
+                match threads {
+                    1 => println!("{pid:6}  {name}"),
+                    n => println!("{pid:6}  {name} ({n} threads)"),
+                }
             }
         }
         "memoria" => {

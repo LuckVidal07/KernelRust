@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn stack_follows_abi() {
         let top = 0x7000_0000;
-        let (sp, b) = 
+        let (sp, b) =
             initial_stack(top, &[b"ola".to_vec(), "ação".into()], &[b"A=1".to_vec()], &[(6, 4096)], &[9; 16]).unwrap();
         assert_eq!(sp % 16, 0);
         assert!(sp + b.len() as u64 <= top);

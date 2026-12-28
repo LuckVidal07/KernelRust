@@ -438,13 +438,7 @@ pub extern "system" fn WaitForMultipleObjects(n: u32, handles: *const u64, all: 
     WaitForMultipleObjectsEx(n, handles, all, ms, 0)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn WaitForMultipleObjectsEx(
-    n: u32,
-    handles: *const u64,
-    all: i32,
-    ms: u32,
-    alertable: i32,
-) -> u32 {
+pub extern "system" fn WaitForMultipleObjectsEx(n: u32, handles: *const u64, all: i32, ms: u32, alertable: i32) -> u32 {
     let deadline = Deadline::new(ms);
     let any = u32::from(all == 0);
     // SAFETY: o kernel confere a lista.
@@ -488,9 +482,7 @@ pub unsafe fn create(security: usize, name: *const u16, go: impl FnOnce(*mut u64
 pub unsafe fn open(kind: u32, inherit: i32, name: *const u16) -> u64 {
     let mut h = 0;
     // SAFETY: contrato das funções que chamam esta.
-    let r = unsafe {
-        io::with_attributes(apoio::wstr(name), inherit != 0, |o| nt::FusaoOpenNamed(&mut h, o, kind))
-    };
+    let r = unsafe { io::with_attributes(apoio::wstr(name), inherit != 0, |o| nt::FusaoOpenNamed(&mut h, o, kind)) };
     if r.map_or_else(fail, check) != 0 { h } else { 0 }
 }
 /// Nome em UTF-16 de uma função `A`, que pode faltar.

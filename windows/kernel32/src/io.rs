@@ -125,18 +125,14 @@ unsafe fn begin_routine(over: *mut u64, go: impl FnOnce(usize, *mut [u64; 2], *c
 pub unsafe extern "system" fn ReadFileEx(h: u64, buf: *mut u8, len: u32, over: *mut u64, f: usize) -> i32 {
     // SAFETY: contrato da função.
     unsafe {
-        begin_routine(over, |routine, io, at| {
-            nt::NtReadFile(h, 0, routine as u64, f as u64, io, buf, len, at, null())
-        })
+        begin_routine(over, |routine, io, at| nt::NtReadFile(h, 0, routine as u64, f as u64, io, buf, len, at, null()))
     }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WriteFileEx(h: u64, buf: *const u8, len: u32, over: *mut u64, f: usize) -> i32 {
     // SAFETY: idem.
     unsafe {
-        begin_routine(over, |routine, io, at| {
-            nt::NtWriteFile(h, 0, routine as u64, f as u64, io, buf, len, at, null())
-        })
+        begin_routine(over, |routine, io, at| nt::NtWriteFile(h, 0, routine as u64, f as u64, io, buf, len, at, null()))
     }
 }
 
@@ -238,9 +234,7 @@ unsafe fn take(port: u64, out: *mut Entry, cap: u32, ms: u32, alertable: bool) -
     let deadline = Deadline::new(ms);
     let mut n = 0;
     // SAFETY: contrato das funções que chamam esta.
-    let s = alerted(unsafe {
-        nt::NtRemoveIoCompletionEx(port, out, cap, &mut n, deadline.ptr(ms), alertable.into())
-    });
+    let s = alerted(unsafe { nt::NtRemoveIoCompletionEx(port, out, cap, &mut n, deadline.ptr(ms), alertable.into()) });
     match s {
         0 => n,
         status::TIMEOUT => fail(WAIT_TIMEOUT) as u32,
@@ -544,12 +538,18 @@ pub unsafe extern "system" fn GetNamedPipeInfo(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetNamedPipeServerProcessId(h: u64, out: *mut u32) -> i32 {
     // SAFETY: contrato da função.
-    words::<12>(h, info::PIPE_LOCAL).map_or(FALSE, |w| unsafe { out.write(w[10]); TRUE })
+    words::<12>(h, info::PIPE_LOCAL).map_or(FALSE, |w| unsafe {
+        out.write(w[10]);
+        TRUE
+    })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetNamedPipeClientProcessId(h: u64, out: *mut u32) -> i32 {
     // SAFETY: idem.
-    words::<12>(h, info::PIPE_LOCAL).map_or(FALSE, |w| unsafe { out.write(w[11]); TRUE })
+    words::<12>(h, info::PIPE_LOCAL).map_or(FALSE, |w| unsafe {
+        out.write(w[11]);
+        TRUE
+    })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn TransactNamedPipe(

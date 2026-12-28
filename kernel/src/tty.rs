@@ -24,8 +24,7 @@ struct Input {
     prompt: bool,
 }
 
-static INPUT: Lock<Input> =
-    Lock::new(Input { partial: String::new(), ready: Vec::new(), end: false, prompt: false });
+static INPUT: Lock<Input> = Lock::new(Input { partial: String::new(), ready: Vec::new(), end: false, prompt: false });
 
 enum Edited {
     Line,

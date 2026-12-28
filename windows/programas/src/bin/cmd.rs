@@ -304,8 +304,11 @@ fn locate(name: &str) -> Option<String> {
     // Sem extensão, um programa Linux.
     endings.insert(if last.contains('.') { 0 } else { endings.len() }, "");
     let path = environment("PATH").unwrap_or_default();
-    let folders: Vec<&str> =
-        if name.len() > last.len() { vec![""] } else { core::iter::once(".").chain(path.split(';')).chain(["C:\\bin"]).collect() };
+    let folders: Vec<&str> = if name.len() > last.len() {
+        vec![""]
+    } else {
+        core::iter::once(".").chain(path.split(';')).chain(["C:\\bin"]).collect()
+    };
     folders.into_iter().find_map(|f| {
         let f = f.trim_matches('"');
         endings.iter().find_map(|e| {
@@ -1119,7 +1122,10 @@ impl Shell {
         let to = if groups.len() == 2 { groups[1][0].clone() } else { ".".into() };
         let mut sources = groups.swap_remove(0);
         let joined = sources.len() > 1;
-        sources = sources.iter().flat_map(|s| Self::matching(&if is_folder(s) { format!("{s}\\*") } else { s.clone() })).collect();
+        sources = sources
+            .iter()
+            .flat_map(|s| Self::matching(&if is_folder(s) { format!("{s}\\*") } else { s.clone() }))
+            .collect();
         let target = |s: &str| {
             if is_folder(&to) { format!("{to}\\{}", &s[prefix(s).len()..]) } else { to.clone() }
         };

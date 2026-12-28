@@ -246,7 +246,9 @@ impl LinuxProcess {
             121 => Ok(find(pid)?.group.load(Relaxed).into()),
             124 => Ok(find(pid)?.session.load(Relaxed).into()),
             112 => {
-                if me.group.load(Relaxed) == me.pid && sys.lives().iter().any(|l| l.pid != me.pid && l.group.load(Relaxed) == me.pid) {
+                if me.group.load(Relaxed) == me.pid
+                    && sys.lives().iter().any(|l| l.pid != me.pid && l.group.load(Relaxed) == me.pid)
+                {
                     return Err(Perm);
                 }
                 me.group.store(me.pid, Relaxed);
@@ -307,7 +309,11 @@ impl LinuxProcess {
     }
 
     /// Fixa o prazo na primeira tentativa. `true` se ele já passou.
-    fn expired(&mut self, timeout: impl FnOnce(&mut dyn Services) -> Result<Option<u64>, Errno>, sys: &mut dyn Services) -> Result<bool, Errno> {
+    fn expired(
+        &mut self,
+        timeout: impl FnOnce(&mut dyn Services) -> Result<Option<u64>, Errno>,
+        sys: &mut dyn Services,
+    ) -> Result<bool, Errno> {
         let until = match self.threads.of(sys).deadline {
             Some(d) => d,
             None => {

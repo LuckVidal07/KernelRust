@@ -67,7 +67,10 @@ struct Entry {
 }
 
 pub enum Wait {
-    Objects { ids: Vec<u32>, all: bool },
+    Objects {
+        ids: Vec<u32>,
+        all: bool,
+    },
     /// Endereço em um processo.
     Address(u32, u64),
     /// Só o prazo.
@@ -216,7 +219,7 @@ impl State {
                 w.result = Some(status::ABANDONED);
                 sys.wake(w.thread);
             }
-        } else if self.waiters.iter_mut().any(|mut w| waited(&&mut w)) {
+        } else if self.waiters.iter_mut().any(|w| waited(&w)) {
             return;
         }
         if let Some(Entry { object: Object::Job { members, limits }, .. }) = self.objects.remove(&id)

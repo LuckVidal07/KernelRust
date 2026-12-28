@@ -4,9 +4,7 @@ use crate::files::{At, Table, read_path};
 use crate::load::STACK_SIZE;
 use crate::signals::{self, Actions};
 use crate::threads::Threads;
-use abi::{
-    Common, ConsoleMode, Fault as Trap, Life, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs,
-};
+use abi::{Common, ConsoleMode, Fault as Trap, Life, MemError, Memory, Outcome, Process, Prot, Services, SyscallRegs};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -205,6 +203,17 @@ impl LinuxProcess {
     }
 
     fn ioctl(&mut self, fd: u64, request: u64, arg: u64, sys: &mut dyn Services) -> Res {
+        match request as u32 {
+            // FIONBIO: sem espera ou com espera, conforme o número em `arg`.
+            0x5421 => {
+                let mut on = [0u8; 4];
+                sys.memory().read(arg, &mut on)?;
+                return self.files.set_nonblocking(fd, on != [0; 4]);
+            }
+            // FIONCLEX e FIOCLEX: a marca que fecha o arquivo na troca de programa.
+            r @ 0x5450..=0x5451 => return self.files.fcntl(fd, 2, (r == 0x5451).into()),
+            _ => {}
+        }
         if !self.files.is_console(fd)? {
             if request as u32 != 0x541b {
                 return Err(Notty);
@@ -1046,6 +1055,22 @@ mod tests {
         assert_eq!(call(&mut p, &mut s, 7, [BUF, 1, 0, 0]), 1);
         assert_eq!(read_words::<1>(&mut s, BUF).unwrap()[0] >> 48, 0x10);
         assert_eq!(call(&mut p, &mut s, 7, [BUF, u64::MAX, 0, 0]), err(Inval));
+    }
+
+    #[test]
+    fn ioctl_changes_blocking_and_cloexec() {
+        let (mut p, mut s) = setup();
+        call(&mut p, &mut s, 22, [BUF, 0, 0, 0]);
+        s.write(BUF + 64, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut s, 16, [3, 0x5421, BUF + 64, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 0, [3, BUF, 1, 0]), err(Errno::Again));
+        s.write(BUF + 64, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, &mut s, 16, [3, 0x5421, BUF + 64, 0]), 0);
+        let read = SyscallRegs { rax: 0, rdi: 3, rsi: BUF, rdx: 1, ..Default::default() };
+        assert!(matches!(p.syscall(&read, &mut s), Outcome::Wait { .. }));
+        assert_eq!(call(&mut p, &mut s, 16, [4, 0x5451, 0, 0]), 0);
+        assert_eq!(call(&mut p, &mut s, 72, [4, 1, 0, 0]), 1);
+        assert_eq!(call(&mut p, &mut s, 16, [99, 0x5451, 0, 0]), err(Errno::Badf));
     }
 
     fn handler(s: &mut Fake, flags: u64, mask: u64) {

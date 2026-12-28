@@ -500,9 +500,7 @@ impl NtProcess {
     pub fn query_thread(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let id = self.object(a.0.r10, sys)?;
         let (id, teb, exit, pid) = self.world.with(|w| match w.get(id)? {
-            Object::Thread { id, teb, code, life } => {
-                Ok((*id, *teb, code.or(life.code().map(|c| c as u32)), life.pid))
-            }
+            Object::Thread { id, teb, code, life } => Ok((*id, *teb, code.or(life.code().map(|c| c as u32)), life.pid)),
             _ => Err(status::OBJECT_TYPE_MISMATCH),
         })?;
         if a.0.rdx as u32 != 0 {

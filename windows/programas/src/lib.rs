@@ -95,6 +95,34 @@ unsafe extern "system" {
         startup: *const [usize; 13],
         out: *mut [usize; 3],
     ) -> i32;
+    pub fn TerminateProcess(h: usize, code: u32) -> i32;
+    pub fn ResumeThread(h: usize) -> u32;
+    pub fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
+    pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> usize;
+    pub fn CreateJobObjectW(security: usize, name: *const u16) -> usize;
+    pub fn SetInformationJobObject(h: usize, class: u32, info: *const u8, len: u32) -> i32;
+    pub fn AssignProcessToJobObject(job: usize, process: usize) -> i32;
+    pub fn CreateWaitableTimerW(security: usize, manual: i32, name: *const u16) -> usize;
+    pub fn SetWaitableTimer(h: usize, due: *const i64, ms: i32, routine: usize, data: usize, resume: i32) -> i32;
+    pub fn CancelWaitableTimer(h: usize) -> i32;
+    pub fn CreateNamedPipeW(
+        name: *const u16,
+        open: u32,
+        mode: u32,
+        max: u32,
+        out: u32,
+        input: u32,
+        ms: u32,
+        security: usize,
+    ) -> usize;
+    pub fn CreateIoCompletionPort(file: usize, port: usize, key: usize, threads: u32) -> usize;
+    pub fn GetQueuedCompletionStatus(
+        port: usize,
+        n: *mut u32,
+        key: *mut usize,
+        over: *mut *mut [usize; 4],
+        ms: u32,
+    ) -> i32;
     pub fn GetExitCodeProcess(h: usize, out: *mut u32) -> i32;
     pub fn GetModuleFileNameW(base: usize, out: *mut u16, cap: u32) -> u32;
     pub fn GetFullPathNameW(name: *const u16, cap: u32, out: *mut u16, part: usize) -> u32;

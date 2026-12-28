@@ -46,6 +46,8 @@ const TESTS: &[Test] = &[
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
+    ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
+    ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
     ("exceções em programa Windows", exception_program),
     ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
@@ -272,6 +274,8 @@ fn process_leaks() -> bool {
         run_program("threads.exe falha");
         run_program("excecoes.exe cxx");
         run_program("biblioteca.exe");
+        run_program("processos");
+        run_program("processos.exe");
     }
     before == (mm::stats().free_frames, mm::stats().heap_free)
 }

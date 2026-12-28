@@ -24,7 +24,13 @@ fn variable(name: &str) -> Option<Vec<u16>> {
 }
 
 /// Cria um processo. Sem `streams`, ele recebe a entrada e as saídas de agora.
-fn create(program: &[u16], line: &[u16], variables: Option<&[u16]>, flags: u32, streams: Option<[u64; 3]>) -> Option<u64> {
+fn create(
+    program: &[u16],
+    line: &[u16],
+    variables: Option<&[u16]>,
+    flags: u32,
+    streams: Option<[u64; 3]>,
+) -> Option<u64> {
     const UNICODE: u32 = 0x400;
     const USE_STREAMS: u64 = 0x100;
     let (mut startup, mut out) = ([0u64; 13], [0; 3]);
