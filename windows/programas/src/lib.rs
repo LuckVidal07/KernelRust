@@ -95,6 +95,7 @@ unsafe extern "system" {
         startup: *const [usize; 13],
         out: *mut [usize; 3],
     ) -> i32;
+    pub fn OpenProcess(access: u32, inherit: i32, id: u32) -> usize;
     pub fn TerminateProcess(h: usize, code: u32) -> i32;
     pub fn ResumeThread(h: usize) -> u32;
     pub fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;

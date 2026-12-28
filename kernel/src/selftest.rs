@@ -3,6 +3,7 @@
 use crate::arch::{cpu, timer, trap};
 use crate::disk::{self, Shared};
 use crate::{console, mm, print, println, process};
+use ::sandbox::{Access, Rules, private_name};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -10,6 +11,7 @@ use alloc::vec::Vec;
 use base::layout::{BOOT_STACK, PAGE, SCRATCH};
 use base::paging::{NO_EXEC, WRITE};
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 use fs::{Files, FsError};
 
 type Test = (&'static str, fn() -> bool);
@@ -24,6 +26,7 @@ const DISK_TESTS: &[Test] = &[
     ("arquivos por programa Windows", || run_program(r"arquivos.exe conferir C:\tmp\autoteste-w") == Some(0)),
     ("biblioteca C e arquivos mapeados", || run_program("biblioteca.exe disco") == Some(0)),
     ("um arquivo passa entre Linux e Windows", exchange),
+    ("sandbox: nenhum programa sai da sua", sandbox),
     ("vários programas usam o disco ao mesmo tempo", disk_sharing),
     ("programa encerrado não deixa arquivos abertos", disk_leaks),
 ];
@@ -57,6 +60,7 @@ const TESTS: &[Test] = &[
 /// Roda os testes. Sem disco, os que precisam dele são pulados, e com `complete` isso
 /// conta como falha.
 pub fn run(complete: bool) -> bool {
+    crate::sandbox::QUIET.store(true, Ordering::Relaxed);
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
     let mut passed = 0;
@@ -69,6 +73,7 @@ pub fn run(complete: bool) -> bool {
         println!("{name}");
     }
     let total = TESTS.len() + disk_tests.len();
+    crate::sandbox::QUIET.store(false, Ordering::Relaxed);
     println!("Autoteste: {passed} de {total} passaram");
     if !disk {
         println!("Sem disco de dados: {} testes de arquivos foram pulados", DISK_TESTS.len());
@@ -183,9 +188,13 @@ fn executables() -> bool {
         && identify(b"texto").is_none()
 }
 
-/// Roda um programa com limite de 20 segundos.
+/// Roda um programa com limite de 20 segundos e só com as permissões padrão.
 fn run_program(line: &str) -> Option<i32> {
-    let life = process::spawn(line, "/").ok()?;
+    run_with(line, &Rules::default())
+}
+
+fn run_with(line: &str, rules: &Rules) -> Option<i32> {
+    let life = process::spawn(line, "/", rules).ok()?;
     let code = process::wait_until(&life, timer::ticks() + 20 * timer::HZ);
     if code.is_none() {
         process::kill(&life);
@@ -232,7 +241,7 @@ fn isolation() -> bool {
 }
 
 fn preemption() -> bool {
-    let Ok(stuck) = process::spawn("violar laco", "/") else { return false };
+    let Ok(stuck) = process::spawn("violar laco", "/", &Rules::default()) else { return false };
     let ok = run_program("teste um dois") == Some(0);
     let still_running = process::wait_until(&stuck, 0).is_none();
     process::kill(&stuck);
@@ -240,7 +249,9 @@ fn preemption() -> bool {
 }
 
 fn fpu() -> bool {
-    let pids: Vec<_> = (1..=3).filter_map(|i| process::spawn(["", "sse 1", "sse 2", "sse 3"][i], "/").ok()).collect();
+    let pids: Vec<_> = (1..=3)
+        .filter_map(|i| process::spawn(["", "sse 1", "sse 2", "sse 3"][i], "/", &Rules::default()).ok())
+        .collect();
     pids.len() == 3 && pids.into_iter().all(|p| process::wait(&p) == 0)
 }
 
@@ -256,7 +267,7 @@ fn thread_exit() -> bool {
     // De fora, com uma thread ocupada e outras paradas em esperas sem fim.
     violated
         && ["threads presa", "threads.exe presa"].into_iter().all(|line| {
-            let Ok(life) = process::spawn(line, "/") else { return false };
+            let Ok(life) = process::spawn(line, "/", &Rules::default()) else { return false };
             let running = process::wait_until(&life, timer::ticks() + timer::HZ / 2).is_none();
             process::kill(&life);
             running && process::wait_until(&life, timer::ticks() + 5 * timer::HZ).is_some()
@@ -293,13 +304,22 @@ fn disk_round_trip() -> bool {
     let before = Shared.space();
     disk::write_file(path, &data).is_ok()
         && Shared.sync().is_ok()
-        && disk::read_file(path, 1 << 20).is_ok_and(|d| d == data)
+        && disk::read_file(&mut Shared, path, 1 << 20).is_ok_and(|d| d == data)
         && Shared.remove_file(path, true).is_ok()
         && Shared.stat(path) == Err(FsError::NotFound)
         && Shared.space() == before
 }
 
+/// Libera a pasta temporária comum, no lugar da de cada programa.
+fn common_folder(apps: &[&str]) -> Rules {
+    let mut rules = Rules::default();
+    apps.iter().for_each(|a| _ = rules.allow(a, Access::Write, "/tmp"));
+    rules
+}
+
 fn exchange() -> bool {
+    let rules = common_folder(&["/bin/arquivos", "/windows/system32/arquivos.exe"]);
+    let run_program = |line| run_with(line, &rules);
     let ok = run_program("arquivos gravar /tmp/troca1") == Some(0)
         && run_program(r"arquivos.exe ler C:\tmp\troca1") == Some(0)
         && run_program(r"arquivos.exe gravar C:\tmp\TROCA2") == Some(0)
@@ -315,19 +335,65 @@ fn disk_sharing() -> bool {
         r"arquivos.exe conferir C:\tmp\autoteste-4",
     ];
     let before = Shared.space();
-    let pids: Vec<_> = lines.iter().filter_map(|l| process::spawn(l, "/").ok()).collect();
+    let pids: Vec<_> = lines.iter().filter_map(|l| process::spawn(l, "/", &Rules::default()).ok()).collect();
     let ok = pids.len() == lines.len() && pids.into_iter().fold(true, |ok, p| process::wait(&p) == 0 && ok);
     ok && Shared.space() == before
 }
 
+/// Programas que tentam alcançar um arquivo solto, as permissões e outros programas.
+fn sandbox() -> bool {
+    const SECRET: &str = "/segredo.txt";
+    const OTHER: &str = "/tmp/outro";
+    const RULES: &str = ::sandbox::RULES;
+    let had_rules = Shared.stat(RULES).is_ok();
+    if !had_rules && crate::sandbox::save(&Rules::default()).is_err() {
+        return false;
+    }
+    let _ = Shared.create_dir(OTHER);
+    let copy = process::programs().find(|p| p.0 == "fuga.exe").map_or(&[][..], |p| p.1);
+    let ready = disk::write_file(SECRET, b"segredo").is_ok() && disk::write_file("/tmp/outro/fuga.exe", copy).is_ok();
+    let targets = ["/tmp/outro/fuga.exe alvo", "violar laco"];
+    let lives: Vec<_> = targets.iter().filter_map(|l| process::spawn(l, "/", &Rules::default()).ok()).collect();
+    // O primeiro avisa, na pasta dele, que já criou os objetos.
+    let flag = alloc::format!("/sandbox/{}/tmp/pronto", private_name(OTHER).unwrap_or_default());
+    let limit = timer::ticks() + 10 * timer::HZ;
+    while Shared.stat(&flag).is_err() && timer::ticks() < limit {
+        process::idle();
+    }
+    let ok = ready
+        && Shared.remove_file(&flag, true).is_ok()
+        && run_program("fuga") == Some(0)
+        && run_program("fuga.exe") == Some(0)
+        // Com o disco inteiro liberado, ele lê o arquivo, mas não chega às permissões nem ao sistema.
+        && {
+            let mut all = Rules::default();
+            all.allow("/bin/fuga", Access::Write, "/");
+            run_with("fuga liberado", &all) == Some(0)
+        }
+        && lives.len() == targets.len()
+        && lives.iter().all(|l| l.code().is_none())
+        && disk::read_file(&mut Shared, SECRET, 100).is_ok_and(|d| d == b"segredo")
+        && Shared.stat("/novo.txt").is_err();
+    for l in &lives {
+        process::kill(l);
+        process::wait(l);
+    }
+    let mut clean = !had_rules && Shared.remove_file(RULES, true).is_err();
+    for f in [SECRET, "/tmp/outro/fuga.exe"] {
+        clean |= Shared.remove_file(f, true).is_err();
+    }
+    ok && !clean && Shared.remove_dir(OTHER).is_ok()
+}
+
 fn disk_leaks() -> bool {
     let path = "/tmp/autoteste-x";
+    let rules = common_folder(&["/bin/violar", "/windows/system32/violar.exe"]);
     let access = 0xc000_0005u32 as i32;
     for (program, target, code) in [("violar", path, 139), ("violar.exe", r"C:\tmp\autoteste-x", access)] {
         // Cria o arquivo e morre por acesso inválido com ele aberto. A exclusão que
         // exige o arquivo fechado mostra se o kernel o fechou.
         let line = alloc::format!("{program} arquivo {target}");
-        if run_program(&line) != Some(code) || Shared.remove_file(path, true).is_err() {
+        if run_with(&line, &rules) != Some(code) || Shared.remove_file(path, true).is_err() {
             return false;
         }
     }

@@ -3,8 +3,11 @@
 use crate::arch::timer;
 use crate::disk::{self, Shared};
 use crate::process;
+use crate::sandbox::{is_tool, rules, save};
 use crate::{console, mm, print, println, selftest, tty};
+use ::sandbox::{Access, app_of, inside, private_name};
 use abi::{LaunchError, Life};
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -35,6 +38,12 @@ fn execute(line: &str, cwd: &mut String) {
         }
         return;
     }
+    if let Some(done) = permissions(command, rest, cwd) {
+        if let Err(message) = done {
+            println!("{command}: {message}");
+        }
+        return;
+    }
     if command == "encerrar" {
         match rest.trim().parse() {
             Ok(pid) if process::stop(pid) => {}
@@ -49,6 +58,9 @@ fn execute(line: &str, cwd: &mut String) {
             println!("programas  lista os programas do disco");
             println!("tarefas    lista os programas em execução");
             println!("encerrar   encerra um programa pelo número: encerrar 950");
+            println!("permissoes o que cada programa pode acessar além do que é dele");
+            println!("permitir   libera uma pasta: permitir /py ler /documentos (ou gravar)");
+            println!("bloquear   retira uma permissão: bloquear /py /documentos");
             println!("memoria    uso de memória");
             println!("tempo      há quanto tempo o sistema está ligado");
             println!("camadas    situação das camadas de compatibilidade");
@@ -66,6 +78,7 @@ fn execute(line: &str, cwd: &mut String) {
             println!();
             println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Maria");
             println!("Também valem programas guardados no disco de dados: /pasta/programa");
+            println!("Cada programa vê só a própria pasta, o sistema e o que você permitir.");
             println!("Com \"&\", rodam ao mesmo tempo: contador A & contador B");
             println!("Ctrl+C encerra os programas em execução.");
         }
@@ -111,6 +124,113 @@ fn execute(line: &str, cwd: &mut String) {
     }
 }
 
+/// Comandos da sandbox. `None` se `command` não for um deles.
+fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String>> {
+    let fields = process::words(rest);
+    let usage = |t: &str| Err(format!("uso: {command} {t}"));
+    Some(match (command, &fields[..]) {
+        ("permissoes", fields) if fields.len() < 2 => {
+            let rules = rules();
+            let app = fields.first().map(|p| app(p, cwd));
+            let shown = |r: &str| app.as_ref().is_none_or(|a| ::sandbox::same_path(a, r));
+            let mut any = false;
+            for a in rules.video.iter().filter(|a| shown(a)) {
+                println!("{a}  pode usar  video");
+                any = true;
+            }
+            for r in rules.paths.iter().filter(|r| shown(&r.app)) {
+                let access = if r.access == Access::Write { "ler e gravar" } else { "ler" };
+                println!("{}  pode {access}  {}", r.app, r.path);
+                any = true;
+            }
+            if !any {
+                println!("Nenhuma permissão além das padrão.");
+            }
+            Ok(())
+        }
+        ("permitir", [program, access, what]) if access == "usar" && what == "video" => {
+            let app = app(program, cwd);
+            known(&app).and_then(|()| {
+                let mut rules = rules();
+                rules.allow_video(&app);
+                save(&rules).map_err(|e| String::from(explain(e)))?;
+                println!("{app} poderá usar a placa de vídeo quando o Fusao a oferecer aos programas");
+                Ok(())
+            })
+        }
+        ("permitir", [program, access, path]) => match &access[..] {
+            "ler" => allow(&app(program, cwd), Access::Read, &folder(path, cwd)),
+            "gravar" => allow(&app(program, cwd), Access::Write, &folder(path, cwd)),
+            _ => usage("PROGRAMA ler|gravar PASTA"),
+        },
+        ("bloquear", [program, what]) if what == "video" => {
+            let (mut rules, app) = (rules(), app(program, cwd));
+            if rules.block_video(&app) {
+                save(&rules).map(|()| println!("{app} não pode usar a placa de vídeo")).map_err(|e| explain(e).into())
+            } else {
+                Err(format!("{app} não tinha permissão para usar a placa de vídeo"))
+            }
+        }
+        ("bloquear", [program, path]) => {
+            let (mut rules, app, path) = (rules(), app(program, cwd), folder(path, cwd));
+            if rules.block(&app, &path) {
+                save(&rules).map(|()| println!("{app} não acessa mais {path}")).map_err(|e| explain(e).into())
+            } else {
+                Err(format!("{app} não tinha permissão para {path}"))
+            }
+        }
+        ("permissoes", _) => usage("[PROGRAMA]"),
+        ("permitir", _) => usage("PROGRAMA ler|gravar PASTA"),
+        ("bloquear", _) => usage("PROGRAMA PASTA"),
+        _ => return None,
+    })
+}
+
+/// Programa ou pasta de programas, como a sandbox os identifica.
+fn app(typed: &str, cwd: &str) -> String {
+    let path = process::locate(typed, cwd);
+    if !Shared.stat(&path).is_ok_and(|i| i.directory) {
+        return String::from(app_of(&path));
+    }
+    // A pasta vale pelos programas que estão nela.
+    let inner = fs::path::join(&path, "x");
+    let app = app_of(&inner);
+    // Os de uma pasta de uso geral têm, cada um, a sua sandbox.
+    if app == inner { String::from("/") } else { String::from(app) }
+}
+
+fn folder(typed: &str, cwd: &str) -> String {
+    if typed == "tudo" { String::from("/") } else { process::resolve(cwd, typed) }
+}
+
+/// Há um programa a quem dar permissões?
+fn known(app: &str) -> Result<(), String> {
+    if app == "/" || private_name(app).is_none() || Shared.stat(app).is_err() {
+        return Err(String::from("indique um programa ou a pasta dele"));
+    }
+    if is_tool(app) {
+        return Err(format!("{app} faz parte do console e já acessa tudo"));
+    }
+    Ok(())
+}
+
+fn allow(app: &str, access: Access, path: &str) -> Result<(), String> {
+    known(app)?;
+    let reserved = [::sandbox::PRIVATE, ::sandbox::SYSTEM].into_iter().chain(::sandbox::SHARED);
+    if let Some(r) = reserved.into_iter().find(|r| inside(path, r).is_some()) {
+        return Err(format!("{r} é do sistema e não pode ser liberada"));
+    }
+    Shared.stat(path).map_err(|e| format!("{path}: {}", explain(e)))?;
+    let mut rules = rules();
+    if !rules.allow(app, access, path) {
+        return Err(String::from("nome não permitido"));
+    }
+    save(&rules).map_err(|e| String::from(explain(e)))?;
+    let what = if access == Access::Write { "ler e gravar em" } else { "ler" };
+    println!("{app} pode {what} {path}, a partir da próxima vez que for iniciado");
+    Ok(())
+}
+
 /// Comandos de arquivos. `None` se `command` não for um deles.
 fn files(command: &str, rest: &str, cwd: &mut String) -> Option<Result<(), FsError>> {
     let at = |p: &str| process::resolve(cwd, p);
@@ -145,7 +265,7 @@ fn files(command: &str, rest: &str, cwd: &mut String) -> Option<Result<(), FsErr
             println!("uso: {command} NOME");
             Ok(())
         }
-        "mostrar" => disk::read_file(&at(one), 1 << 20).map(|data| {
+        "mostrar" => disk::read_file(&mut Shared, &at(one), 1 << 20).map(|data| {
             console::write_bytes(&data);
             if data.last().is_some_and(|&b| b != b'\n') {
                 println!();
@@ -195,7 +315,7 @@ fn list(path: &str) -> Result<(), FsError> {
 
 fn copy(from: &str, to: &str) -> Result<(), FsError> {
     let source = Shared.open(from, OpenOptions::default())?;
-    let options = OpenOptions { create: true, exclusive: true, truncate: false };
+    let options = OpenOptions { create: true, exclusive: true, truncate: false, write: true };
     let result = Shared.info(source).and_then(|i| {
         if i.directory {
             return Err(FsError::IsDirectory);
@@ -234,6 +354,7 @@ fn explain(e: FsError) -> &'static str {
         FsError::InvalidName => "nome não permitido",
         FsError::Busy => "em uso, ou destino dentro da própria origem",
         FsError::TooLarge => "arquivo grande demais",
+        FsError::Denied => "sem permissão",
         FsError::Io => "erro do disco",
         FsError::Corrupt => "o disco tem dados inválidos",
         FsError::NoVolume => "nenhum disco de dados",
@@ -248,7 +369,7 @@ fn launch(line: &str, cwd: &str) {
         c == '&' && !quoted
     });
     for cmd in parts.map(str::trim).filter(|c| !c.is_empty()) {
-        match process::spawn(cmd, cwd) {
+        match process::spawn(cmd, cwd, &rules()) {
             Ok(life) => started.push((life, cmd)),
             Err(e) => println!("{cmd}: {}", describe(&e)),
         }

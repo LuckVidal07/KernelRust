@@ -208,7 +208,7 @@ fn creates_and_waits_for_processes() {
     assert_eq!(go(&mut p, &mut s, Call::QueryJob, &[job, 3, AREA + 300, 100, 0]), 0);
     assert_eq!((val(&mut s, 300), val(&mut s, 308), val(&mut s, 316)), (2 | 2 << 32, 7, 201));
     let life = s.life.clone();
-    s.life = abi::Life::new(7, None);
+    s.life = abi::Life::new(7, 0, None);
     put(&mut s, 316, 0x2000);
     s.map(0x70_0000, PAGE, Prot::RW).unwrap();
     s.write(0x70_0010, &0x2000u32.to_le_bytes()).unwrap();

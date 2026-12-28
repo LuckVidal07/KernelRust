@@ -3,11 +3,12 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.8.0):** o kernel inicia por UEFI numa máquina virtual, passa no
+**Situação (0.9.0):** o kernel inicia por UEFI numa máquina virtual, passa no
 próprio autoteste e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
 leem e gravam os mesmos arquivos em um disco SATA. Um programa pode iniciar outro, também
-do outro sistema, e trocar dados com ele por canos. Do lado Windows, rodam programas já
+do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sandbox, no
+estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
 ninja. Ainda **não** há janelas, rede nem programas de 32 bits. No Linux, só rodam
 programas estáticos.
@@ -47,9 +48,11 @@ O disco de dados é `/` para programas Linux e `C:\` para programas Windows. O q
 grava, o outro lê, e continua lá depois de reiniciar.
 
     mostrar /documentos/leia-me.txt
-    arquivos.exe gravar C:\tmp\teste.txt
-    arquivos ler /tmp/teste.txt
-    listar /tmp
+    permitir arquivos.exe gravar /documentos
+    permitir arquivos ler /documentos
+    arquivos.exe gravar C:\documentos\teste.txt
+    arquivos ler /documentos/teste.txt
+    listar /documentos
 
 `ajuda` lista os outros comandos (`disco`, `entrar`, `copiar`, `mover`, `apagar`).
 
@@ -59,6 +62,26 @@ não foi testado em um computador de verdade.
 
 `cargo xtask imagem` e `cargo xtask rodar` recriam `dist/fusao.img` do zero: guarde
 antes o que quiser manter.
+
+## Permissões
+
+Um programa, de Windows ou de Linux, começa vendo só:
+
+- a pasta em que ele está, e as pastas do sistema (`/bin` e `/windows`), sem poder gravar;
+- uma pasta temporária (`/tmp`) e uma pessoal (`/users/usuario`) que são só dele. Você as
+  encontra em `/sandbox`.
+
+O resto do disco e os outros programas em execução não existem para ele. Quando ele tenta
+alcançar algo que existe, o console mostra o comando que libera:
+
+    permitir /py ler /documentos
+    permitir /py gravar /projetos
+    permissoes
+    bloquear /py /documentos
+
+A permissão vale para todos os programas da pasta indicada, a partir da próxima vez que
+forem iniciados, e também para os programas que eles iniciarem. `permitir PROGRAMA usar
+video` já guarda a escolha, mas nenhum programa usa a placa de vídeo nesta versão.
 
 ## Rodar outros programas
 
@@ -73,7 +96,8 @@ clang-format) nem o que depende de rede. O cmake e o ninja já compilam projetos
 um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
-pelo caminho, como `/prog/meu.exe`. Ou coloque-os na pasta `extras` antes de
+pelo caminho, como `/prog/meu.exe`. Dê uma pasta a cada programa: soltos na raiz ou em
+`/documentos`, eles não veem as DLLs ao lado. Ou coloque-os na pasta `extras` antes de
 `cargo xtask imagem`: o nome do arquivo vira o comando.
 
 ## Compilar e testar
@@ -94,6 +118,7 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 | `crates/base` | Memória, tabelas de páginas e leitura de ELF, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
 | `crates/cmd` | Linguagem do `cmd.exe` |
+| `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |
 | `crates/abi` | Contrato entre o kernel e as camadas |
 | `crates/linux` | Camada Linux |
 | `crates/nt` | Camada NT, parte do kernel |

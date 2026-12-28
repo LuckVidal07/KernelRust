@@ -14,6 +14,8 @@ const RUNNING: i64 = i64::MIN;
 /// Existe enquanto alguém se interessar pelo processo, mesmo depois do fim dele.
 pub struct Life {
     pub pid: u32,
+    /// Sandbox a que pertence. Zero é o próprio sistema, fora de qualquer uma.
+    pub sandbox: u32,
     code: AtomicI64,
     /// Processo que o criou; zero se foi o console ou se ele já terminou.
     pub parent: AtomicU32,
@@ -41,10 +43,11 @@ pub const fn lethal(signal: u32) -> bool {
 }
 
 impl Life {
-    pub fn new(pid: u32, parent: Option<&Self>) -> Arc<Self> {
+    pub fn new(pid: u32, sandbox: u32, parent: Option<&Self>) -> Arc<Self> {
         let from = |f: fn(&Self) -> &AtomicU32| parent.map_or(pid, |p| f(p).load(Relaxed));
         Arc::new(Self {
             pid,
+            sandbox,
             code: AtomicI64::new(RUNNING),
             parent: AtomicU32::new(parent.map_or(0, |p| p.pid)),
             group: AtomicU32::new(from(|p| &p.group)),
