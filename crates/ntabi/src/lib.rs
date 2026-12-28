@@ -88,12 +88,17 @@ pub enum Call {
     /// de `NtDeviceIoControlFile`.
     OpenSocket,
     Network,
+    /// Seções, com os argumentos das funções do Windows.
+    CreateSection,
+    MapView,
+    UnmapView,
+    FlushView,
     /// Placa de vídeo: operação de `video` e até três argumentos.
     Video,
 }
 
 impl Call {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 75] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -164,6 +169,10 @@ impl Call {
         Self::SetTimer,
         Self::OpenSocket,
         Self::Network,
+        Self::CreateSection,
+        Self::MapView,
+        Self::UnmapView,
+        Self::FlushView,
         Self::Video,
     ];
 }
@@ -189,6 +198,12 @@ pub mod status {
     pub const INVALID_INFO_CLASS: u32 = 0xc000_0003;
     pub const INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
     pub const ACCESS_VIOLATION: u32 = 0xc000_0005;
+    pub const NOT_MAPPED_VIEW: u32 = 0xc000_0019;
+    pub const INVALID_VIEW_SIZE: u32 = 0xc000_001f;
+    pub const INVALID_FILE_FOR_SECTION: u32 = 0xc000_0020;
+    pub const SECTION_TOO_BIG: u32 = 0xc000_0040;
+    pub const MAPPED_FILE_SIZE_ZERO: u32 = 0xc000_011e;
+    pub const MAPPED_ALIGNMENT: u32 = 0xc000_0220;
     pub const INVALID_HANDLE: u32 = 0xc000_0008;
     pub const INVALID_PARAMETER: u32 = 0xc000_000d;
     pub const NO_SUCH_DEVICE: u32 = 0xc000_000e;
@@ -294,6 +309,7 @@ pub mod mem {
     pub const RELEASE: u32 = 0x8000;
     pub const FREE: u32 = 0x1_0000;
     pub const PRIVATE: u32 = 0x2_0000;
+    pub const MAPPED: u32 = 0x4_0000;
     /// Endereços de reserva são múltiplos deste valor.
     pub const GRANULARITY: u64 = 0x1_0000;
 
@@ -470,6 +486,7 @@ pub mod kind {
     pub const SEMAPHORE: u32 = 2;
     pub const JOB: u32 = 3;
     pub const TIMER: u32 = 4;
+    pub const SECTION: u32 = 5;
 }
 
 /// Operações de `Call::PipeControl`, com os números de `FSCTL_PIPE_*`.

@@ -9,8 +9,8 @@ workspace = true
 
 [features]
 # Kernel de mentira, para os testes das camadas.
-testing = ["dep:base"]
+testing = []
 
 [dependencies]
 fs = { path = "../fs" }
-base = { path = "../base", optional = true }
+base = { path = "../base" }

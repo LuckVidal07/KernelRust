@@ -19,6 +19,7 @@ use crate::{console, disk, log, mm, net, tty};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::net::Network;
+use abi::section::{self, Backing};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
     Personality, Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
@@ -448,11 +449,16 @@ fn exit_thread(code: i32) -> ! {
 fn end_process() {
     let process = process();
     // Pode esperar o disco.
-    process
-        .user
-        .lock()
-        .process
-        .finish(&mut Ending(sandbox::view(process.sandbox.as_ref()), net::View::new(process.sandbox.as_ref())));
+    {
+        let mut user = process.user.lock();
+        user.process
+            .finish(&mut Ending(sandbox::view(process.sandbox.as_ref()), net::View::new(process.sandbox.as_ref())));
+        // Um `vfork` pode estar usando a memória de quem o criou.
+        if Arc::strong_count(&user.space) == 1 {
+            user.space.lock().close_sections();
+        }
+    }
+    section::settle();
     let mut s = SCHEDULER.lock();
     let pid = process.life.pid;
     let Some(i) = s.processes.iter().position(|r| r.life.pid == pid) else { return };
@@ -464,6 +470,12 @@ fn end_process() {
     notify();
     let parent = process.life.parent.load(Ordering::Relaxed);
     s.signal(parent, SIGCHLD);
+    let number = process.life.sandbox;
+    let last = number != 0 && s.processes.iter().all(|r| r.life.sandbox != number);
+    drop(s);
+    if last {
+        SUBSYSTEMS.iter().for_each(|s| s.emptied(number));
+    }
 }
 
 const SIGINT: u32 = 2;
@@ -537,8 +549,10 @@ pub fn page_in(addr: u64, error: u64) -> bool {
     let process = process();
     let space = process.user.lock().space.clone();
     let result = space.lock().page_in(addr, error & 2 != 0, error & 16 != 0);
-    if let Err(PageFault::NoMemory) = result {
-        log!("falta memória para o processo {}", current(|t| t.pid));
+    match result {
+        Err(PageFault::NoMemory) => log!("falta memória para o processo {}", current(|t| t.pid)),
+        Err(PageFault::Disk) => log!("o disco falhou ao trazer memória do processo {}", current(|t| t.pid)),
+        Ok(()) | Err(PageFault::Denied) => {}
     }
     result.is_ok()
 }
@@ -805,6 +819,10 @@ fn fork(
         return None;
     }
     let kernel_stack = KernelStack::new()?;
+    if let Some(at) = how.number_at {
+        // A escrita lá embaixo não pode ceder a vez.
+        space.prepare(at, 4);
+    }
     let mut copy = if how.share { None } else { Some(space.duplicate()?) };
     let name = Lock::new(me.name.lock().clone());
     // SAFETY: pilha recém-criada.
@@ -886,6 +904,7 @@ fn replace(f: &mut trap::Frame, prepared: Prepared) {
     }
     // Só agora o espaço antigo não está mais em uso.
     drop(old);
+    section::settle();
     *f = frame;
     me.life.independent.store(true, Ordering::Relaxed);
     notify();
@@ -1039,8 +1058,11 @@ fn with_layer<R>(
     let User { space, process } = &mut *user;
     let mut locked = space.lock();
     let mut sys = Sys { shared: space, space: &mut locked, files, net, caller, after: Leftover::default() };
-    let result = f(&mut **process, &mut sys);
-    (result, sys.after)
+    let result = (f(&mut **process, &mut sys), sys.after);
+    drop(locked);
+    drop(user);
+    section::settle();
+    result
 }
 
 /// O que uma chamada pediu para depois que ela liberar as travas.
@@ -1195,6 +1217,9 @@ impl Services for Sys<'_> {
     }
     fn memory(&mut self) -> &mut dyn Memory {
         self.space
+    }
+    fn backing(&self) -> &'static dyn Backing {
+        &disk::Pages
     }
     fn life(&self) -> Arc<Life> {
         process().life.clone()

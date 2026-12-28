@@ -107,6 +107,10 @@ unsafe extern "system" {
     pub fn ResumeThread(h: usize) -> u32;
     pub fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
     pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> usize;
+    pub fn CreateFileMappingW(h: usize, security: usize, protect: u32, high: u32, low: u32, name: *const u16) -> usize;
+    pub fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> usize;
+    pub fn MapViewOfFile(h: usize, access: u32, high: u32, low: u32, len: usize) -> *mut u8;
+    pub fn UnmapViewOfFile(at: *const u8) -> i32;
     pub fn CreateJobObjectW(security: usize, name: *const u16) -> usize;
     pub fn SetInformationJobObject(h: usize, class: u32, info: *const u8, len: u32) -> i32;
     pub fn AssignProcessToJobObject(job: usize, process: usize) -> i32;
