@@ -653,7 +653,8 @@ impl Desktop {
             }
             // Perto do canto, as duas bordas.
             let near = |d: i32| d < 2 * GRIP;
-            let on_edge = !o.contains(x, y) || y >= w.area.bottom() || grip > 0 && y < o.y + 3;
+            let side = x < w.area.x || x >= w.area.right() || y >= w.area.bottom();
+            let on_edge = side || y < o.y + 3;
             if grip > 0 && on_edge {
                 return Some((
                     w.id,

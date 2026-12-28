@@ -24,7 +24,7 @@ DirectX 12 para Vulkan continua existindo.
 | 1 | **Pronta.** Driver virtio-gpu: console na placa, contexto Venus, memória compartilhada, sombreadores e desenho feitos pelo kernel | `cargo xtask testar` e `cargo xtask testar vulkan` |
 | 2 | **Pronta**, para programas Windows. Um contexto por processo, com limites, atrás da permissão de vídeo da sandbox | `cargo xtask testar vulkan`: `video.exe` desenha, e outra cópia dele tenta invadir o contexto alheio |
 | 3 | **Pronta**, sem janelas. `vulkan-1.dll` própria sobre o Venus, até o Vulkan 1.4 | `cargo xtask testar vulkan`: `triangulo.exe` desenha e faz contas só pela interface normal do Vulkan |
-| 4 | Janela e entrada: o mínimo de `user32`, troca de imagens (`VK_KHR_swapchain`) e mouse | programas de demonstração do Vulkan sem alteração |
+| 4 | **Pronta.** Janelas, mouse, `user32`, `gdi32` e `VK_KHR_swapchain` | `cargo xtask testar`: `janela.exe`, com cliques e teclas; `cargo xtask testar vulkan`: `triangulo.exe janela` |
 | 5 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
 | 6 | Jogos: som, controle, rede e o que cada um pedir | um jogo gratuito simples de cada vez |
 | 7 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
@@ -60,7 +60,7 @@ dois funcionem juntos no Fusao ainda precisa ser provado, na etapa 5.
 |---|---|---|
 | Protocolo Venus (Mesa, virglrenderer) | MIT | base de `crates/venus`; a tabela de comandos é gerada a partir dele, com o aviso em `crates/venus/LICENCA-VENUS.txt` |
 | [Registro do Vulkan](https://github.com/KhronosGroup/Vulkan-Docs) (Khronos) | Apache 2.0 ou MIT | nomes alternativos das funções, na `vulkan-1.dll` |
-| [ash](https://github.com/ash-rs/ash) | MIT ou Apache 2.0 | só no programa de teste `triangulo.exe` |
+| [ash](https://github.com/ash-rs/ash) | MIT ou Apache 2.0 | no programa de teste `triangulo.exe` e, só as definições de estruturas, na `vulkan-1.dll` |
 | [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL 2.1 | etapa 5, como DLL separada e substituível, com o código-fonte oferecido |
 | [DXVK](https://github.com/doitsujin/dxvk) | zlib | etapa 5, só a `dxgi.dll`; depois pode trazer o DirectX 8 a 11 |
 
@@ -135,8 +135,6 @@ quando esses campos valem, e os outros seguem zerados.
 
 O que falta ou limita:
 
-- **Janelas:** não há `VK_KHR_surface` nem `VK_KHR_swapchain`. Programas que abrem janela não
-  rodam. É a etapa 4.
 - Traçado de raios, cópia direta entre imagens e a memória do programa (`hostImageCopy`) e troca
   de memória com outros programas não são oferecidos.
 - Não há camadas de validação. Uma chamada errada do programa pode encerrar a conversa com o
@@ -150,6 +148,46 @@ pelo Firefox, funcionou sem alteração. Um programa pequeno feito com ela desen
 textura e profundidade, e a última imagem saiu idêntica à do mesmo programa no Linux, com o mesmo
 `lavapipe`. Com a leitura de cada quadro, foram 147 por segundo no Fusao e 794 no Linux, direto no
 hospedeiro. Esse teste foi feito uma vez, à mão, e não faz parte do `cargo xtask testar`.
+
+## Como a etapa 4 funciona
+
+O kernel conhece só as janelas principais. Guarda os pontos do conteúdo de cada uma, desenha a
+moldura, o ponteiro e o console atrás de tudo, e entrega teclas, cliques, foco e tamanho a quem
+é dono da janela. A tela é montada em memória comum, e por isso **funciona também no vídeo do
+firmware**, sem placa virtual nem aceleração.
+
+- `crates/desktop`: ordem, foco, molduras, arrasto e composição, testáveis fora do kernel.
+- `kernel/src/windows.rs`: liga isso à tela, ao teclado e ao mouse. Quem monta a tela é a tarefa
+  do console, no máximo uma vez a cada 10 ms.
+- `Call::Window` (`crates/ntabi`): o que os programas podem pedir. Não exige permissão, mas uma
+  janela só pode tomar o foco do console ou de outra do mesmo programa, e nenhum programa vê
+  as janelas, as teclas ou a tela dos outros. Alt+Tab e Alt+F4 são do kernel.
+- `windows/janelas`: `user32`, `gdi32`, `msimg32`, `shcore` e `dwmapi`. Classes, filas de mensagens,
+  janelas filhas, controles, diálogos e desenho ficam no próprio programa.
+
+No Vulkan, as imagens de uma janela são imagens comuns do hospedeiro, que não fica sabendo dela.
+`vkQueuePresentKHR` copia a imagem para memória visível, espera a cópia e entrega os pontos ao
+kernel. Isso é simples e correto, mas custa: cada quadro passa pelo processador, e o programa
+não prepara o seguinte enquanto a placa trabalha.
+
+Programas de terceiros testados à mão, com as DLLs oficiais e sem alteração: o exemplo
+`triangle-vulkan` do [GLFW](https://www.glfw.org) 3.4 e oito programas de teste do
+[SDL](https://www.libsdl.org) 2.30.11, com janela, tela cheia, mouse, teclado com acentos e
+caixas de mensagem.
+
+O que falta ou limita:
+
+- Não há OpenGL nem Direct3D. O SDL e outros desenham então pelo processador.
+- Menus são guardados, mas não aparecem. Não há `ListBox`, `ComboBox`, barras de rolagem,
+  ícones nem as DLLs de controles e de janelas de arquivo (`comctl32`, `comdlg32`). A maioria
+  dos programas comuns de escritório precisa delas.
+- Uma só fonte, de largura fixa, em seis tamanhos e só com letras latinas. O tamanho pedido é
+  aproximado. Fontes trazidas pelos programas são ignoradas.
+- O ponteiro desenhado pelo programa vira a seta comum; o invisível fica invisível.
+- Prender o ponteiro na janela (`ClipCursor`) é aceito, sem efeito.
+- Um monitor, na resolução em que o computador iniciou. Não há janelas transparentes nem com
+  recortes. A área de transferência não passa de um programa a outro.
+- Só programas Windows abrem janelas. Os de Linux precisariam de um servidor Wayland ou X11.
 
 Os sombreadores em `crates/venus/shaders` são compilados com
 `glslangValidator -V --target-env vulkan1.0 triangulo.vert -o triangulo.vert.spv` (e o mesmo

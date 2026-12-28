@@ -11,8 +11,9 @@ do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sa
 estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
-deles, como bash, git, make, Python 3.14, perl e sqlite. Ainda **não** há janelas, rede nem
-programas de 32 bits.
+deles, como bash, git, make, Python 3.14, perl e sqlite. Programas Windows já abrem janelas,
+com mouse e teclado, e os feitos com SDL2 ou GLFW começam a funcionar. Ainda **não** há som, rede
+nem programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -38,9 +39,14 @@ No console, digite `ajuda`. Para começar:
     violar.exe kernel
     cmd
     cmd /c "C:\bin\ola & ola.exe"
+    janela.exe
 
 `threads`, `processos`, `eventos`, `dinamico`, `excecoes.exe` e `biblioteca.exe` são testes: não
 mostram nada quando dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
+
+`janela.exe` abre uma janela com botões e uma área para desenhar com o mouse. Arraste-a pelo
+título. Alt+Tab passa por todas as janelas e pelo console, e Alt+F4 fecha a que está em uso.
+
 `tarefas` lista os programas em execução, e `encerrar NÚMERO` encerra um deles.
 
 ## Arquivos
@@ -99,14 +105,15 @@ A placa de vídeo também é negada até você a liberar, com `permitir PROGRAMA
 
 ## Rodar outros programas
 
-Servem programas de console de 64 bits: executáveis Linux x86_64, estáticos ou dinâmicos, e
+Servem programas de 64 bits, de console ou com janelas simples: executáveis Linux x86_64, estáticos ou dinâmicos, e
 programas de Windows feitos com Visual C++, Rust, Clang ou MinGW. As bibliotecas do Visual C++
 (`ucrtbase`, `vcruntime140`) já fazem parte do sistema, em versão própria: não é preciso
 instalar nada da Microsoft. Se um programa chamar uma função que ainda não existe, o
 sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format) nem o que depende de rede. O cmake e o ninja já compilam projetos em C com
+clang-format), o que depende de rede e programas com janelas que usem OpenGL, DirectX ou os
+controles comuns do Windows (listas, menus, janelas de abrir arquivo). O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
@@ -138,7 +145,7 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
     cargo xtask imagem   # gera dist/fusao.img e dist/fusao.vhd
     cargo xtask rodar    # gera e abre no QEMU
-    cargo xtask testar   # inicia quatro máquinas virtuais e confere o autoteste
+    cargo xtask testar   # inicia cinco máquinas virtuais e confere o autoteste
     cargo test           # testes que não precisam de máquina virtual
 
 Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
@@ -156,11 +163,12 @@ hospedeiro. Um programa de teste faz o mesmo desenho de dentro da sandbox, pela 
 normal do Vulkan:
 
     permitir triangulo.exe usar video
-    triangulo.exe
+    triangulo.exe janela
 
-Ele mostra o nome da placa e nada mais, se o resultado estiver certo. **Jogos ainda não
-rodam**: programas já usam a `vulkan-1.dll`, mas só para desenhar em memória. Faltam as janelas
-e a `d3d12.dll`, que são as próximas etapas de [docs/graficos.md](docs/graficos.md).
+Sem `janela`, ele só confere o desenho e mostra o nome da placa. **Jogos em DirectX ainda não
+rodam**: falta a `d3d12.dll`, a próxima etapa de [docs/graficos.md](docs/graficos.md). **Em um PC de
+verdade não há Vulkan**, porque isso exige um driver próprio para a placa; lá, as janelas são
+desenhadas pelo processador.
 
 O hospedeiro precisa ser Linux (a documentação do QEMU pede o 6.13 ou mais novo), com
 QEMU 10.2.2 ou mais novo, `virglrenderer` com Venus e um driver com Vulkan 1.3. Serve o
@@ -178,6 +186,7 @@ teste, por um defeito dele já corrigido.
 | `crates/usb` | Descritores, teclado, mouse e discos USB, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
 | `crates/cmd` | Linguagem do `cmd.exe` |
+| `crates/desktop` | Janelas: ordem, foco, molduras e composição da tela |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |
 | `crates/abi` | Contrato entre o kernel e as camadas |

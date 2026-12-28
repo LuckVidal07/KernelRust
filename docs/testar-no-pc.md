@@ -71,6 +71,6 @@ do Windows ou formate-o com o próprio Rufus.
 
 - Só um núcleo do processador é usado, e a placa de vídeo só mostra a imagem que o firmware
   preparou, sem aceleração.
-- Não há rede, som, janelas nem acesso a discos NVMe.
+- Não há rede, som nem acesso a discos NVMe. Janelas funcionam (`janela.exe`), sem aceleração.
 - Teclados e mouses funcionam no modo simples do USB. Teclas de mídia não funcionam, e o mouse
-  é reconhecido, mas ainda não tem uso no console.
+  é reconhecido e usado nas janelas, mas não no console.

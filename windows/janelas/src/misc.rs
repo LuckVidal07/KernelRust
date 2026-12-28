@@ -1036,7 +1036,7 @@ registered! {
 // ---- cursor de texto ----
 
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateCaret(h: Hwnd, _: usize, _w: i32, _h: i32) -> i32 {
+pub extern "system" fn CreateCaret(h: Hwnd, _: usize, _: i32, _: i32) -> i32 {
     state().misc.caret = (h, 0, 0);
     1
 }

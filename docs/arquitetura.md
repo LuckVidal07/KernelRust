@@ -129,8 +129,13 @@ são aceitas sem efeito, e `link` e `symlink` são recusadas.
 O console começa no vídeo do firmware. Se houver uma placa virtio-gpu, passa para ela: a
 tela vira uma área da memória do kernel, e o relógio envia ao hospedeiro só as linhas que
 mudaram. Com um hospedeiro que ofereça Vulkan, cada programa com permissão de vídeo
-pode ter um contexto próprio nele. Ver
-[graficos.md](graficos.md).
+pode ter um contexto próprio nele.
+
+Enquanto há janelas, a tela é montada em memória comum, com o console no fundo, e só o que
+mudou vai ao vídeo, qualquer que seja ele. Ver [graficos.md](graficos.md).
+
+O mouse PS/2 e os USB, assim como os teclados, entregam o que acontece em `arch/input.rs`. De lá,
+as teclas vão ao console ou às janelas.
 
 ## Camadas de compatibilidade
 
@@ -172,7 +177,8 @@ Um mesmo arquivo atende vários nomes, porque no Windows eles também são facha
 | `msvcrt` | `msvcrt`, `ucrtbase`, `api-ms-win-crt-*`, `vcruntime140*`, `msvcp140*` (parte) |
 | `ws2_32` | `ws2_32` |
 | `vulkan` | `vulkan-1` |
-| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `shell32`, `user32`, `userenv`, `version` |
+| `janelas` | `user32`, `gdi32`, `msimg32`, `shcore`, `dwmapi` |
+| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm` |
 
 Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta
 do programa e nas pastas somadas com `AddDllDirectory` ou `SetDllDirectory`. Nenhuma DLL
@@ -257,7 +263,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - `_set_se_translator` não existe.
 - O valor FLS de uma fibra parada não é limpo quando a posição é liberada.
 - Os sinais do C (`signal`) só chegam por `raise` e `abort`.
-- Sem janelas.
+- Das janelas falta bastante: ver a lista em [graficos.md](graficos.md).
+- Sem som: os programas são informados de que não há placa.
 - `SuspendThread` sempre falha, e `TerminateThread` só encerra a própria thread.
 - `longjmp` restaura os registradores, sem executar blocos `__finally` nem destrutores
   no caminho.
@@ -292,7 +299,7 @@ Um só núcleo, sem rede e sem discos NVMe e IDE. Discos USB só com setores de 
 O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
 Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de uma placa
-virtio-gpu, e nenhum programa tem acesso à aceleração.
+virtio-gpu. Só nela os programas têm aceleração.
 O relógio tem resolução de 10 ms.
 
 ## Próximos passos sugeridos
@@ -301,10 +308,10 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
-3. Janelas e desenho (`user32` e `gdi32`), com mouse.
+3. Controles, menus e fontes que faltam nas janelas.
 4. Discos NVMe e vários núcleos.
 5. Rede, com uma permissão própria na sandbox.
-6. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+6. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
    firmware assinado pelo fabricante.
 7. Programas de 32 bits.
