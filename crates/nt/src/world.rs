@@ -8,7 +8,9 @@
 
 use crate::handles::{Item, Table};
 use crate::pipes::Named;
+use crate::sections::Rights;
 use abi::io::Locked;
+use abi::section::View;
 use abi::{Common, Life};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -58,6 +60,12 @@ pub enum Object {
         members: Vec<Arc<Life>>,
         /// JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags aceitos.
         limits: u32,
+    },
+    /// Memória que vários processos podem mostrar.
+    Section {
+        view: View,
+        size: u64,
+        rights: Rights,
     },
 }
 
@@ -110,7 +118,7 @@ impl Object {
             Self::Thread { code, life, .. } => code.is_some() || life.code().is_some(),
             Self::Process(life) => life.code().is_some(),
             Self::Port(queue) => !queue.is_empty(),
-            Self::Job { .. } => false,
+            Self::Job { .. } | Self::Section { .. } => false,
         }
     }
 
@@ -136,6 +144,7 @@ impl Object {
             Self::Semaphore { .. } => Some(kind::SEMAPHORE),
             Self::Job { .. } => Some(kind::JOB),
             Self::Timer { .. } => Some(kind::TIMER),
+            Self::Section { .. } => Some(kind::SECTION),
             _ => None,
         }
     }

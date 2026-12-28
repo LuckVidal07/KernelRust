@@ -5,8 +5,9 @@
 
 use crate::arch::timer;
 use crate::sync::{Mutex, wait};
-use crate::{ahci, nvme, println, process, usb};
+use crate::{ahci, mm, nvme, println, process, usb};
 use abi::LaunchError;
+use abi::section::{self, Backing};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -136,6 +137,43 @@ fn merged(path: &str) -> Cow<'_, str> {
     if elsewhere && with(|v| v.stat(&full)).is_ok() { Cow::Owned(full) } else { Cow::Borrowed(path) }
 }
 
+/// A memória e o disco por trás dos arquivos mapeados.
+pub struct Pages;
+
+impl Backing for Pages {
+    fn alloc(&self) -> Option<u64> {
+        mm::spare_frame()
+    }
+    fn free(&self, frame: u64) {
+        mm::free_frame(frame);
+    }
+    fn bytes(&self, frame: u64) -> *mut u8 {
+        mm::phys_to_virt(frame)
+    }
+    fn load(&self, id: FileId, offset: u64, buf: &mut [u8]) -> Res<usize> {
+        if let Some(image) = boot_image(id) {
+            let rest = usize::try_from(offset).ok().and_then(|o| image.get(o..)).unwrap_or_default();
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
+        with(|v| v.read_at(id, offset, buf))
+    }
+    fn store(&self, id: FileId, offset: u64, data: &[u8]) -> Res<()> {
+        with(|v| {
+            // O arquivo pode ter encolhido enquanto se esperava a vez.
+            let left = v.info(id)?.size.saturating_sub(offset);
+            v.write_at(id, offset, &data[..left.min(data.len() as u64) as usize])
+        })
+    }
+    fn open(&self, id: FileId) -> Res<u64> {
+        if let Some(image) = boot_image(id) { Ok(image.len() as u64) } else { with(|v| v.reopen(id)) }
+    }
+    fn close(&self, id: FileId) {
+        Shared.close(id);
+    }
+}
+
 impl Files for Shared {
     fn open(&mut self, path: &str, options: OpenOptions) -> Res<FileId> {
         let path = &*merged(path);
@@ -148,7 +186,11 @@ impl Files for Shared {
                 _ => Ok(FileId(BOOT | i)),
             };
         }
-        with(|v| v.open(path, options))
+        let id = with(|v| v.open(path, options))?;
+        if options.truncate {
+            section::resized(id, 0);
+        }
+        Ok(id)
     }
     fn close(&mut self, id: FileId) {
         if boot_image(id).is_some() {
@@ -160,19 +202,18 @@ impl Files for Shared {
         });
     }
     fn read_at(&mut self, id: FileId, offset: u64, buf: &mut [u8]) -> Res<usize> {
-        if let Some(image) = boot_image(id) {
-            let rest = usize::try_from(offset).ok().and_then(|o| image.get(o..)).unwrap_or_default();
-            let n = rest.len().min(buf.len());
-            buf[..n].copy_from_slice(&rest[..n]);
-            return Ok(n);
-        }
-        with(|v| v.read_at(id, offset, buf))
+        let n = Pages.load(id, offset, buf)?;
+        // Entre a leitura e isto, ninguém cede a vez.
+        section::overlay(id, offset, &mut buf[..n]);
+        Ok(n)
     }
     fn write_at(&mut self, id: FileId, offset: u64, data: &[u8]) -> Res<()> {
         if boot_image(id).is_some() {
             return Err(FsError::Busy);
         }
-        with(|v| v.write_at(id, offset, data))
+        with(|v| v.write_at(id, offset, data))?;
+        section::written(id, offset, data);
+        Ok(())
     }
     fn info(&mut self, id: FileId) -> Res<Info> {
         if let Some(image) = boot_image(id) {
@@ -207,7 +248,9 @@ impl Files for Shared {
         if boot_image(id).is_some() {
             return Err(FsError::Busy);
         }
-        with(|v| v.set_len(id, len))
+        with(|v| v.set_len(id, len))?;
+        section::resized(id, len);
+        Ok(())
     }
     fn next_entry(&mut self, id: FileId, position: &mut u64) -> Res<Option<DirEntry>> {
         if boot_image(id).is_some() {

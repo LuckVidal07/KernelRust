@@ -534,6 +534,13 @@ impl<D: Device> Volume<D> {
         self.nodes.get_mut(id.0 as usize).and_then(Option::as_mut).ok_or(FsError::NotFound)
     }
 
+    /// Mais uma abertura do mesmo arquivo, que também precisa ser fechada. Devolve o tamanho.
+    pub fn reopen(&mut self, id: FileId) -> Res<u64> {
+        let n = self.node(id)?;
+        n.refs += 1;
+        Ok(n.size.into())
+    }
+
     fn open_node(&self, at: u64) -> Option<usize> {
         self.nodes.iter().position(|n| n.as_ref().is_some_and(|n| n.at == Some(at)))
     }
