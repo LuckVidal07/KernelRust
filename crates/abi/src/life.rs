@@ -28,6 +28,8 @@ pub struct Life {
     pub attention: AtomicBool,
     /// Já não usa a memória de quem o criou (`vfork`).
     pub independent: AtomicBool,
+    /// Pode usar a placa de vídeo. Negado ao nascer e nunca herdado.
+    pub video: AtomicBool,
     /// Instante do próximo SIGALRM e intervalo entre os seguintes, em `uptime_ns`; zero
     /// se não houver.
     pub alarm: [AtomicU64; 2],
@@ -53,6 +55,7 @@ impl Life {
             signals: AtomicU64::new(0),
             attention: AtomicBool::new(false),
             independent: AtomicBool::new(false),
+            video: AtomicBool::new(false),
             alarm: [const { AtomicU64::new(0) }; 2],
         })
     }

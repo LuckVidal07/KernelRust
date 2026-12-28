@@ -8,10 +8,12 @@
 
 extern crate alloc;
 
+mod scene;
 mod wire;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use scene::{BUFFER_MEMORY, Problem, REPLY_SIZE, Scene, Session, Transport};
 pub use wire::{Id, Malformed, NONE, Reader, Writer};
 
 pub const fn version(major: u32, minor: u32) -> u32 {
@@ -59,7 +61,8 @@ impl Command {
         Self { op, body: Writer::default() }
     }
 
-    fn with(op: u32, f: impl FnOnce(&mut Writer)) -> Self {
+    /// Comando de número `op`, com os argumentos que `f` escrever.
+    pub fn with(op: u32, f: impl FnOnce(&mut Writer)) -> Self {
         let mut c = Self::new(op);
         f(&mut c.body);
         c

@@ -7,14 +7,14 @@
 //! quando quer.
 
 use crate::arch::{cpu, input, timer, trap};
-use crate::mm::space::{AddressSpace, PageFault};
+use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sync::{Lock, Mutex};
 use crate::{console, disk, log, mm, tty};
 use abi::io::{Kind, Locked, Open};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, Memory, Outcome, Personality,
-    Process, Services, Start, Subsystem,
+    Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
 };
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -271,6 +271,17 @@ fn block(until: Option<u64>, input: bool, seen: Option<u64>) {
     current(|t| t.state = State::Waiting { until, input, seen });
     // Só volta quando escolhida de novo; a tarefa 0 está sempre pronta.
     yield_now();
+}
+
+/// A tarefa atual foi encerrada e deve sair assim que puder?
+pub fn stopping() -> bool {
+    current(|t| t.killed)
+}
+
+/// O processo atual pode usar a placa de vídeo? A resposta passa a ser a da sandbox quando
+/// ela existir; por enquanto, só o autoteste a permite.
+fn allows_video() -> bool {
+    process().life.video.load(Ordering::Relaxed)
 }
 
 /// Processo da thread atual.
@@ -956,7 +967,31 @@ impl Common for Ending {
     }
 }
 
+impl Video for Sys<'_> {
+    fn open(&mut self) -> Result<(), VideoError> {
+        if !allows_video() {
+            return Err(VideoError::Denied);
+        }
+        self.space.open_video()
+    }
+    fn close(&mut self) -> Result<(), VideoError> {
+        self.space.close_video()
+    }
+    fn submit(&mut self, commands: Vec<u8>) -> Result<(), VideoError> {
+        self.space.video()?.submit(commands).map_err(space::refusal)
+    }
+    fn share(&mut self, memory: u64, size: u64) -> Result<SharedVideo, VideoError> {
+        self.space.share_video(memory, size)
+    }
+    fn unshare(&mut self, addr: u64) -> Result<(), VideoError> {
+        self.space.unshare_video(addr)
+    }
+}
+
 impl Services for Sys<'_> {
+    fn video(&mut self) -> &mut dyn Video {
+        self
+    }
     fn memory(&mut self) -> &mut dyn Memory {
         self.space
     }

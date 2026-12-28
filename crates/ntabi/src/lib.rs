@@ -81,10 +81,12 @@ pub enum Call {
     ConsoleMode,
     CreateTimer,
     SetTimer,
+    /// Placa de vídeo: operação de `video` e até três argumentos.
+    Video,
 }
 
 impl Call {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 67] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -151,6 +153,7 @@ impl Call {
         Self::ConsoleMode,
         Self::CreateTimer,
         Self::SetTimer,
+        Self::Video,
     ];
 }
 
@@ -212,6 +215,8 @@ pub mod status {
     pub const IO_TIMEOUT: u32 = 0xc000_00b5;
     pub const PIPE_EMPTY: u32 = 0xc000_00d9;
     pub const PIPE_BROKEN: u32 = 0xc000_014b;
+    pub const DEVICE_REMOVED: u32 = 0xc000_02b6;
+    pub const QUOTA_EXCEEDED: u32 = 0xc000_0044;
     pub const CANCELLED: u32 = 0xc000_0120;
     pub const PROCESS_IS_TERMINATING: u32 = 0xc000_010a;
     pub const ABANDONED: u32 = 0xc000_0098;
@@ -417,6 +422,19 @@ pub mod new_process {
     pub const STREAMS: u64 = 16;
     /// Não entra nos grupos de quem o cria.
     pub const BREAKAWAY: u64 = 32;
+}
+
+/// Operações de `Call::Video`.
+pub mod video {
+    pub const OPEN: u32 = 0;
+    pub const CLOSE: u32 = 1;
+    /// Endereço e tamanho dos comandos.
+    pub const SUBMIT: u32 = 2;
+    /// Identificador da memória do Vulkan, ou zero, tamanho, e onde gravar o endereço e o
+    /// número do recurso, de 64 bits cada.
+    pub const SHARE: u32 = 3;
+    /// Endereço devolvido por `SHARE`.
+    pub const UNSHARE: u32 = 4;
 }
 
 /// Tipos de objeto de `Call::OpenNamed`.

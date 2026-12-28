@@ -10,6 +10,9 @@ pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const HUGE: u64 = 1 << 7;
 /// Página prometida, mas ainda sem quadro. É um dos bits que o processador ignora.
 const LAZY: u64 = 1 << 9;
+/// O endereço não é de um quadro de RAM: é memória de um dispositivo, que nunca volta ao
+/// alocador. Outro bit que o processador ignora.
+pub const FOREIGN: u64 = 1 << 10;
 pub const NO_EXEC: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
@@ -131,17 +134,17 @@ impl<P: Phys> Mapper<P> {
         Ok(new)
     }
 
-    /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um. Quem chama deve
-    /// invalidar a TLB.
+    /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um e ele é de RAM. Quem
+    /// chama deve invalidar a TLB.
     pub fn unmap(&mut self, virt: u64) -> Option<u64> {
         let e = core::mem::take(self.leaf(virt)?);
-        (e & PRESENT != 0).then_some(e & ADDR)
+        (e & (PRESENT | FOREIGN) == PRESENT).then_some(e & ADDR)
     }
 
     /// Troca os bits de permissão de uma página de 4 KiB já mapeada.
     pub fn protect(&mut self, virt: u64, flags: u64) -> bool {
         let Some(e) = self.leaf(virt).filter(|e| **e != 0) else { return false };
-        *e = *e & (ADDR | PRESENT | LAZY) | flags;
+        *e = *e & (ADDR | PRESENT | LAZY | FOREIGN) | flags;
         if flags & USER != 0 {
             // Uma área criada sem acesso tem tabelas que também o negam.
             let mut table = self.root;
@@ -196,7 +199,9 @@ impl<P: Phys> Mapper<P> {
                 continue;
             }
             if level == 0 {
-                free(e & ADDR);
+                if e & FOREIGN == 0 {
+                    free(e & ADDR);
+                }
             } else {
                 self.clear_table(e & ADDR, level - 1, free);
             }
@@ -318,6 +323,20 @@ mod tests {
         let mut freed = 0;
         m.clear_low_half(&mut |_| freed += 1);
         assert_eq!(freed, 5); // só as tabelas
+    }
+
+    #[test]
+    fn foreign_pages_are_never_freed() {
+        let mut m = mapper(10);
+        for v in [0x1000, 0x2000] {
+            m.map(v, 0x9000_0000 + v, PAGE, USER | WRITE | NO_EXEC | FOREIGN, false).unwrap();
+        }
+        assert!(m.protect(0x1000, USER | NO_EXEC));
+        assert_eq!(m.lookup(0x1000), Some((0x9000_1000, USER | NO_EXEC | PRESENT | FOREIGN)));
+        assert_eq!((m.unmap(0x1000), m.lookup(0x1000)), (None, None));
+        let mut freed = 0;
+        m.clear_low_half(&mut |_| freed += 1);
+        assert_eq!(freed, 3); // só as tabelas
     }
 
     #[test]

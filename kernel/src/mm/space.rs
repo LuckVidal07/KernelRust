@@ -2,9 +2,11 @@
 
 use super::{Window, alloc_frame, free_frame, kernel_root, phys_to_virt, stats};
 use crate::arch::cpu;
-use abi::{MemError, Memory, Prot};
+use crate::gpu::{self, Blob, Client, Error};
+use abi::{MemError, Memory, Prot, Shared, VideoError};
+use alloc::vec::Vec;
 use base::layout::{PAGE, USER_MIN, USER_TOP};
-use base::paging::{Mapper, NO_EXEC, Phys, USER, WRITE};
+use base::paging::{FOREIGN, Mapper, NO_EXEC, Phys, USER, WRITE};
 
 /// Onde começa a busca por espaço livre, para baixo.
 const MMAP_TOP: u64 = 0x7f00_0000_0000;
@@ -15,6 +17,10 @@ pub struct AddressSpace {
     /// Dono de toda a metade baixa; a alta é compartilhada com o kernel.
     tables: Mapper<Window>,
     next_map: u64,
+    /// Contexto da placa de vídeo e onde está cada área dele. Fica aqui, e depois de
+    /// `tables`, para que as áreas só voltem à placa quando nenhuma página as alcançar.
+    video: Option<Client>,
+    shared: Vec<(u64, Blob)>,
 }
 
 pub enum PageFault {
@@ -37,6 +43,16 @@ fn check(addr: u64, len: u64) -> Result<u64, MemError> {
     if ok { Ok(end) } else { Err(MemError::BadAddress) }
 }
 
+pub fn refusal(e: Error) -> VideoError {
+    match e {
+        Error::Unsupported => VideoError::Unsupported,
+        Error::Limit => VideoError::Limit,
+        Error::NoMemory => VideoError::NoMemory,
+        Error::Lost | Error::Timeout => VideoError::Lost,
+        Error::Refused(_) | Error::Malformed | Error::Vulkan(_) => VideoError::Refused,
+    }
+}
+
 impl AddressSpace {
     pub fn new() -> Option<Self> {
         let root = alloc_frame()?;
@@ -50,7 +66,12 @@ impl AddressSpace {
         };
         let mut shift = [0; 4];
         cpu::random(&mut shift);
-        Some(Self { tables, next_map: MMAP_TOP - u64::from(u32::from_le_bytes(shift) >> 8) * PAGE })
+        Some(Self {
+            tables,
+            next_map: MMAP_TOP - u64::from(u32::from_le_bytes(shift) >> 8) * PAGE,
+            video: None,
+            shared: Vec::new(),
+        })
     }
 
     pub fn root(&self) -> u64 {
@@ -63,6 +84,10 @@ impl AddressSpace {
         new.next_map = self.next_map;
         let mut at = 0;
         while let Some(v) = self.tables.next_mapped(at, USER_TOP) {
+            at = v + PAGE;
+            if self.tables.lookup(v).is_some_and(|(_, bits)| bits & FOREIGN != 0) {
+                continue; // a placa é só de quem a abriu
+            }
             let (from, bits) = match self.tables.lazy(v) {
                 Some(bits) => (None, bits),
                 None => self.tables.lookup(v).map(|(phys, bits)| (Some(phys), bits))?,
@@ -74,17 +99,64 @@ impl AddressSpace {
                 // SAFETY: dois quadros inteiros e distintos; o segundo é só deste espaço.
                 unsafe { phys_to_virt(to).copy_from_nonoverlapping(phys_to_virt(from), PAGE as usize) };
             }
-            at = v + PAGE;
         }
         Some(new)
+    }
+
+    pub fn open_video(&mut self) -> Result<(), VideoError> {
+        if self.video.is_some() {
+            return Err(VideoError::Invalid);
+        }
+        self.video = Some(Client::open().map_err(refusal)?);
+        Ok(())
+    }
+
+    pub fn video(&mut self) -> Result<&mut Client, VideoError> {
+        self.video.as_mut().ok_or(VideoError::Invalid)
+    }
+
+    pub fn close_video(&mut self) -> Result<(), VideoError> {
+        self.video()?;
+        for (addr, blob) in core::mem::take(&mut self.shared) {
+            self.release(addr, addr + blob.len);
+        }
+        self.video = None;
+        Ok(())
+    }
+
+    /// Mapeia no programa uma área da placa, que nunca aceita execução.
+    pub fn share_video(&mut self, memory: u64, size: u64) -> Result<Shared, VideoError> {
+        let blob = self.video()?.share(memory, size).map_err(refusal)?;
+        let mapped = self.reserve(blob.len).ok().filter(|&at| {
+            let flags = USER | WRITE | NO_EXEC | FOREIGN;
+            self.shared.try_reserve(1).is_ok() && self.tables.map(at, blob.phys(), blob.len, flags, false).is_ok() || {
+                self.release(at, at + blob.len);
+                false
+            }
+        });
+        let Some(addr) = mapped else {
+            self.video()?.unshare(blob);
+            return Err(VideoError::NoMemory);
+        };
+        self.shared.push((addr, blob));
+        Ok(Shared { addr, resource: blob.resource })
+    }
+
+    pub fn unshare_video(&mut self, addr: u64) -> Result<(), VideoError> {
+        let i = self.shared.iter().position(|s| s.0 == addr).ok_or(VideoError::Invalid)?;
+        let (_, blob) = self.shared.swap_remove(i);
+        self.release(addr, addr + blob.len);
+        self.video()?.unshare(blob);
+        Ok(())
     }
 
     fn release(&mut self, addr: u64, end: u64) {
         let mut at = addr;
         while let Some(v) = self.tables.next_mapped(at, end) {
-            if let Some(f) = self.tables.unmap(v) {
-                // Sem tradução antiga em cache antes de o quadro mudar de dono.
-                cpu::flush_page(v);
+            let frame = self.tables.unmap(v);
+            // Sem tradução antiga em cache antes de a memória mudar de dono.
+            cpu::flush_page(v);
+            if let Some(f) = frame {
                 free_frame(f);
             }
             at = v + PAGE;
@@ -138,7 +210,7 @@ impl AddressSpace {
                 return Err(MemError::BadAddress);
             }
             let n = (len - done).min((PAGE - v % PAGE) as usize);
-            f(phys_to_virt(phys), done, n);
+            f(if bits & FOREIGN != 0 { gpu::window_ptr(phys) } else { phys_to_virt(phys) }, done, n);
             done += n;
         }
         Ok(())
@@ -202,6 +274,10 @@ impl Memory for AddressSpace {
         while v < end {
             if self.tables.next_mapped(v, v + PAGE).is_none() {
                 return Err(MemError::BadAddress);
+            }
+            // O hospedeiro também escreve nas áreas da placa.
+            if prot.exec && self.tables.lookup(v).is_some_and(|(_, bits)| bits & FOREIGN != 0) {
+                return Err(MemError::WritableCode);
             }
             v += PAGE;
         }

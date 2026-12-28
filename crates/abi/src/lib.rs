@@ -11,6 +11,7 @@ pub mod io;
 mod life;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod video;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -18,6 +19,7 @@ use alloc::vec::Vec;
 pub use fs;
 use fs::Files;
 pub use life::{Launch, LaunchError, Life, lethal};
+pub use video::{MAX_SUBMIT, Shared, Video, VideoError};
 
 /// A quem um processo pertence. Definida ao carregar o executável e imutável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +160,8 @@ pub trait Common {
 /// O que o kernel oferece a um processo durante uma chamada de sistema.
 pub trait Services: Host + Common {
     fn memory(&mut self) -> &mut dyn Memory;
+    /// Placa de vídeo, para quem tiver permissão.
+    fn video(&mut self) -> &mut dyn Video;
     fn pid(&self) -> u32;
     /// O processo atual.
     fn life(&self) -> Arc<Life>;

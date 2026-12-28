@@ -4,8 +4,7 @@ use crate::arch::timer;
 use crate::disk::{self, Shared};
 use crate::gpu::{self, Error};
 use crate::process;
-use crate::vulkan::{Scene, Session};
-use crate::{console, mm, print, println, selftest, tty};
+use crate::{console, mm, print, println, selftest, tty, vulkan};
 use abi::{LaunchError, Life};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -105,7 +104,7 @@ fn execute(line: &str, cwd: &mut String) {
             }
         }
         "vulkan" => {
-            if let Err(e) = vulkan() {
+            if let Err(e) = show_vulkan() {
                 println!("vulkan: {}", explain_gpu(e));
             }
         }
@@ -120,15 +119,15 @@ fn execute(line: &str, cwd: &mut String) {
 }
 
 /// Mostra um triângulo girando e mede a velocidade.
-fn vulkan() -> Result<(), Error> {
-    let session = Session::open()?;
+fn show_vulkan() -> Result<(), Error> {
+    let session = vulkan::open()?;
     let p = session.properties.clone();
-    let (w, h) = session.screen();
+    let (w, h) = gpu::device().as_ref().map_or((0, 0), gpu::Gpu::size);
     println!("{} (Vulkan {}.{})", p.name, p.api >> 22 & 0x7f, p.api >> 12 & 0x3ff);
     if p.kind == venus::Kind::Cpu {
         println!("Sem placa de vídeo no hospedeiro: o processador dele faz o desenho.");
     }
-    let mut scene = Scene::new(session, w, h)?;
+    let mut scene = vulkan::Scene::new(session, w, h)?;
     console::hide(true);
     let start = timer::ticks();
     let mut frames = 0;
@@ -141,7 +140,7 @@ fn vulkan() -> Result<(), Error> {
         if let Err(e) = scene.draw(passed as f32 * 0.03) {
             break Err(e);
         }
-        scene.present();
+        vulkan::present(&scene);
         frames += 1;
     };
     drop(scene);
@@ -155,7 +154,8 @@ fn explain_gpu(e: Error) -> String {
     match e {
         Error::Unsupported if !gpu::present() => "nenhuma placa virtio-gpu nesta máquina".into(),
         Error::Unsupported => "a máquina virtual não oferece Vulkan 1.3; veja o README".into(),
-        Error::Timeout => "a placa parou de responder".into(),
+        Error::Limit => "há programas demais usando a placa".into(),
+        Error::Timeout | Error::Lost => "a placa parou de responder".into(),
         Error::NoMemory => "memória insuficiente".into(),
         Error::Malformed => "resposta inválida da máquina virtual".into(),
         Error::Refused(code) => alloc::format!("pedido recusado pela máquina virtual ({code:#x})"),

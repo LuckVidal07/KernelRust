@@ -8,7 +8,7 @@ use crate::sync::Lock;
 use base::bootinfo::BootInfo;
 use base::frames::Frames;
 use base::heap::Heap;
-use base::layout::{DEVICES, HEAP, HEAP_MAX, PAGE, PHYS_MAP, align_up};
+use base::layout::{DEVICES, HEAP, HEAP_MAX, PAGE, PAGE_2M, PHYS_MAP, align_up};
 use base::paging::{MapError, Mapper, NO_EXEC, PRESENT, Phys, Table, UNCACHED, WRITE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -92,19 +92,20 @@ pub fn map_page(virt: u64, phys: u64) -> Result<(), MapError> {
 
 /// Mapeia registradores de um dispositivo e devolve o endereço virtual.
 pub fn map_device(phys: u64, len: u64) -> Option<u64> {
-    map_outside(phys, len, UNCACHED)
+    map_outside(phys, len, UNCACHED, false)
 }
 
 /// Mapeia memória comum que um dispositivo oferece, com cache.
 pub fn map_shared(phys: u64, len: u64) -> Option<u64> {
-    map_outside(phys, len, 0)
+    map_outside(phys, len, 0, true)
 }
 
-fn map_outside(phys: u64, len: u64, cache: u64) -> Option<u64> {
+fn map_outside(phys: u64, len: u64, cache: u64, huge: bool) -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(DEVICES);
     let (start, end) = (phys & !(PAGE - 1), align_up(phys.checked_add(len)?, PAGE));
-    let virt = NEXT.fetch_add(end - start, Ordering::Relaxed);
-    with_tables(|m| m.map(virt, start, end - start, WRITE | NO_EXEC | cache, false)).ok()?;
+    // Cada área começa em um múltiplo de 2 MiB, para que páginas desse tamanho sirvam.
+    let virt = NEXT.fetch_add(align_up(end - start, PAGE_2M), Ordering::Relaxed);
+    with_tables(|m| m.map(virt, start, end - start, WRITE | NO_EXEC | cache, huge)).ok()?;
     Some(virt + (phys - start))
 }
 

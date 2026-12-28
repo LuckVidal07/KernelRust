@@ -355,6 +355,8 @@ version = "0.8.0"
 dependencies = [
  "apoio",
  "cmd",
+ "ntabi",
+ "venus",
 ]
 
 [[package]]

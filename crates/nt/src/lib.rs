@@ -17,6 +17,7 @@ mod syscall;
 #[cfg(test)]
 mod tests;
 mod threads;
+mod video;
 mod world;
 
 use abi::io::Locked;

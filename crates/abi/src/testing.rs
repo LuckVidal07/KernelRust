@@ -3,7 +3,7 @@
 use crate::io::Locked;
 use crate::{
     Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services,
-    Start,
+    Shared, Start, Video, VideoError,
 };
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{Files, RamDisk, Volume};
@@ -29,6 +29,9 @@ pub struct Fake {
     pub launched: Vec<(String, Vec<Vec<u8>>)>,
     pub forked: Vec<Box<dyn Process>>,
     pub notified: u32,
+    /// Permissão de vídeo, e os comandos enviados desde que a placa foi aberta.
+    pub may_use_video: bool,
+    pub video: Option<Vec<Vec<u8>>>,
 }
 
 impl Default for Fake {
@@ -53,6 +56,8 @@ impl Default for Fake {
             launched: vec![],
             forked: vec![],
             notified: 0,
+            may_use_video: false,
+            video: None,
         }
     }
 }
@@ -159,7 +164,38 @@ impl Common for Fake {
     }
 }
 
+impl Video for Fake {
+    fn open(&mut self) -> Result<(), VideoError> {
+        match (self.may_use_video, &self.video) {
+            (false, _) => Err(VideoError::Denied),
+            (_, Some(_)) => Err(VideoError::Invalid),
+            _ => {
+                self.video = Some(vec![]);
+                Ok(())
+            }
+        }
+    }
+    fn close(&mut self) -> Result<(), VideoError> {
+        self.video.take().map(drop).ok_or(VideoError::Invalid)
+    }
+    fn submit(&mut self, commands: Vec<u8>) -> Result<(), VideoError> {
+        self.video.as_mut().ok_or(VideoError::Invalid)?.push(commands);
+        Ok(())
+    }
+    fn share(&mut self, _: u64, size: u64) -> Result<Shared, VideoError> {
+        self.video.as_ref().ok_or(VideoError::Invalid)?;
+        let addr = self.map_anywhere(size.next_multiple_of(PAGE), Prot::RW).map_err(|_| VideoError::NoMemory)?;
+        Ok(Shared { addr, resource: 5 })
+    }
+    fn unshare(&mut self, addr: u64) -> Result<(), VideoError> {
+        self.unmap(addr, PAGE).map_err(|_| VideoError::Invalid)
+    }
+}
+
 impl Services for Fake {
+    fn video(&mut self) -> &mut dyn Video {
+        self
+    }
     fn memory(&mut self) -> &mut dyn Memory {
         self
     }

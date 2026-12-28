@@ -10,3 +10,5 @@ workspace = true
 [dependencies]
 apoio = { path = "../apoio" }
 cmd = { path = "../../crates/cmd" }
+ntabi = { path = "../../crates/ntabi" }
+venus = { path = "../../crates/venus" }

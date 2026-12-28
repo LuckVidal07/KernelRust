@@ -2,14 +2,19 @@
 
 use crate::arch::{cpu, timer, trap};
 use crate::disk::{self, Shared};
+use crate::gpu::{Client, Error};
+use crate::virtio::CLIENTS;
 use crate::{console, gpu, mm, print, println, process, vulkan};
+use abi::Life;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base::layout::{BOOT_STACK, PAGE, SCRATCH};
 use base::paging::{NO_EXEC, WRITE};
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 use fs::{Files, FsError};
 
 type Test = (&'static str, fn() -> bool);
@@ -30,8 +35,15 @@ const DISK_TESTS: &[Test] = &[
 
 /// Só rodam com a placa virtio-gpu e, o segundo grupo, com Vulkan no hospedeiro.
 const SCREEN_TESTS: &[Test] = &[("vídeo: atualiza a tela e resiste a um pedido inválido", gpu::check)];
-const VULKAN_TESTS: &[Test] =
-    &[("Vulkan desenha um triângulo com as cores certas", triangle), ("Vulkan devolve toda a memória", vulkan_leaks)];
+const VULKAN_TESTS: &[Test] = &[
+    ("Vulkan desenha um triângulo com as cores certas", triangle),
+    ("vídeo é negado a programa sem permissão", || run_program("video.exe negado") == Some(0)),
+    ("programa Windows desenha com o Vulkan", || run_video("video.exe desenhar") == Some(0)),
+    ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
+    ("um programa não alcança o vídeo de outro", video_isolation),
+    ("programa que trava o próprio Vulkan não trava os outros", video_stuck),
+    ("Vulkan devolve toda a memória", vulkan_leaks),
+];
 
 const TESTS: &[Test] = &[
     ("exceções são tratadas e o kernel continua", exceptions),
@@ -193,11 +205,26 @@ fn executables() -> bool {
 
 /// Roda um programa com limite de 20 segundos.
 fn run_program(line: &str) -> Option<i32> {
+    process::spawn(line, "/").ok().and_then(|life| finish(&life))
+}
+
+/// O mesmo, com permissão de vídeo.
+fn run_video(line: &str) -> Option<i32> {
+    spawn_video(line).and_then(|life| finish(&life))
+}
+
+fn spawn_video(line: &str) -> Option<Arc<Life>> {
     let life = process::spawn(line, "/").ok()?;
-    let code = process::wait_until(&life, timer::ticks() + 20 * timer::HZ);
+    // O programa ainda não começou: só roda quando o autoteste ceder a vez.
+    life.video.store(true, Ordering::Relaxed);
+    Some(life)
+}
+
+fn finish(life: &Life) -> Option<i32> {
+    let code = process::wait_until(life, timer::ticks() + 20 * timer::HZ);
     if code.is_none() {
-        process::kill(&life);
-        process::wait(&life);
+        process::kill(life);
+        process::wait(life);
     }
     code
 }
@@ -296,9 +323,49 @@ fn triangle() -> bool {
     result == Ok(true)
 }
 
+/// Roda o programa até a placa ter pelo menos `areas` áreas em uso.
+fn until_sharing(life: &Life, areas: usize) -> bool {
+    let limit = timer::ticks() + 20 * timer::HZ;
+    while gpu::usage().1 < areas {
+        if timer::ticks() >= limit || process::wait_until(life, timer::ticks() + 2).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encerra um programa que deve estar rodando e confere que a placa ficou livre.
+fn stop_video(life: &Life) -> bool {
+    let running = process::wait_until(life, timer::ticks() + timer::HZ).is_none();
+    process::kill(life);
+    let ended = process::wait_until(life, timer::ticks() + 5 * timer::HZ).is_some();
+    running && ended && gpu::usage() == (0, 0)
+}
+
+fn video_isolation() -> bool {
+    // O alvo só sai sozinho se a memória ou os desenhos dele mudarem.
+    let Some(target) = spawn_video("video.exe alvo") else { return false };
+    let ready = until_sharing(&target, 4);
+    let refused = run_video("video.exe invadir") == Some(0);
+    stop_video(&target) && ready && refused
+}
+
+fn video_stuck() -> bool {
+    let Some(stuck) = spawn_video("video.exe travar") else { return false };
+    let ready = until_sharing(&stuck, 2) && process::wait_until(&stuck, timer::ticks() + timer::HZ).is_none();
+    let others = run_video("video.exe desenhar") == Some(0);
+    let stopped = stop_video(&stuck);
+    // Todos os lugares voltaram a servir, inclusive o do programa travado.
+    let all: Vec<_> = (0..CLIENTS).map_while(|_| Client::open().ok()).collect();
+    ready && others && stopped && all.len() == CLIENTS && Client::open().err() == Some(Error::Limit)
+}
+
 fn vulkan_leaks() -> bool {
     let free = || {
-        let ok = vulkan::check_triangle() == Ok(true);
+        let ok = vulkan::check_triangle() == Ok(true)
+            && run_video("video.exe desenhar") == Some(0)
+            && run_video("video.exe limites") == Some(0)
+            && gpu::usage() == (0, 0);
         (ok, mm::stats().free_frames, mm::stats().heap_free)
     };
     let first = free();
