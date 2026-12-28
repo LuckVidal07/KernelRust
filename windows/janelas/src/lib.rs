@@ -19,6 +19,7 @@ mod default;
 mod dialog;
 mod draw;
 mod edit;
+mod fonts;
 mod gdi;
 mod input;
 mod kernel;
@@ -94,6 +95,7 @@ pub struct State {
     pub queues: BTreeMap<u32, queue::Queue>,
     pub objects: BTreeMap<usize, gdi::Object>,
     pub text: text::Cache,
+    pub fonts: fonts::Fonts,
     pub misc: misc::Misc,
     /// Contador de onde saem os handles.
     pub last: usize,
@@ -107,6 +109,7 @@ static STATE: Global<State> = Global::new(State {
     queues: BTreeMap::new(),
     objects: BTreeMap::new(),
     text: text::Cache::new(),
+    fonts: fonts::Fonts::new(),
     misc: misc::Misc::new(),
     last: 0,
 });

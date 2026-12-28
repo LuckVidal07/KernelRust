@@ -151,11 +151,11 @@ fn with<R>(h: Hwnd, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
 
 /// Tamanho da letra e quantas cabem.
 fn grid(h: Hwnd) -> (i32, i32, usize, usize) {
-    let s = state();
-    let Some(w) = s.windows.get(&h) else { return (8, 16, 1, 1) };
-    let f = s.font(w.font);
+    let mut s = state();
+    let Some((font, inner)) = s.windows.get(&h).map(|w| (w.font, w.inner)) else { return (8, 16, 1, 1) };
+    let f = s.font(font);
     let fits = |space: i32, each: i32| ((space - 2 * MARGIN).max(0) / each).max(1) as usize;
-    (f.w(), f.h(), fits(w.inner.w(), f.w()), fits(w.inner.h(), f.h()))
+    (f.w(), f.h(), fits(inner.w(), f.w()), fits(inner.h(), f.h()))
 }
 
 /// Depois de uma mudança: rola, redesenha e avisa.

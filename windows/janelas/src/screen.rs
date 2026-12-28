@@ -244,7 +244,7 @@ const ICON_FONT: u32 = 0x1f;
 /// NONCLIENTMETRICS: medidas e cinco fontes. O tamanho vem no primeiro campo, e o de quem foi
 /// feito para versões antigas não tem o último.
 unsafe fn non_client(out: *mut u8, wide: bool) {
-    let font = text::Font::system().describe(wide);
+    let font = state().interface_font().describe(wide);
     let mut m = Vec::new();
     let mut put = |numbers: &[i32], fonts: usize| {
         m.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
@@ -269,7 +269,7 @@ pub unsafe extern "system" fn SystemParametersInfoW(what: u32, _: u32, out: *mut
             0x30 => out.cast::<Rect>().write(size()), // SPI_GETWORKAREA
             NONCLIENT_METRICS => non_client(out, true),
             ICON_FONT => {
-                let font = text::Font::system().describe(true);
+                let font = state().interface_font().describe(true);
                 out.copy_from_nonoverlapping(font.as_ptr(), font.len());
             }
             0x68 | 0x6c => out.cast::<u32>().write(3), // linhas por passo da roda
@@ -294,7 +294,7 @@ pub unsafe extern "system" fn SystemParametersInfoA(what: u32, n: u32, out: *mut
             // As fontes têm outro formato na versão ANSI.
             NONCLIENT_METRICS => non_client(out, false),
             ICON_FONT => {
-                let font = text::Font::system().describe(false);
+                let font = state().interface_font().describe(false);
                 out.copy_from_nonoverlapping(font.as_ptr(), font.len());
             }
             _ => return SystemParametersInfoW(what, n, out, flags),

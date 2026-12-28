@@ -191,10 +191,10 @@ impl State {
             },
         }
     }
-    pub fn font(&self, h: usize) -> Font {
+    pub fn font(&mut self, h: usize) -> Font {
         match self.objects.get(&h) {
             Some(Object::Font(f)) => f.clone(),
-            _ => Font::system(),
+            _ => self.stock_font(h.wrapping_sub(STOCK)),
         }
     }
 
@@ -339,7 +339,8 @@ pub extern "system" fn GetObjectType(h: usize) -> u32 {
 unsafe fn describe_object(h: usize, cap: i32, out: *mut u8, wide: bool) -> i32 {
     let mut bytes: Vec<u8> = Vec::new();
     {
-        let s = state();
+        let mut s = state();
+        let stock = is_stock_font(h).then(|| s.font(h));
         let mut put = |v: &[u32]| v.iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
         match s.objects.get(&h) {
             Some(Object::Bitmap(b)) => {
@@ -358,7 +359,7 @@ unsafe fn describe_object(h: usize, cap: i32, out: *mut u8, wide: bool) -> i32 {
             Some(Object::Pen(p)) => put(&[p.style, p.width as u32, 0, swap(p.color)]),
             Some(Object::Palette) => put(&[0]),
             Some(Object::Font(f)) => bytes = f.describe(wide),
-            None if is_stock_font(h) => bytes = Font::system().describe(wide),
+            None if stock.is_some() => bytes = stock.map(|f| f.describe(wide)).unwrap_or_default(),
             _ => match s.brush(h, None) {
                 Brush::Solid(c) => put(&[0, swap(c), 0, 0]),
                 Brush::Hatch(style, c) => put(&[2, swap(c), style, 0]),

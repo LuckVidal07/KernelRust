@@ -9,6 +9,7 @@ cada pacote vai no disco, em `/usr/share/doc/PACOTE/copyright`.
 | `libc6`, `libc-bin` 2.43-2ubuntu2 | glibc, o carregador `ld.so` e a localidade `C.utf8` | LGPL 2.1 ou posterior | [glibc_2.43-2ubuntu2.dsc](https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.dsc) |
 | `libstdc++6`, `libgcc-s1`, `libatomic1` 16-20260322-1ubuntu1 | Apoio a C, C++ e Rust | GPL 3 com a GCC Runtime Library Exception | [gcc-16_16-20260322-1ubuntu1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-16/gcc-16_16-20260322-1ubuntu1.dsc) |
 | `dash` 0.5.12-12ubuntu3 | `/bin/sh` | BSD de 3 cláusulas | [dash_0.5.12-12ubuntu3.dsc](https://archive.ubuntu.com/ubuntu/pool/main/d/dash/dash_0.5.12-12ubuntu3.dsc) |
+| `fonts-liberation` 2.1.5-3build1 | Fontes com as medidas de Arial, Times New Roman e Courier New | SIL Open Font License 1.1 | [fonts-liberation_2.1.5-3build1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/fonts-liberation_2.1.5-3build1.dsc) |
 | `libtinfo6` 6.6+20251231-1 | Terminal | MIT (X11) | [ncurses_6.6+20251231-1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/ncurses_6.6+20251231-1.dsc) |
 | `zlib1g` 1.3.dfsg+really1.3.1-1ubuntu3 | Compressão | zlib | [zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc](https://archive.ubuntu.com/ubuntu/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc) |
 

@@ -1,5 +1,5 @@
-//! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, e o interpretador
-//! de roteiros que muitos chamam por `/bin/sh`. São tirados sem alteração dos pacotes do
+//! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, o interpretador de
+//! roteiros que muitos chamam por `/bin/sh` e as fontes. São tirados sem alteração dos pacotes do
 //! Ubuntu 26.04. Não ficam no repositório: são baixados uma vez, conferidos e guardados em
 //! `target`. O disco leva a licença de cada um e `docs/terceiros.md`, que diz onde está o
 //! código-fonte. Ao trocar uma versão aqui, atualize também aquele texto.
@@ -23,9 +23,16 @@ const SHELL: &str = "usr/bin/dash";
 /// Pasta das bibliotecas no pacote. No disco, elas ficam onde o `ld.so` do Ubuntu procura.
 const SOURCE: &str = "usr/lib/x86_64-linux-gnu";
 const TARGET: &str = "/lib/x86_64-linux-gnu";
+/// As fontes, que os programas de Windows procuram na pasta deles.
+const FONTS: &str = "usr/share/fonts/truetype/liberation/";
+const FONTS_TARGET: &str = "/windows/fonts";
 
 /// Caminho no servidor e SHA-256, como estão na lista de pacotes da versão.
-const PACKAGES: [(&str, &str); 8] = [
+const PACKAGES: [(&str, &str); 9] = [
+    (
+        "f/fonts-liberation/fonts-liberation_2.1.5-3build1_all.deb",
+        "47f156bc945cfc69cf2f2a0c19b8c82b67a685738d3846673462de6a73266e1b",
+    ),
     (
         "g/gcc-16/libatomic1_16-20260322-1ubuntu1_amd64.deb",
         "82fa61135e7154d7958feaa91ec1808a688eb1e0e06822ab35e99e2480feb148",
@@ -120,6 +127,10 @@ fn extract(deb: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
                 entry.read_to_end(&mut b)?;
                 libraries.insert(name.to_owned(), b);
             }
+        } else if let Some(name) = path.strip_prefix(FONTS).filter(|n| kind.is_file() && n.ends_with(".ttf")) {
+            let mut b = Vec::new();
+            entry.read_to_end(&mut b)?;
+            out.push((format!("{FONTS_TARGET}/{name}"), b));
         } else if kind.is_file()
             && (path == SHELL
                 || path.starts_with(LOCALE)

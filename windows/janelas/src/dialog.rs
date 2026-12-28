@@ -186,8 +186,10 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             Name::Text(t) => t,
             Name::Number(_) => Vec::new(),
         };
-        let f = text::Font::new([-(size * 96 / 72), 0, 0, 0, 400], [0; 8], face);
-        font = state().add(gdi::Object::Font(f));
+        let mut s = state();
+        // Pontos tipográficos, arredondados como em MulDiv.
+        let f = s.new_font([-((size * 96 + 36) / 72), 0, 0, 0, 400], [0; 8], face);
+        font = s.add(gdi::Object::Font(f));
     }
     let (bx, by) = units(font);
     let (ux, uy) = (move |v: i32| v * bx / 4, move |v: i32| v * by / 8);
