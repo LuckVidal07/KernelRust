@@ -8,7 +8,7 @@ use crate::sockets::Job;
 use crate::syscall::{Args, NtProcess, Res, code};
 use crate::threads::{Apc, deadline};
 use crate::world::{Object, Packet};
-use abi::io::{Kind, Open, Peek, close};
+use abi::io::{CAPACITY, Kind, Open, Peek, close};
 use abi::{Outcome, Services};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -312,10 +312,13 @@ impl NtProcess {
         let (messages, nonblocking) = open.at.with(|p| (p.messages, p.nonblocking));
         let Some(input) = open.ends().and_then(|e| e.input) else { return Err(self.unconnected(open)) };
         loop {
+            // Entre olhar e retirar, ninguém mais pode ler do cano.
+            let at = addr.wrapping_add((*done).into());
+            sys.memory().prepare(at, u64::from(len - *done).min(CAPACITY as u64));
             let mut buf = alloc::vec![0; ((len - *done) as usize).min(input.available().0)];
             match input.peek(&mut buf) {
                 Peek::Data { len: n, more } => {
-                    sys.memory().write(addr.wrapping_add((*done).into()), &buf[..n]).map_err(code)?;
+                    sys.memory().write(at, &buf[..n]).map_err(code)?;
                     input.consume(n);
                     sys.notify();
                     *done += n as u32;
@@ -345,6 +348,8 @@ impl NtProcess {
         let nonblocking = open.at.with(|p| p.nonblocking);
         let Some(output) = open.ends().and_then(|e| e.output) else { return Err(self.unconnected(open)) };
         loop {
+            let at = addr.wrapping_add((*done).into());
+            sys.memory().prepare(at, u64::from(len - *done).min(CAPACITY as u64));
             if !output.has_reader() {
                 return Err(status::PIPE_CLOSING);
             }
@@ -353,7 +358,7 @@ impl NtProcess {
                 return Ok(nonblocking.then_some((status::SUCCESS, *done)));
             }
             let mut part = alloc::vec![0; left.min(room)];
-            sys.memory().read(addr.wrapping_add((*done).into()), &mut part).map_err(code)?;
+            sys.memory().read(at, &mut part).map_err(code)?;
             output.write(&part, *done == 0, part.len() == left);
             sys.notify();
             *done += part.len() as u32;
@@ -422,6 +427,7 @@ impl NtProcess {
                 sys.console_write(part);
                 Ok(())
             })?,
+            Kind::Memory(_) => return Err(status::NOT_SUPPORTED), // só de programas Linux
             _ => {}
         }
         self.immediate(&open, len, a, sys)

@@ -111,9 +111,6 @@ unsafe extern "system" {
     fn FlsSetValue(i: u32, v: usize) -> i32;
     fn FlsGetValue(i: u32) -> usize;
     fn FlsFree(i: u32) -> i32;
-    fn CreateFileMappingW(h: usize, s: usize, p: u32, alto: u32, baixo: u32, nome: Largo) -> usize;
-    fn MapViewOfFile(h: usize, acesso: u32, alto: u32, baixo: u32, n: usize) -> *mut u8;
-    fn UnmapViewOfFile(p: *const u8) -> i32;
 }
 
 // Uma função em C++ equivaleria a:

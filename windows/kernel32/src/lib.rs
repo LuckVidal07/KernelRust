@@ -182,6 +182,29 @@ mod nt {
         pub fn FusaoQueryJob(job: u64, class: u32, out: *mut u8, len: u32, done: *mut u32) -> u32;
         pub fn FusaoQueueApc(thread: u64, routine: usize, context: usize) -> u32;
         pub fn FusaoNextApc(out: *mut [usize; 3]) -> u32;
+        pub fn NtCreateSection(
+            out: *mut u64,
+            access: u32,
+            object: usize,
+            size: *const u64,
+            protect: u32,
+            options: u32,
+            file: u64,
+        ) -> u32;
+        pub fn NtMapViewOfSection(
+            section: u64,
+            process: u64,
+            base: *mut usize,
+            zero_bits: usize,
+            commit: usize,
+            offset: *const i64,
+            len: *mut usize,
+            inherit: u32,
+            options: u32,
+            protect: u32,
+        ) -> u32;
+        pub fn NtUnmapViewOfSection(process: u64, base: usize) -> u32;
+        pub fn NtFlushVirtualMemory(process: u64, base: *mut usize, len: *mut usize, iosb: *mut [u64; 2]) -> u32;
         pub fn FusaoCreateTimer(out: *mut u64, kind: u32, object: *const [usize; 6]) -> u32;
         pub fn FusaoSetTimer(timer: u64, due: *const i64, period: u32, old: *mut u32) -> u32;
         pub fn FusaoConsoleMode(mode: u32) -> u32;
