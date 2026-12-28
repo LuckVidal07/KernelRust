@@ -208,7 +208,10 @@ impl State {
     pub fn collect(&mut self, id: u32, sys: &mut dyn Common) {
         const KILL_ON_CLOSE: u32 = 0x2000;
         let Some(e) = self.objects.get(&id) else { return };
-        if e.handles > 0 || matches!(&e.object, Object::Thread { code: None, life, .. } if life.code().is_none()) {
+        // Uma thread viva fica enquanto o processo dela a usa. Sem TEB, ninguém a registrou
+        // ainda: `first_thread` cria outro objeto se for preciso.
+        let alive = |life: &Life| life.code().is_none();
+        if e.handles > 0 || matches!(&e.object, Object::Thread { code: None, teb: 1.., life, .. } if alive(life)) {
             return;
         }
         let port = matches!(e.object, Object::Port(_));
