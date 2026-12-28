@@ -452,6 +452,47 @@ fn test() {
         }
         assert_eq!(m.w, 3);
     }
+    present_file();
+}
+
+/// Leva à tela pontos de um arquivo mapeado que ainda está só no disco: o kernel precisa
+/// lê-lo antes de tomar conta das janelas.
+fn present_file() {
+    use ntabi::{Call, window as w};
+    fn call(op: u32, a: u64, b: u64) -> u64 {
+        let r;
+        // SAFETY: o kernel confere os endereços, e só grava em variáveis de quem chama.
+        unsafe {
+            core::arch::asm!("syscall", inout("rax") Call::Window as u64 => r, in("r10") u64::from(op),
+                in("rdx") a, in("r8") b, in("r9") 0, out("rcx") _, out("r11") _);
+        }
+        r
+    }
+    // Um programa que ninguém abriu ainda.
+    let name = text("C:\\windows\\system32\\fuga.exe");
+    // SAFETY: os tamanhos são os das variáveis locais, e a vista só é lida pelo kernel.
+    unsafe {
+        let file = CreateFileW(name.as_ptr(), 0x8000_0000, 1, 0, 3, 0, 0);
+        let section = CreateFileMappingW(file, 0, 2, 0, 0, core::ptr::null());
+        let view = MapViewOfFile(section, 4, 0, 0, 0);
+        assert!(file != usize::MAX && !view.is_null());
+        let mut id = 0u32;
+        let request = [100, 100, 100, 20, w::FRAME, w::NORMAL, 0, 0, 0];
+        assert_eq!(call(w::CREATE, request.as_ptr() as u64, &raw mut id as u64), 0);
+        let show = |area: [i32; 4], from: u64| {
+            let [x, y, width, height] = area;
+            let request = [x, y, width, height, from as i32, (from >> 32) as i32, 100];
+            call(w::PRESENT, id.into(), request.as_ptr() as u64)
+        };
+        assert_eq!(show([0, 0, 100, 20], view as u64), 0);
+        // Só as linhas dentro da janela contam.
+        assert_eq!(show([-5, -5, 100, i32::MAX], view as u64), 0);
+        assert_ne!(show([0, 0, 100, 20], 0x1000), 0);
+        assert_eq!(call(w::DESTROY, id.into(), 0), 0);
+        UnmapViewOfFile(view);
+        CloseHandle(section);
+        CloseHandle(file);
+    }
 }
 
 #[unsafe(no_mangle)]
