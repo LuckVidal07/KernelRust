@@ -183,6 +183,8 @@ pub fn protections_active() -> bool {
     cr0() & CR0_WP != 0 && cr4_features().all(|(bit, _)| cr4() & bit != 0)
 }
 
+/// Sem ele, um erro de hardware desliga a máquina em vez de aparecer na tela.
+const CR4_MCE: u64 = 1 << 6;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
 /// Recursos que exporiam estado que o kernel não salva por processo:
@@ -302,7 +304,7 @@ pub fn enable_protections() {
     unsafe {
         // MP e NE ligados, EM e TS desligados: habilita SSE e erros de x87.
         asm!("mov cr0, {}", in(reg) (cr0() | CR0_WP | 0x22) & !0xc, options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) (cr4() | bits | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_REFUSED, options(nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) (cr4() | bits | CR4_MCE | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_REFUSED, options(nostack, preserves_flags));
     }
     if bits & CR4_SMAP != 0 {
         HAS_SMAP.store(true, Ordering::Relaxed);
