@@ -1,0 +1,10 @@
+#version 450
+// Soma a cada número a posição dele vezes o valor recebido.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Numeros { uint numeros[]; };
+layout(push_constant) uniform Valor { uint valor; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    numeros[i] += i * valor;
+}

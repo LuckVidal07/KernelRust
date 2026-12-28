@@ -220,22 +220,26 @@ impl<T: Transport> Scene<T> {
 
     /// O desenho sem giro, em uma imagem quadrada, saiu no lugar e com as cores certas?
     pub fn is_right(&self) -> bool {
-        let size = self.frame.width;
-        let mut image = alloc::vec![0; (size * self.frame.height) as usize];
+        let mut image = alloc::vec![0; (self.frame.width * self.frame.height) as usize];
         self.read(&mut image);
-        // Posições em uma imagem de 256 pontos.
-        let at = |x: u32, y: u32| image[(y * size / 256 * size + x * size / 256) as usize].to_le_bytes().map(u32::from);
-        // Bem dentro do triângulo, junto do canto de cada cor, e fora dele.
-        let ([b0, g0, r0, _], [b1, g1, r1, _], [b2, g2, r2, _]) = (at(128, 34), at(208, 176), at(48, 176));
-        let [b, g, r, _] = at(128, 128);
-        r0 > 200
-            && g0.max(b0) < 40
-            && g1 > 200
-            && r1.max(b1) < 40
-            && b2 > 200
-            && r2.max(g2) < 40
-            && (250..=260).contains(&(r + g + b))
-            && r.min(g).min(b) > 60
-            && [at(2, 2), at(253, 2), at(128, 200)].iter().all(|p| p[..3] == [0; 3])
+        is_triangle(&image, self.frame.width)
     }
+}
+
+/// A imagem quadrada, com este lado, tem o triângulo sem giro?
+pub fn is_triangle(image: &[u32], size: u32) -> bool {
+    // Posições em uma imagem de 256 pontos.
+    let at = |x: u32, y: u32| image[(y * size / 256 * size + x * size / 256) as usize].to_le_bytes().map(u32::from);
+    // Bem dentro do triângulo, junto do canto de cada cor, e fora dele.
+    let ([b0, g0, r0, _], [b1, g1, r1, _], [b2, g2, r2, _]) = (at(128, 34), at(208, 176), at(48, 176));
+    let [b, g, r, _] = at(128, 128);
+    r0 > 200
+        && g0.max(b0) < 40
+        && g1 > 200
+        && r1.max(b1) < 40
+        && b2 > 200
+        && r2.max(g2) < 40
+        && (250..=260).contains(&(r + g + b))
+        && r.min(g).min(b) > 60
+        && [at(2, 2), at(253, 2), at(128, 200)].iter().all(|p| p[..3] == [0; 3])
 }

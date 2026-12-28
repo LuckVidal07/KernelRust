@@ -130,36 +130,74 @@ fn system_name(file: &[u8]) -> Option<Name> {
         || own_cxx.iter().any(|n| same(n, file))
     {
         b"msvcrt.dll"
-    } else if starts(b"api-ms-win-security-") || starts(b"api-ms-win-core-com-") {
+    } else if starts(b"api-ms-win-security-")
+        || starts(b"api-ms-win-core-registry")
+        || starts(b"api-ms-win-core-com-")
+        || starts(b"api-ms-win-core-winrt-")
+    {
         b"outras.dll"
-    } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") {
+    } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") || same(b"shlwapi.dll", file) {
         b"kernel32.dll"
     } else if OTHERS.iter().any(|o| same(o, file)) {
         b"outras.dll"
+    } else if WINDOWS.iter().any(|o| same(o, file)) {
+        b"janelas.dll"
     } else {
         file
     };
     Name::new(&[file])
 }
 /// Nomes atendidos pela `outras.dll`, que reúne o pouco que existe de cada uma.
-const OTHERS: [&[u8]; 13] = [
+const OTHERS: [&[u8]; 17] = [
     b"advapi32.dll",
+    b"avrt.dll",
     b"bcrypt.dll",
     b"bcryptprimitives.dll",
     b"combase.dll",
     b"crypt32.dll",
+    b"imm32.dll",
     b"ole32.dll",
     b"oleaut32.dll",
     b"powrprof.dll",
+    b"propsys.dll",
     b"rpcrt4.dll",
+    b"setupapi.dll",
     b"shell32.dll",
-    b"user32.dll",
     b"userenv.dll",
     b"version.dll",
+    b"winmm.dll",
 ];
+/// Nomes atendidos pela `janelas.dll`.
+const WINDOWS: [&[u8]; 9] = [
+    b"comdlg32.dll",
+    b"dwmapi.dll",
+    b"gdi32.dll",
+    b"msimg32.dll",
+    b"opengl32.dll",
+    b"shcore.dll",
+    b"user32.dll",
+    b"uxtheme.dll",
+    b"winspool.drv",
+];
+
+/// A biblioteca padrão de C++ completa é a do disco, se ele a tiver; a `msvcrt.dll` só tem a
+/// parte que não depende de entrada e saída nem de idioma.
+fn full_cxx(name: &[u8]) -> Option<Name> {
+    const FILES: [&[u8]; 3] = [b"msvcp140.dll", b"msvcp140_1.dll", b"msvcp140_2.dll"];
+    let file = split(name).1;
+    let file = Name::new(&[file, suffix(name)])?;
+    FILES.iter().find(|f| same(f, file.bytes())).and_then(|f| Name::new(&[SYSTEM_FOLDER, f]))
+}
 
 /// Um módulo já carregado. Sem pasta, serve o de mesmo nome, venha de onde vier.
 fn find(name: &[u8]) -> Option<usize> {
+    if let Some(full) = full_cxx(name) {
+        // SAFETY: referência usada só aqui.
+        let s = unsafe { STATE.get() };
+        if let Some(i) = s.modules[..s.count].iter().position(|m| same(m.path.bytes(), full.bytes())) {
+            return Some(i);
+        }
+    }
     let with_suffix = Name::new(&[name, suffix(name)])?;
     let (folder, file) = split(with_suffix.bytes());
     let system = system_name(file)?;
@@ -254,30 +292,36 @@ pub unsafe extern "system" fn FusaoDllFolder(slot: u32, path: *const u8, len: us
     }
 }
 
-/// Mapeia a DLL do primeiro lugar em que ela existir: o próprio sistema, a pasta de quem
-/// a pediu, a do programa e as que ele acrescentou. A pasta atual não entra, para que um arquivo deixado ali não
-/// passe por DLL do sistema.
-fn map(name: &[u8], from: &[u8]) -> Result<(*mut u8, Name), u32> {
+/// Mapeia o arquivo que tem o nome formado por estas partes.
+fn map_file(parts: &[&[u8]]) -> Result<(*mut u8, Name), u32> {
+    let path = Name::new(parts).ok_or(status::DLL_NOT_FOUND)?;
     let mut base = 0;
-    let mut attempt = |parts: &[&[u8]]| {
-        let path = Name::new(parts).ok_or(status::DLL_NOT_FOUND)?;
-        // SAFETY: ponteiros locais válidos.
-        match unsafe { FusaoMapImage(path.text.as_ptr(), path.len, &mut base) } {
-            status::SUCCESS => Ok((base as *mut u8, path)),
-            s => Err(s),
-        }
-    };
+    // SAFETY: ponteiros locais válidos.
+    match unsafe { FusaoMapImage(path.text.as_ptr(), path.len, &mut base) } {
+        status::SUCCESS => Ok((base as *mut u8, path)),
+        s => Err(s),
+    }
+}
+
+/// Pasta das DLLs do sistema que são arquivos comuns do disco.
+const SYSTEM_FOLDER: &[u8] = b"C:\\windows\\system32\\";
+
+/// Mapeia a DLL do primeiro lugar em que ela existir: o próprio sistema, a pasta de quem
+/// a pediu, a do programa, as que ele acrescentou e a do sistema no disco. A pasta atual não
+/// entra, para que um arquivo deixado ali não passe por DLL do sistema.
+fn map(name: &[u8], from: &[u8]) -> Result<(*mut u8, Name), u32> {
     let (folder, file) = split(name);
     let end = suffix(name);
     let system = system_name(file).ok_or(status::DLL_NOT_FOUND)?;
     let program = module(0).path;
-    let mut result = attempt(&[system.bytes(), end]);
+    let mut result = map_file(&[system.bytes(), end]);
     let folders: &[&[u8]] = if folder.is_empty() { &[from, program_folder(&program)] } else { &[folder] };
     // SAFETY: trava do carregador presa por quem chama.
     let extra = unsafe { FOLDERS.get() }.iter().map(|f| f.bytes()).filter(|f| folder.is_empty() && !f.is_empty());
-    for f in folders.iter().copied().chain(extra) {
+    let last = folder.is_empty().then_some(SYSTEM_FOLDER);
+    for f in folders.iter().copied().chain(extra).chain(last) {
         if result.as_ref().err() == Some(&status::DLL_NOT_FOUND) {
-            result = attempt(&[f, file, end]);
+            result = map_file(&[f, file, end]);
         }
     }
     result
@@ -286,10 +330,13 @@ fn map(name: &[u8], from: &[u8]) -> Result<(*mut u8, Name), u32> {
 /// Carrega uma DLL e tudo de que ela depende, sem executar código dela. `from` é a pasta
 /// de quem a pediu.
 fn load(name: &[u8], from: &[u8]) -> Result<usize, u32> {
-    if let Some(i) = find(name) {
-        return Ok(i);
-    }
-    let (base, path) = map(name, from)?;
+    let known = find(name);
+    let full = full_cxx(name).filter(|f| known.is_none_or(|i| !same(module(i).path.bytes(), f.bytes())));
+    let (base, path) = match (full.and_then(|f| map_file(&[f.bytes()]).ok()), known) {
+        (Some(found), _) => found,
+        (None, Some(i)) => return Ok(i),
+        (None, None) => map(name, from)?,
+    };
     // Registrada antes de ligar, para que dependências circulares terminem.
     let i = register(base, path).ok_or(status::NO_MEMORY)?;
     // SAFETY: imagem recém-mapeada pelo kernel.
@@ -326,7 +373,7 @@ unsafe fn link(i: usize) -> Result<(), u32> {
                             (base.add(want as u32 as usize + 2), 0)
                         };
                         let f = source.and_then(|m| match ordinal {
-                            0 => export(m, cstr(name), 0, 0),
+                            0 => export(m, cstr(name), 0, 0).or_else(|| elsewhere(cstr(dll), cstr(name))),
                             n => by_number(m, n),
                         });
                         let f = f.unwrap_or_else(|| missing(dll, name));
@@ -376,8 +423,12 @@ const NUMBERED: [(&[u8], &[(u16, &[u8])]); 2] = [
             (7, b"SysStringLen"),
             (8, b"VariantInit"),
             (9, b"VariantClear"),
+            (10, b"VariantCopy"),
+            (149, b"SysStringByteLen"),
+            (150, b"SysAllocStringByteLen"),
             (200, b"GetErrorInfo"),
             (201, b"SetErrorInfo"),
+            (313, b"VarBstrCat"),
         ],
     ),
     (
@@ -425,7 +476,10 @@ const NUMBERED: [(&[u8], &[(u16, &[u8])]); 2] = [
 fn by_number(m: usize, number: u16) -> Option<usize> {
     let path = module(m).path;
     let path = path.bytes();
-    if path.iter().any(is_slash) {
+    // As nossas, sem uma lista, não têm nenhuma função pedida por número.
+    const OURS: [&[u8]; 7] =
+        [b"janelas.dll", b"kernel32.dll", b"msvcrt.dll", b"ntdll.dll", b"outras.dll", b"vulkan-1.dll", b"ws2_32.dll"];
+    if !OURS.iter().any(|o| same(o, path)) {
         // SAFETY: módulo carregado.
         return unsafe { export(m, b"", number, 0) };
     }
@@ -433,6 +487,15 @@ fn by_number(m: usize, number: u16) -> Option<usize> {
     let name = list.iter().find(|n| n.0 == number)?.1;
     // SAFETY: idem.
     unsafe { export(m, name, 0, 0) }
+}
+
+/// A `shcore` repete funções de várias DLLs, que aqui ficam em arquivos diferentes.
+fn elsewhere(dll: &[u8], name: &[u8]) -> Option<usize> {
+    if !same(dll, b"shcore.dll") {
+        return None;
+    }
+    // SAFETY: módulos do sistema.
+    [&b"kernel32.dll"[..], b"shell32.dll"].iter().find_map(|m| unsafe { export(load(m, b"").ok()?, name, 0, 0) })
 }
 
 /// Procura uma função exportada, por nome ou, se vazio, por número.

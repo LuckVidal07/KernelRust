@@ -107,30 +107,39 @@ impl Image {
         let count = self.u16(folder + 12)? + self.u16(folder + 14)?;
         Some((0..count).map_while(move |i| Some((self.u32(folder + 16 + i * 8)?, self.u32(folder + 20 + i * 8)?))))
     }
-    /// Item de uma pasta. Sem `key`, o primeiro.
-    fn child(&self, root: usize, folder: usize, key: Option<&Key>) -> Option<usize> {
+    /// Item de uma pasta.
+    fn child(&self, root: usize, folder: usize, key: &Key) -> Option<usize> {
         const NAMED: usize = 0x8000_0000;
         let matches = |id: usize| match key {
-            None => true,
-            Some(Key::Id(n)) => id == *n as usize,
-            Some(Key::Name(name)) if id & NAMED != 0 => {
+            Key::Id(n) => id == *n as usize,
+            Key::Name(name) if id & NAMED != 0 => {
                 let at = root + (id & !NAMED);
                 self.u16(at) == Some(name.len())
                     && (name.iter().enumerate())
                         .all(|(i, &c)| self.u16(at + 2 + i * 2).is_some_and(|u| locale::upper(u as u16) == c))
             }
-            Some(Key::Name(_)) => false,
+            Key::Name(_) => false,
         };
         self.entries(folder)?.find(|e| matches(e.0)).map(|e| root + (e.1 & !NAMED))
     }
     /// Descrição de um recurso: endereço e tamanho.
     fn find(&self, kind: &Key, name: &Key, language: u16) -> Result<usize, u32> {
         let root = self.root().ok_or(DATA_NOT_FOUND)?;
-        let names = self.child(root, root, Some(kind)).ok_or(TYPE_NOT_FOUND)?;
-        let languages = self.child(root, names, Some(name)).ok_or(NAME_NOT_FOUND)?;
-        let exact = self.child(root, languages, Some(&Key::Id(language.into())));
-        let any = || self.child(root, languages, None);
-        let entry = exact.or_else(any).ok_or(LANGUAGE_NOT_FOUND)?;
+        let names = self.child(root, root, kind).ok_or(TYPE_NOT_FOUND)?;
+        let languages = self.child(root, names, name).ok_or(NAME_NOT_FOUND)?;
+        // Sem o idioma pedido: português, inglês, o que não tem idioma e, por fim, o primeiro.
+        let rank = |id: usize| match (id as u16, id & 0x3ff) {
+            (l, _) if l == language && l != 0 => 0,
+            (regional::PORTUGUESE, _) => 1,
+            (_, 0x16) => 2,
+            (0x409, _) => 3,
+            (_, 9) => 4,
+            (_, 0) => 5,
+            _ => 6,
+        };
+        let entries = self.entries(languages).ok_or(LANGUAGE_NOT_FOUND)?;
+        let best = entries.min_by_key(|e| rank(e.0)).ok_or(LANGUAGE_NOT_FOUND)?;
+        let entry = root + (best.1 & 0x7fff_ffff);
         if entry + 16 > self.bytes.len() { Err(DATA_NOT_FOUND) } else { Ok(entry) }
     }
 }

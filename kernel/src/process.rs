@@ -15,11 +15,13 @@ use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
-use crate::{console, disk, log, mm, net, tty};
+use crate::{area, console, disk, log, mm, net, sound, tty, windows};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::net::Network;
 use abi::section::{self, Backing};
+use abi::sound::{Control, Frame, Queue, Sound, SoundError};
+use abi::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
     Personality, Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
@@ -232,7 +234,9 @@ impl Scheduler {
             let t = &self.tasks[i];
             (i == 0 || i >= self.own) && !t.running && t.allowed(core) && t.runnable()
         };
-        (1..n).map(|i| (now + i) % n).find(|&i| ready(i)).or_else(|| {
+        // As janelas esperam pela tarefa 0, que só roda no primeiro núcleo.
+        let first = (core == 0 && ready(0) && now != 0 && windows::urgent()).then_some(0);
+        first.or_else(|| (1..n).map(|i| (now + i) % n).find(|&i| ready(i))).or_else(|| {
             let t = &self.tasks[now];
             let stuck = t.state != State::Ready || !t.allowed(core);
             (stuck && now != core).then_some(core)
@@ -403,7 +407,12 @@ fn process() -> Arc<Shared> {
 /// O processo atual pode usar a placa de vídeo? Decidido quando ele nasceu; o que um
 /// programa inicia tem as mesmas permissões que ele.
 fn allows_video() -> bool {
-    process().sandbox.as_ref().is_none_or(|s| s.video)
+    process().sandbox.as_ref().is_none_or(|s| {
+        if !s.video {
+            s.want_video();
+        }
+        s.video
+    })
 }
 
 /// Encerra o processo atual, com todas as threads. As outras param assim que saírem do
@@ -419,6 +428,7 @@ fn exit(code: i32) -> ! {
 }
 
 fn exit_thread(code: i32) -> ! {
+    windows::end_thread(current(|t| t.tid));
     let last = {
         let mut s = SCHEDULER.lock();
         let i = s.current();
@@ -459,8 +469,9 @@ fn end_process() {
         }
     }
     section::settle();
-    let mut s = SCHEDULER.lock();
     let pid = process.life.pid;
+    sound::end_process(pid);
+    let mut s = SCHEDULER.lock();
     let Some(i) = s.processes.iter().position(|r| r.life.pid == pid) else { return };
     let code = s.processes.remove(i).code.unwrap_or(-1);
     for r in s.processes.iter().filter(|r| r.life.parent.load(Ordering::Relaxed) == pid) {
@@ -1024,6 +1035,7 @@ pub fn idle() {
     net::update();
     sweep();
     alarms();
+    windows::update();
     cpu::disable_interrupts();
     if !yield_now() {
         if net::hot() { cores::give_way() } else { cores::sleep() }
@@ -1146,7 +1158,7 @@ struct Sys<'a> {
     after: Leftover,
 }
 
-fn wake(thread: u32) {
+pub fn wake(thread: u32) {
     NEWS.store(true, Ordering::Relaxed);
     SCHEDULER.lock().all_threads().filter(|t| t.tid == thread).for_each(|t| t.woken = true);
 }
@@ -1211,7 +1223,75 @@ impl Video for Sys<'_> {
     }
 }
 
+impl Windows for Sys<'_> {
+    fn desk(&mut self) -> Result<Desk, WindowError> {
+        windows::with(|d| Ok(d.desk(self.pid())))
+    }
+    fn create(&mut self, options: Options) -> Result<u32, WindowError> {
+        let (process, thread) = current(|t| (t.pid, t.tid));
+        windows::with(|d| d.create(desktop::Owner { process, thread }, options))
+    }
+    fn destroy(&mut self, window: u32) -> Result<(), WindowError> {
+        windows::with(|d| d.destroy(self.pid(), window))
+    }
+    fn change(&mut self, window: u32, change: Change) -> Result<(), WindowError> {
+        windows::with(|d| d.change(self.pid(), window, change))
+    }
+    fn info(&mut self, window: u32) -> Result<Info, WindowError> {
+        windows::with(|d| d.info(self.pid(), window))
+    }
+    fn present(&mut self, window: u32, area: Rect, from: u64, stride: u32) -> Result<(), WindowError> {
+        let pid = self.pid();
+        windows::present(self.space, pid, window, area, from, stride)
+    }
+    fn next(&mut self) -> Option<(u32, Event)> {
+        windows::with(|d| Ok(d.next(current(|t| t.tid)))).ok()?
+    }
+    fn pending(&self) -> bool {
+        windows::with(|d| Ok(d.pending(current(|t| t.tid)))).unwrap_or(false)
+    }
+    fn post(&mut self, thread: u32, window: u32, event: Event) -> Result<(), WindowError> {
+        let pid = self.pid();
+        let alive = |t: &Box<Task>| t.tid == thread && t.state != State::Exited && !t.killed;
+        if !SCHEDULER.lock().threads(pid).any(|t| alive(t)) {
+            return Err(WindowError::Invalid);
+        }
+        windows::with(|d| d.post(thread, window, event))
+    }
+    fn open(&mut self, line: String, folder: String) -> Result<(), WindowError> {
+        // Fora de uma sandbox só estão as ferramentas do sistema.
+        if process().sandbox.is_some() {
+            return Err(WindowError::Denied);
+        }
+        area::order(line, folder)
+    }
+}
+
+impl Sound for Sys<'_> {
+    fn open(&mut self, size: usize) -> Result<u32, SoundError> {
+        sound::View(process().life.pid).open(size)
+    }
+    fn close(&mut self, queue: u32) -> Result<(), SoundError> {
+        sound::View(process().life.pid).close(queue)
+    }
+    fn write(&mut self, queue: u32, frames: &[Frame]) -> Result<usize, SoundError> {
+        sound::View(process().life.pid).write(queue, frames)
+    }
+    fn state(&mut self, queue: u32) -> Result<Queue, SoundError> {
+        sound::View(process().life.pid).state(queue)
+    }
+    fn control(&mut self, queue: u32, control: Control) -> Result<(), SoundError> {
+        sound::View(process().life.pid).control(queue, control)
+    }
+}
+
 impl Services for Sys<'_> {
+    fn sound(&mut self) -> &mut dyn Sound {
+        self
+    }
+    fn windows(&mut self) -> &mut dyn Windows {
+        self
+    }
     fn video(&mut self) -> &mut dyn Video {
         self
     }
@@ -1269,6 +1349,9 @@ impl Services for Sys<'_> {
     }
     fn uptime_ns(&self) -> u64 {
         timer::uptime_ns()
+    }
+    fn after(&self, ns: u64) -> u64 {
+        timer::after(ns)
     }
     fn boot_time(&self) -> u64 {
         boot_time()

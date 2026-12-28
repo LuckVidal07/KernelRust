@@ -3,7 +3,9 @@
 //! Limite: uma thread só pode ser encerrada por ela mesma.
 
 use crate::*;
+use alloc::vec::Vec;
 use apoio::lock::{Deadline, Section, Shared, notify_condition, wait_condition, wait_on_address, wake_address};
+use apoio::{Global, wstr};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,13 +23,44 @@ pub unsafe extern "system" fn InitializeCriticalSectionAndSpinCount(cs: *mut Sec
     TRUE
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn InitializeCriticalSectionEx(cs: *mut Section, _spin: u32, _flags: u32) -> i32 {
-    // SAFETY: idem.
-    unsafe { InitializeCriticalSection(cs) };
+pub unsafe extern "system" fn InitializeCriticalSectionEx(cs: *mut Section, _spin: u32, flags: u32) -> i32 {
+    const FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+    // SAFETY: idem; o registro fica alocado até `DeleteCriticalSection`.
+    unsafe {
+        InitializeCriticalSection(cs);
+        if flags & FORCE_DEBUG_INFO != 0 {
+            let info = memory::HeapAlloc(memory::GetProcessHeap(), 0, size_of::<DebugInfo>()).cast::<DebugInfo>();
+            if info.is_null() {
+                return fail(error::NOT_ENOUGH_MEMORY);
+            }
+            info.write(DebugInfo { kind: OURS, section: cs.addr(), rest: [0; 4] });
+            (*cs).debug = info.addr();
+        }
+    }
     TRUE
 }
+/// RTL_CRITICAL_SECTION_DEBUG. O Fusao não o usa: só existe para quem o pede, porque alguns
+/// programas guardam nele o nome da trava.
+#[repr(C)]
+struct DebugInfo {
+    kind: u64,
+    section: usize,
+    rest: [usize; 4],
+}
+/// Marca os registros feitos aqui: o programa também pode apontar para um dele.
+const OURS: u64 = 0xf5a0;
+
 #[unsafe(no_mangle)]
-pub extern "system" fn DeleteCriticalSection(_cs: *mut Section) {}
+pub unsafe extern "system" fn DeleteCriticalSection(cs: *mut Section) {
+    // SAFETY: contrato da função: o registro, se houver, é válido.
+    unsafe {
+        let info = core::ptr::with_exposed_provenance_mut::<DebugInfo>((*cs).debug);
+        if !info.is_null() && info.addr() != usize::MAX && (*info).kind == OURS && (*info).section == cs.addr() {
+            (*cs).debug = 0;
+            memory::HeapFree(memory::GetProcessHeap(), 0, info.cast());
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn EnterCriticalSection(cs: *const Section) {
     // SAFETY: idem.
@@ -806,4 +839,147 @@ pub unsafe extern "system" fn UnregisterWaitEx(r: *const Registered, event: u64)
 pub unsafe extern "system" fn UnregisterWait(r: *const Registered) -> i32 {
     // SAFETY: idem.
     unsafe { UnregisterWaitEx(r, 0) }
+}
+
+// ---- átomos: um número para cada texto ----
+
+/// Texto e quantas vezes foi pedido, a partir do número FIRST_ATOM. Valem só neste processo.
+static ATOMS: Global<Vec<(Vec<u16>, u32)>> = Global::new(Vec::new());
+static ATOM_LOCK: Section = Section::new();
+const FIRST_ATOM: u16 = 0xc000;
+
+fn atoms<R>(f: impl FnOnce(&mut Vec<(Vec<u16>, u32)>) -> R) -> R {
+    let _guard = ATOM_LOCK.lock();
+    // SAFETY: trava presa.
+    f(unsafe { ATOMS.get() })
+}
+/// Um número no lugar do texto, ou escrito como `#123`, é o próprio átomo.
+unsafe fn plain_atom(name: *const u16) -> Result<u16, Vec<u16>> {
+    if let Ok(n) = u16::try_from(name.addr()) {
+        return Ok(n);
+    }
+    // SAFETY: contrato das funções que chamam esta.
+    let t = unsafe { wstr(name) };
+    let digits = t.strip_prefix(&[u16::from(b'#')]).unwrap_or(&[]);
+    let n =
+        digits.iter().try_fold(0u32, |n, &c| char::from_u32(c.into())?.to_digit(10).map(|d| (n * 10 + d).min(0xffff)));
+    match n {
+        Some(n) if !digits.is_empty() => Ok(n as u16),
+        _ => Err(t.to_vec()),
+    }
+}
+fn same_atom(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| locale::lower(x) == locale::lower(y))
+}
+unsafe fn add_atom(name: *const u16) -> u16 {
+    // SAFETY: idem.
+    let name = match unsafe { plain_atom(name) } {
+        Ok(n) => return n,
+        Err(t) => t,
+    };
+    atoms(|list| {
+        let known = list.iter().position(|a| a.1 > 0 && same_atom(&a.0, &name));
+        let i = known.or_else(|| list.iter().position(|a| a.1 == 0)).unwrap_or(list.len());
+        if i >= 0x3fff {
+            return fail(error::NOT_ENOUGH_MEMORY) as u16;
+        }
+        if i == list.len() {
+            list.push((Vec::new(), 0));
+        }
+        if known.is_none() {
+            list[i].0 = name;
+        }
+        list[i].1 += 1;
+        FIRST_ATOM + i as u16
+    })
+}
+unsafe fn find_atom(name: *const u16) -> u16 {
+    // SAFETY: idem.
+    match unsafe { plain_atom(name) } {
+        Ok(n) => n,
+        Err(t) => {
+            let at = atoms(|list| list.iter().position(|a| a.1 > 0 && same_atom(&a.0, &t)));
+            at.map_or_else(|| fail(2) as u16, |i| FIRST_ATOM + i as u16)
+        }
+    }
+}
+fn atom_text(atom: u16) -> Option<Vec<u16>> {
+    match atom {
+        0 => None,
+        1..FIRST_ATOM => Some(alloc::format!("#{atom}").encode_utf16().collect()),
+        _ => atoms(|l| l.get(usize::from(atom - FIRST_ATOM)).filter(|a| a.1 > 0).map(|a| a.0.clone())),
+    }
+}
+/// As duas tabelas do Windows, a do processo e a de todos, são uma só aqui.
+macro_rules! atom_functions {
+    ($($add:ident $add_a:ident $find:ident $find_a:ident $delete:ident $name:ident $name_a:ident;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $add(name: *const u16) -> u16 {
+            // SAFETY: contrato da função.
+            unsafe { add_atom(name) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $add_a(name: *const u8) -> u16 {
+            match u16::try_from(name.addr()) {
+                Ok(n) => n,
+                // SAFETY: idem.
+                Err(_) => unsafe { add_atom(file::widen(name).as_ptr()) },
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $find(name: *const u16) -> u16 {
+            // SAFETY: idem.
+            unsafe { find_atom(name) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $find_a(name: *const u8) -> u16 {
+            match u16::try_from(name.addr()) {
+                Ok(n) => n,
+                // SAFETY: idem.
+                Err(_) => unsafe { find_atom(file::widen(name).as_ptr()) },
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "system" fn $delete(atom: u16) -> u16 {
+            if atom >= FIRST_ATOM {
+                atoms(|l| {
+                    if let Some(a) = l.get_mut(usize::from(atom - FIRST_ATOM)) {
+                        a.1 = a.1.saturating_sub(1);
+                    }
+                });
+            }
+            0
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $name(atom: u16, out: *mut u16, cap: i32) -> u32 {
+            let Some(t) = atom_text(atom) else { return fail(error::INVALID_HANDLE) as u32 };
+            let n = t.len().min(cap.max(1) as usize - 1);
+            if cap > 0 {
+                // SAFETY: contrato da função: `cap` caracteres.
+                unsafe {
+                    out.copy_from_nonoverlapping(t.as_ptr(), n);
+                    out.add(n).write(0);
+                }
+            }
+            n as u32
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $name_a(atom: u16, out: *mut u8, cap: i32) -> u32 {
+            let Some(t) = atom_text(atom) else { return fail(error::INVALID_HANDLE) as u32 };
+            let t = file::narrow(&t);
+            let n = t.len().min(cap.max(1) as usize - 1);
+            if cap > 0 {
+                // SAFETY: idem.
+                unsafe {
+                    out.copy_from_nonoverlapping(t.as_ptr(), n);
+                    out.add(n).write(0);
+                }
+            }
+            n as u32
+        }
+    )*};
+}
+atom_functions! {
+    AddAtomW AddAtomA FindAtomW FindAtomA DeleteAtom GetAtomNameW GetAtomNameA;
+    GlobalAddAtomW GlobalAddAtomA GlobalFindAtomW GlobalFindAtomA GlobalDeleteAtom GlobalGetAtomNameW GlobalGetAtomNameA;
 }

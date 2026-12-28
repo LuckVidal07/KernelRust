@@ -122,6 +122,23 @@ programa, só a de 64 processos por sandbox; o console é dividido por todos, e 
 em segundo plano pode ler o que for digitado nele; o espaço livre do disco é visível; quem
 está em uma pasta sem permissão recebe erro ao usar caminhos relativos.
 
+## Registro do Windows
+
+Cada programa tem o seu, em `AppData\Local\Fusao\registro.dat` da pasta do usuário, que na
+sandbox é a dele. Por isso o que um programa grava não chega aos outros, e ele pode gravar até em
+`HKEY_LOCAL_MACHINE`, como os instaladores fazem.
+
+- **Formato** (`crates/registro`): um diário. Cada mudança acrescenta um registro com
+  conferência ao fim do arquivo, e a árvore é refeita aplicando-os sobre as chaves que já vêm com
+  o sistema (`base.rs`). Uma gravação interrompida perde só a última mudança. Quando passa de
+  1 MiB e de quatro vezes o que guarda, o arquivo é refeito e trocado de uma vez.
+- **Funções** (`windows/outras/src/registry.rs`): as `Reg*` da `advapi32`. Um mutex com nome põe
+  em fila os processos da mesma sandbox, e cada um lê só o que os outros acrescentaram.
+
+Datas, números e idioma saem no formato do Brasil (`windows/kernel32/src/regional.rs`), ou no dos
+Estados Unidos para quem o pede. Esse formato é fixo: mudar `Control Panel\International` não o
+altera.
+
 ## Disco e arquivos
 
 Há drivers para controladores AHCI (SATA) e NVMe e para discos USB. Eles mandam um comando por
@@ -152,8 +169,41 @@ são aceitas sem efeito, e `link` e `symlink` são recusadas, menos `link` em `/
 O console começa no vídeo do firmware. Se houver uma placa virtio-gpu, passa para ela: a
 tela vira uma área da memória do kernel, e o relógio envia ao hospedeiro só as linhas que
 mudaram. Com um hospedeiro que ofereça Vulkan, cada programa com permissão de vídeo
-pode ter um contexto próprio nele. Ver
-[graficos.md](graficos.md).
+pode ter um contexto próprio nele.
+
+A barra de tarefas, o menu e as perguntas do sistema são desenhados pelo próprio kernel
+(`crates/desktop/src/bar.rs`, com as ações em `kernel/src/area.rs`): nenhum programa os vê, os cobre
+ou clica neles. Um aviso só aceita cliques um segundo depois de aparecer, para não receber o que era
+para a janela de baixo. A exceção é uma janela sem moldura do tamanho da tela, como a de um jogo,
+que cobre a barra enquanto tem o teclado.
+
+O gerenciador de arquivos (`gerente.exe`) é um programa comum, mas uma ferramenta do sistema, como o
+`cmd.exe`: roda fora de sandbox. O que ele abre, por `ShellExecuteW`, passa pelo kernel e começa na
+sandbox do próprio programa. Escolher um arquivo vale como permissão para o editor mudar só aquele
+arquivo, só daquela vez.
+
+Enquanto há janelas, a tela é montada em memória comum, com o console no fundo, e só o que
+mudou vai ao vídeo, qualquer que seja ele. Ver [graficos.md](graficos.md).
+
+O mouse PS/2 e os USB, assim como os teclados, entregam o que acontece em `arch/input.rs`. De lá,
+as teclas vão ao console ou às janelas.
+
+## Som
+
+O driver (`kernel/src/hda.rs`) segue a especificação Intel High Definition Audio 1.0a, que as
+placas-mãe atuais usam. Ele pergunta ao chip de som que saídas existem e acha, com `crates/som`, o caminho
+até cada uma das analógicas; caixas e fones tocam o mesmo. A placa lê um círculo de
+memória em 48 kHz, estéreo, 16 bits.
+
+O kernel mistura todos os programas (`crates/som/src/mixer.rs`). Cada um tem filas próprias, só as
+suas, e a cada aviso do relógio o kernel deixa prontos os próximos 40 ms. O que já tocou é apagado do
+círculo: se o kernel atrasar, há silêncio, não repetição. O volume geral, que é do sistema e não dos
+programas, fica em `/sistema/volume.txt`.
+
+Do lado Windows (`windows/outras/src`), a WASAPI e a `winmm` convertem o formato do programa para o
+da placa, com os filtros de `crates/ondas`, e enviam pela chamada `Sound`. O DirectSound e o
+XAudio2 são os do Wine, que tocam pela WASAPI. O teste automático grava o que a máquina virtual
+toca e confere as notas.
 
 ## Rede
 
@@ -218,14 +268,16 @@ Um mesmo arquivo atende vários nomes, porque no Windows eles também são facha
 | Arquivo | Nomes que atende |
 |---|---|
 | `ntdll` | `ntdll` |
-| `kernel32` | `kernel32`, `kernelbase`, `api-ms-win-*`, `ext-ms-win-*` |
+| `kernel32` | `kernel32`, `kernelbase`, `api-ms-win-*`, `ext-ms-win-*`, `shlwapi` |
 | `msvcrt` | `msvcrt`, `ucrtbase`, `api-ms-win-crt-*`, `vcruntime140*`, `msvcp140*` (parte) |
 | `ws2_32` | `ws2_32` |
-| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `shell32`, `user32`, `userenv`, `version` |
+| `vulkan` | `vulkan-1` |
+| `janelas` | `user32`, `gdi32`, `comdlg32`, `winspool.drv`, `msimg32`, `shcore`, `dwmapi`, `uxtheme` e `opengl32` (só o que diz que não há) |
+| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `propsys`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm`, `avrt` |
 
 Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta
 do programa e nas pastas somadas com `AddDllDirectory` ou `SetDllDirectory`. Nenhuma DLL
-da Microsoft é usada nem distribuída.
+da Microsoft é usada nem distribuída. A `comctl32` é a do Wine, um arquivo comum do disco.
 
 Uma função ausente não impede o programa de abrir. Se for chamada, o sistema escreve o
 nome dela e encerra o programa. Um pedido que ainda não pode
@@ -285,8 +337,10 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 ### Limites da camada Windows
 
 - Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
-- Da `msvcp140`, existem as exceções padrão, `exception_ptr`, mutexes, variáveis de
-  condição e threads. Faltam `iostream` e `locale`.
+- A `msvcp140` completa, com `iostream` e `locale`, é a do Wine. Num disco sem ela, sobra a
+  parte própria: exceções padrão, `exception_ptr`, mutexes, variáveis de condição e threads.
+- O COM só tem quatro tipos de objeto: a memória (`IMalloc`), os aparelhos de som, o DirectSound
+  e o XAudio2 2.7. Os dois últimos vêm das DLLs do Wine.
 - Só há um console: pedir outro (`CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`) é aceito, mas o
   programa novo usa o mesmo. A função dada a `SetConsoleCtrlHandler` nunca é chamada:
   Ctrl+C encerra os programas Windows, também os que estão em segundo plano.
@@ -298,7 +352,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - Os descritores do C acima de 2 não passam ao programa iniciado; os handles passam.
 - O `cmd.exe` não tem `start` com janela, associações de arquivos nem `more`.
 - `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
-- Não há registro: toda consulta responde que a chave não existe.
+- O registro não avisa os programas de mudanças, não tem permissões por chave, e as chaves
+  temporárias (`REG_OPTION_VOLATILE`) também ficam no disco.
 - Só há a localidade "C", com UTF-8, e o fuso UTC.
 - `*` e `?` na linha de comando chegam ao programa sem expansão.
 - Permissões pedidas ao criar um arquivo ou pasta são conferidas, mas não guardadas,
@@ -306,7 +361,9 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - `_set_se_translator` não existe.
 - O valor FLS de uma fibra parada não é limpo quando a posição é liberada.
 - Os sinais do C (`signal`) só chegam por `raise` e `abort`.
-- Sem janelas.
+- Das janelas falta bastante: ver a lista em [graficos.md](graficos.md).
+- Do som falta gravar (microfone), MIDI, o uso exclusivo da placa e tocar arquivos por `mciSendString`.
+  O volume de cada programa vale para ele, mas não aparece em lugar nenhum.
 - `SuspendThread` sempre falha, e `TerminateThread` só encerra a própria thread.
 - `longjmp` restaura os registradores, sem executar blocos `__finally` nem destrutores
   no caminho.
@@ -342,17 +399,20 @@ rodou em máquinas virtuais.
 O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
 Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de uma placa
-virtio-gpu, e nenhum programa tem acesso à aceleração.
-O relógio tem resolução de 10 ms.
+virtio-gpu. Só nela os programas têm aceleração.
+Os programas leem o relógio com precisão de microssegundos, mas uma espera só termina em um dos avisos
+do relógio, a cada 10 ms.
+Só os programas Windows têm som, e só pelas saídas analógicas da placa-mãe: nada sai pelo HDMI ou
+DisplayPort da placa de vídeo. O driver só rodou na placa da máquina virtual.
 
 ## Próximos passos sugeridos
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Soquetes locais com nome e passagem de descritores no Linux.
-2. `iostream` e `locale` da `msvcp140`.
-3. Janelas e desenho (`user32` e `gdi32`), com mouse.
-4. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+2. Som em programas Linux, e pelo HDMI ou DisplayPort.
+3. Objetos COM.
+4. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
    firmware assinado pelo fabricante.
 5. Programas de 32 bits.
