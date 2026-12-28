@@ -487,7 +487,7 @@ fn finish(h: Hwnd) {
     q.posted.retain(|m| m.hwnd != h);
     q.input.retain(|m| m.msg.hwnd != h);
     q.timers.retain(|t| t.hwnd != h);
-    for slot in [&mut q.focus, &mut q.active, &mut q.capture, &mut q.track] {
+    for slot in [&mut q.focus, &mut q.next_focus, &mut q.active, &mut q.capture, &mut q.track] {
         if *slot == h {
             *slot = 0;
         }
@@ -953,7 +953,7 @@ pub extern "system" fn SetFocus(h: Hwnd) -> Hwnd {
         let unborn = state().windows.get(&root).is_some_and(|w| w.kernel == 0 && w.thread == thread());
         if unborn {
             // Ainda não apareceu: o foco já fica escolhido para quando aparecer.
-            state().mine().focus = h;
+            state().mine().next_focus = h;
             return 0;
         }
         SetForegroundWindow(root);

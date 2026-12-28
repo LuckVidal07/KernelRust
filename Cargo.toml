@@ -23,3 +23,9 @@ panic = "abort"
 # Os testes do sistema de arquivos varrem discos inteiros.
 [profile.dev.package.fs]
 opt-level = 2
+
+# Um dos pacotes que o xtask abre tem mais de 1 GB.
+[profile.dev.package.ruzstd]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

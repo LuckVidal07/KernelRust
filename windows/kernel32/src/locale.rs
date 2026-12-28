@@ -451,54 +451,92 @@ pub unsafe extern "system" fn GetTimeFormatEx(
     unsafe { GetTimeFormatW(0, flags, t, model, out, cap) }
 }
 
-/// Texto dos erros que as nossas funções devolvem.
-fn message(code: u32) -> Option<&'static str> {
-    Some(match code {
-        0 => "The operation completed successfully.",
-        1 => "Incorrect function.",
-        2 => "The system cannot find the file specified.",
-        3 => "The system cannot find the path specified.",
-        4 => "The system cannot open the file.",
-        5 => "Access is denied.",
-        6 => "The handle is invalid.",
-        8 | 14 => "Not enough memory resources are available to complete this operation.",
-        13 => "The data is invalid.",
-        15 => "The system cannot find the drive specified.",
-        18 => "There are no more files.",
-        19 => "The media is write protected.",
-        32 => "The process cannot access the file because it is being used by another process.",
-        33 => "The process cannot access the file because another process has locked a portion of the file.",
-        38 => "Reached the end of the file.",
-        50 => "The request is not supported.",
-        53 => "The network path was not found.",
-        80 => "The file exists.",
-        87 => "The parameter is incorrect.",
-        109 => "The pipe has been ended.",
-        112 => "There is not enough space on the disk.",
-        120 => "This function is not supported on this system.",
-        122 => "The data area passed to a system call is too small.",
-        123 => "The filename, directory name, or volume label syntax is incorrect.",
-        126 => "The specified module could not be found.",
-        127 => "The specified procedure could not be found.",
-        145 => "The directory is not empty.",
-        183 => "Cannot create a file when that file already exists.",
-        193 => "%1 is not a valid Win32 application.",
-        203 => "The system could not find the environment option that was entered.",
-        206 => "The filename or extension is too long.",
-        223 => "The file size exceeds the limit allowed and cannot be saved.",
-        234 => "More data is available.",
-        259 => "No more data is available.",
-        267 => "The directory name is invalid.",
-        487 => "Attempt to access invalid address.",
-        995 => "The I/O operation has been aborted because of either a thread exit or an application request.",
-        998 => "Invalid access to memory location.",
-        1117 => "The request could not be performed because of an I/O device error.",
-        1168 => "Element not found.",
-        1392 => "The file or directory is corrupted and unreadable.",
-        1460 => "This operation returned because the timeout period expired.",
-        10093 => "Either the application has not called WSAStartup, or WSAStartup failed.",
+/// Texto dos erros que as nossas funções devolvem, em inglês para quem pede e em português
+/// para os outros.
+fn message(code: u32, language: u32) -> Option<&'static str> {
+    const ENGLISH: u32 = 9;
+    let (en, pt) = match code {
+        0 => ("The operation completed successfully.", "A operação foi concluída."),
+        1 => ("Incorrect function.", "Função incorreta."),
+        2 => ("The system cannot find the file specified.", "O sistema não encontrou o arquivo especificado."),
+        3 => ("The system cannot find the path specified.", "O sistema não encontrou o caminho especificado."),
+        4 => ("The system cannot open the file.", "O sistema não conseguiu abrir o arquivo."),
+        5 => ("Access is denied.", "Acesso negado."),
+        6 => ("The handle is invalid.", "O identificador é inválido."),
+        8 | 14 => (
+            "Not enough memory resources are available to complete this operation.",
+            "Não há memória suficiente para concluir esta operação.",
+        ),
+        13 => ("The data is invalid.", "Os dados são inválidos."),
+        15 => ("The system cannot find the drive specified.", "O sistema não encontrou a unidade especificada."),
+        18 => ("There are no more files.", "Não há mais arquivos."),
+        19 => ("The media is write protected.", "A mídia está protegida contra gravação."),
+        32 => (
+            "The process cannot access the file because it is being used by another process.",
+            "O arquivo está sendo usado por outro processo.",
+        ),
+        33 => (
+            "The process cannot access the file because another process has locked a portion of the file.",
+            "Outro processo bloqueou uma parte do arquivo.",
+        ),
+        38 => ("Reached the end of the file.", "Fim do arquivo."),
+        50 => ("The request is not supported.", "Não há suporte para este pedido."),
+        53 => ("The network path was not found.", "O caminho de rede não foi encontrado."),
+        80 => ("The file exists.", "O arquivo já existe."),
+        87 => ("The parameter is incorrect.", "Parâmetro incorreto."),
+        109 => ("The pipe has been ended.", "O pipe foi encerrado."),
+        112 => ("There is not enough space on the disk.", "Não há espaço suficiente no disco."),
+        120 => ("This function is not supported on this system.", "Não há suporte para esta função neste sistema."),
+        122 => (
+            "The data area passed to a system call is too small.",
+            "A área de dados passada para a chamada do sistema é pequena demais.",
+        ),
+        123 => (
+            "The filename, directory name, or volume label syntax is incorrect.",
+            "O nome do arquivo, da pasta ou do volume está incorreto.",
+        ),
+        126 => ("The specified module could not be found.", "O módulo especificado não foi encontrado."),
+        127 => ("The specified procedure could not be found.", "O procedimento especificado não foi encontrado."),
+        145 => ("The directory is not empty.", "A pasta não está vazia."),
+        183 => {
+            ("Cannot create a file when that file already exists.", "Não é possível criar um arquivo que já existe.")
+        }
+        193 => ("%1 is not a valid Win32 application.", "%1 não é um aplicativo Win32 válido."),
+        203 => (
+            "The system could not find the environment option that was entered.",
+            "O sistema não encontrou a variável de ambiente.",
+        ),
+        206 => ("The filename or extension is too long.", "O nome do arquivo ou a extensão é grande demais."),
+        223 => (
+            "The file size exceeds the limit allowed and cannot be saved.",
+            "O arquivo passa do tamanho permitido e não pode ser salvo.",
+        ),
+        234 => ("More data is available.", "Há mais dados disponíveis."),
+        259 => ("No more data is available.", "Não há mais dados disponíveis."),
+        267 => ("The directory name is invalid.", "O nome da pasta é inválido."),
+        487 => ("Attempt to access invalid address.", "Tentativa de acesso a um endereço inválido."),
+        995 => (
+            "The I/O operation has been aborted because of either a thread exit or an application request.",
+            "A operação de E/S foi cancelada porque a thread terminou ou o programa pediu.",
+        ),
+        998 => ("Invalid access to memory location.", "Acesso inválido à memória."),
+        1117 => (
+            "The request could not be performed because of an I/O device error.",
+            "O pedido falhou por causa de um erro no dispositivo de E/S.",
+        ),
+        1168 => ("Element not found.", "Elemento não encontrado."),
+        1392 => (
+            "The file or directory is corrupted and unreadable.",
+            "O arquivo ou a pasta está corrompido e não pode ser lido.",
+        ),
+        1460 => ("This operation returned because the timeout period expired.", "A operação passou do tempo limite."),
+        10093 => (
+            "Either the application has not called WSAStartup, or WSAStartup failed.",
+            "O programa não chamou WSAStartup, ou WSAStartup falhou.",
+        ),
         _ => return None,
-    })
+    };
+    Some(if language & 0x3ff == ENGLISH { en } else { pt })
 }
 
 const ALLOCATE: u32 = 0x100;
@@ -566,7 +604,7 @@ unsafe fn format(flags: u32, model: &[u16], args: usize, wide: bool) -> Vec<u16>
 }
 
 /// Texto do modelo ou do sistema, já montado; `None` se o código for desconhecido.
-unsafe fn compose(flags: u32, source: usize, code: u32, args: usize, wide: bool) -> Option<Vec<u16>> {
+unsafe fn compose(flags: u32, source: usize, code: u32, language: u32, args: usize, wide: bool) -> Option<Vec<u16>> {
     let model = if flags & FROM_STRING != 0 {
         // SAFETY: contrato de `FormatMessage`.
         unsafe {
@@ -581,7 +619,7 @@ unsafe fn compose(flags: u32, source: usize, code: u32, args: usize, wide: bool)
     } else {
         // Um HRESULT de erro do Windows leva o código na metade baixa.
         let code = if code >> 16 == 0x8007 { code & 0xffff } else { code };
-        let t = (flags & FROM_SYSTEM != 0).then(|| message(code)).flatten();
+        let t = (flags & FROM_SYSTEM != 0).then(|| message(code, language)).flatten();
         let Some(t) = t else {
             SetLastError(317); // ERROR_MR_MID_NOT_FOUND
             return None;
@@ -615,26 +653,28 @@ pub unsafe extern "system" fn FormatMessageW(
     flags: u32,
     source: usize,
     code: u32,
-    _language: u32,
+    language: u32,
     out: *mut u16,
     cap: u32,
     args: usize,
 ) -> u32 {
     // SAFETY: contrato da função.
-    unsafe { compose(flags, source, code, args, true).map_or(0, |t| deliver(&t, flags, out, cap)) }
+    unsafe { compose(flags, source, code, language, args, true).map_or(0, |t| deliver(&t, flags, out, cap)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FormatMessageA(
     flags: u32,
     source: usize,
     code: u32,
-    _language: u32,
+    language: u32,
     out: *mut u8,
     cap: u32,
     args: usize,
 ) -> u32 {
     // SAFETY: idem.
-    unsafe { compose(flags, source, code, args, false).map_or(0, |t| deliver(&file::narrow(&t), flags, out, cap)) }
+    unsafe {
+        compose(flags, source, code, language, args, false).map_or(0, |t| deliver(&file::narrow(&t), flags, out, cap))
+    }
 }
 
 /// Sem depurador, as mensagens de depuração somem, como no Windows.

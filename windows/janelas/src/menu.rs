@@ -1173,7 +1173,7 @@ pub fn mnemonic(text: &[u16]) -> Option<u16> {
 
 /// Como começa: a barra, com um item já aberto ou só destacado, ou um menu em um ponto.
 enum Start {
-    Bar { item: usize, open: bool },
+    Bar { item: usize, open: Option<bool> },
     At { menu: usize, at: Point, beside: Option<Rect> },
 }
 
@@ -1211,8 +1211,8 @@ fn run(owner: Hwnd, start: Start, flags: u32) -> Option<(usize, usize, Item)> {
             };
             state().menus.open.push(Open { menu, hwnd: owner, bar: true, areas, chosen: None });
             select(0, Some(item), true);
-            if now {
-                enter(0, flags, false);
+            if let Some(first) = now {
+                enter(0, flags, first);
             }
         }
         Start::At { menu, at, beside } => open(menu, 0, at, flags, beside),
@@ -1405,7 +1405,7 @@ pub fn from_keyboard(h: Hwnd, letter: Option<char>) {
         let Some(i) = found else { return };
         item = i;
     }
-    if let Some(c) = run(h, Start::Bar { item, open: letter.is_some() }, 0) {
+    if let Some(c) = run(h, Start::Bar { item, open: letter.map(|_| true) }, 0) {
         tell(h, menu, &c);
     }
 }
@@ -1418,7 +1418,7 @@ pub fn from_mouse(h: Hwnd, at: Point) {
         s.bar_areas(menu, width).iter().position(|r| r.contains(at.x - l, at.y - t))
     };
     let Some(item) = item else { return };
-    if let Some(c) = run(h, Start::Bar { item, open: true }, 0) {
+    if let Some(c) = run(h, Start::Bar { item, open: Some(false) }, 0) {
         tell(h, menu, &c);
     }
 }

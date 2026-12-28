@@ -91,8 +91,12 @@ struct Contents {
 /// Compila tudo e reúne os arquivos do disco.
 fn build() -> Res<Contents> {
     // Sem elas o sistema funciona, mas só com programas Linux estáticos.
-    let libraries = bibliotecas::files().unwrap_or_else(|e| {
+    let mut libraries = bibliotecas::files().unwrap_or_else(|e| {
         println!("AVISO: o disco vai sem as bibliotecas do Linux, e programas dinâmicos não vão abrir: {e}");
+        vec![]
+    });
+    let wine = bibliotecas::wine().unwrap_or_else(|e| {
+        println!("AVISO: o disco vai sem a comctl32.dll, e muitos programas de janela não vão abrir: {e}");
         vec![]
     });
     for (package, target) in [("loader", UEFI), ("kernel", BARE), ("programas", LINUX)] {
@@ -166,6 +170,7 @@ fn build() -> Res<Contents> {
         }
     }
     files.sort();
+    libraries.extend(wine);
     Ok(Contents { boot: files, data: libraries })
 }
 

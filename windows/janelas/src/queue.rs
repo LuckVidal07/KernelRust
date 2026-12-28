@@ -36,6 +36,8 @@ pub struct Queue {
     /// Apertadas desde a última consulta de `GetAsyncKeyState`.
     pub since: [bool; 256],
     pub focus: Hwnd,
+    /// Controle escolhido em uma janela que ainda não apareceu.
+    pub next_focus: Hwnd,
     pub active: Hwnd,
     pub capture: Hwnd,
     /// Janela que pediu para saber quando o mouse sair.
@@ -65,6 +67,7 @@ impl Queue {
             live: keys,
             since: [false; 256],
             focus: 0,
+            next_focus: 0,
             active: 0,
             capture: 0,
             track: 0,

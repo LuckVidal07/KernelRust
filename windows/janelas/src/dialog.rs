@@ -476,6 +476,50 @@ pub extern "system" fn GetNextDlgGroupItem(_: Hwnd, from: Hwnd, back: i32) -> Hw
     let Some(i) = list.iter().position(|&c| c == from) else { return from };
     list[if back != 0 { (i + n - 1) % n } else { (i + 1) % n }]
 }
+/// Usa o controle que tem `c` sublinhado: aperta um botão, ou passa o teclado ao que vem
+/// depois de um texto. Devolve se achou algum.
+fn letter(h: Hwnd, c: u16) -> bool {
+    const LABEL: isize = 0x100;
+    const BUTTON: isize = 0x2000;
+    const RADIO: isize = 0x40;
+    const NO_PREFIX: u32 = 0x80;
+    let lower = |c: u16| char::from_u32(c.into()).and_then(|c| c.to_lowercase().next());
+    let list = {
+        let s = state();
+        let mut list = Vec::new();
+        controls(&s, h, &mut list);
+        list
+    };
+    // A partir do que está com o teclado, para alternar entre os de mesma letra.
+    let from = list.iter().position(|&c| c == window::GetFocus()).map_or(0, |i| i + 1);
+    for i in 0..list.len() {
+        let at = list[(from + i) % list.len()];
+        let code = send::send(at, wm::GETDLGCODE, 0, 0);
+        if code & (LABEL | BUTTON) == 0 && code & 0x30 == 0 {
+            continue;
+        }
+        let hit = {
+            let s = state();
+            s.windows.get(&at).is_some_and(|w| {
+                (code & LABEL == 0 || w.style & NO_PREFIX == 0)
+                    && menu::mnemonic(&w.title).is_some_and(|m| lower(m) == lower(c))
+            })
+        };
+        if !hit {
+            continue;
+        }
+        if code & LABEL != 0 {
+            focus(GetNextDlgTabItem(h, at, 0));
+        } else {
+            window::SetFocus(at);
+            if code & RADIO == 0 || send::send(at, 0xf0, 0, 0) == 0 {
+                send::send(at, 0xf5, 0, 0);
+            }
+        }
+        return true;
+    }
+    false
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
     const ARROWS: isize = 1;
@@ -484,6 +528,7 @@ pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
     const BUTTON: isize = 0x2000;
     const DEFAULT: isize = 0x10;
     const RADIO: isize = 0x40;
+    const TEXT: isize = 0x80;
     // SAFETY: contrato da função.
     let msg = unsafe { m.read() };
     if h == 0 || msg.hwnd != h && !state().is_inside(msg.hwnd, h) {
@@ -531,6 +576,13 @@ pub unsafe extern "system" fn IsDialogMessageW(h: Hwnd, m: *const Msg) -> i32 {
             }
             _ => {}
         }
+    }
+    // Alt e uma letra, ou só a letra quando o controle não recebe texto.
+    if matches!(msg.message, wm::CHAR | wm::SYSCHAR)
+        && (msg.message == wm::SYSCHAR || send::send(msg.hwnd, wm::GETDLGCODE, msg.w, m as isize) & (TEXT | ALL) == 0)
+        && letter(h, msg.w as u16)
+    {
+        return 1;
     }
     // SAFETY: idem.
     unsafe {

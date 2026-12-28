@@ -17,6 +17,7 @@ unsafe extern "system" {
     fn FindClose(h: isize) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn GetCurrentDirectoryW(cap: u32, out: *mut u16) -> u32;
+    fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, cap: u32) -> u32;
     fn SetCurrentDirectoryW(path: *const u16) -> i32;
     fn PathCombineW(out: *mut u16, folder: *const u16, name: *const u16) -> *mut u16;
     fn PathMatchSpecW(name: *const u16, spec: *const u16) -> i32;
@@ -484,6 +485,17 @@ unsafe fn choose_files(c: &Chooser, save: bool, ansi: bool) -> Option<(Vec<Vec<u
     let current = &current[..n.min(MAX_PATH - 1)];
     let mut start = text(c.file);
     let mut folder = combine(current, &text(c.folder));
+    // Na raiz, onde um programa começa, não se grava nada: melhor a pasta do usuário.
+    if c.folder == 0 && parent(&folder).len() == folder.len() {
+        let mut own = [0u16; MAX_PATH];
+        // SAFETY: área local.
+        let n = unsafe {
+            GetEnvironmentVariableW(ended(&wide(b"USERPROFILE")).as_ptr(), own.as_mut_ptr(), MAX_PATH as u32)
+        };
+        if (1..MAX_PATH as u32).contains(&n) {
+            folder = own[..n as usize].to_vec();
+        }
+    }
     if !start.is_empty() {
         let whole = combine(&folder, &start);
         let above = parent(&whole);
@@ -830,7 +842,7 @@ unsafe fn font_dialog(c: *mut FontChooser, ansi: bool) -> i32 {
                 ("ListBox", list, [6, 17, 104, 84], font::NAME as u16, ""),
                 ("Static", 0, [116, 6, 50, 9], u16::MAX, "&Estilo:"),
                 ("ListBox", list & !ws::VSCROLL, [116, 17, 62, 44], font::STYLE as u16, ""),
-                ("Static", 0, [184, 6, 28, 9], u16::MAX, "&Tamanho:"),
+                ("Static", 0, [182, 6, 34, 9], u16::MAX, "&Tamanho:"),
                 ("ComboBox", ws::TABSTOP | ws::VSCROLL | 1, [184, 17, 28, 84], font::SIZE as u16, ""),
                 ("Button", CHECK, [116, 68, 62, 11], font::STRIKE as u16, "&Riscado"),
                 ("Button", CHECK, [116, 82, 62, 11], font::UNDERLINE as u16, "&Sublinhado"),
@@ -1130,28 +1142,35 @@ fn enable_find(h: Hwnd) {
 }
 unsafe fn find_dialog(f: *mut Finder, replace: bool, ansi: isize) -> Hwnd {
     ERROR.store(0, Ordering::Relaxed);
-    let what: [Item; 6] = [
+    let what: [Item; 2] = [
         ("Static", 0, [6, 9, 42, 10], u16::MAX, "&Localizar:"),
         ("Edit", FIELD, [50, 7, 124, 13], find::WHAT as u16, ""),
-        ("Button", DEFAULT, [180, 6, 58, 14], OK as u16, "Localizar &próxima"),
+    ];
+    let with: [Item; 2] = [
+        ("Static", 0, [6, 27, 42, 10], u16::MAX, "Trocar p&or:"),
+        ("Edit", FIELD, [50, 25, 124, 13], find::WITH as u16, ""),
+    ];
+    let checks: [Item; 2] = [
         ("Button", CHECK, [6, 44, 90, 11], find::WORD as u16, "Só palavra &inteira"),
         ("Button", CHECK, [6, 58, 90, 11], find::CASE as u16, "Diferenciar &maiúsculas"),
-        ("Button", BUTTON, [180, if replace { 60 } else { 24 }, 58, 14], CANCEL as u16, "Cancelar"),
     ];
-    let more: &[Item] = if replace {
-        &[
-            ("Static", 0, [6, 27, 42, 10], u16::MAX, "Trocar p&or:"),
-            ("Edit", FIELD, [50, 25, 124, 13], find::WITH as u16, ""),
-            ("Button", BUTTON, [180, 24, 58, 14], find::REPLACE as u16, "&Substituir"),
-            ("Button", BUTTON, [180, 42, 58, 14], find::ALL as u16, "Substituir &tudo"),
-        ]
+    let directions: [Item; 2] = [
+        ("Button", ws::TABSTOP | ws::GROUP | 9, [104, 44, 34, 11], find::UP as u16, "A&cima"),
+        ("Button", 9, [140, 44, 38, 11], find::DOWN as u16, "A&baixo"),
+    ];
+    let next: Item = ("Button", DEFAULT | ws::GROUP, [180, 6, 66, 14], OK as u16, "Localizar &próxima");
+    let replaces: [Item; 2] = [
+        ("Button", BUTTON, [180, 24, 66, 14], find::REPLACE as u16, "&Substituir"),
+        ("Button", BUTTON, [180, 42, 66, 14], find::ALL as u16, "Substituir &tudo"),
+    ];
+    let cancel: Item = ("Button", BUTTON, [180, if replace { 60 } else { 24 }, 66, 14], CANCEL as u16, "Cancelar");
+    // A ordem é a da tecla Tab.
+    let items = if replace {
+        [&what[..], &with, &checks, &[next], &replaces, &[cancel]].concat()
     } else {
-        &[
-            ("Button", ws::TABSTOP | ws::GROUP | 9, [104, 44, 34, 11], find::UP as u16, "A&cima"),
-            ("Button", 9, [140, 44, 38, 11], find::DOWN as u16, "A&baixo"),
-        ]
+        [&what[..], &checks, &directions, &[next, cancel]].concat()
     };
-    let t = template(if replace { "Substituir" } else { "Localizar" }, 244, 80, &[&what[..], more].concat());
+    let t = template(if replace { "Substituir" } else { "Localizar" }, 252, 80, &items);
     // SAFETY: contrato das funções que chamam esta.
     unsafe {
         let h = CreateDialogIndirectParamW(

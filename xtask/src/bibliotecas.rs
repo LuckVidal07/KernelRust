@@ -1,5 +1,6 @@
 //! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, o interpretador de
-//! roteiros que muitos chamam por `/bin/sh` e as fontes. São tirados sem alteração dos pacotes do
+//! roteiros que muitos chamam por `/bin/sh`, as fontes e, do Wine, a biblioteca de controles que
+//! muitos programas de Windows usam. São tirados sem alteração dos pacotes do
 //! Ubuntu 26.04. Não ficam no repositório: são baixados uma vez, conferidos e guardados em
 //! `target`. O disco leva a licença de cada um e `docs/terceiros.md`, que diz onde está o
 //! código-fonte. Ao trocar uma versão aqui, atualize também aquele texto.
@@ -58,6 +59,56 @@ const PACKAGES: [(&str, &str); 9] = [
     ),
 ];
 
+/// A biblioteca de controles do Wine (barras de ferramentas, abas, árvores), que muitos
+/// programas de Windows usam. O pacote tem o Wine inteiro: só estes dois arquivos são guardados.
+const WINE: (&str, &str) = (
+    "../universe/w/wine/libwine_10.0~repack-12ubuntu1_amd64.deb",
+    "5fa58f821aac76ecb538051c98e67adbdf05e570d8a0985e79803592b8c720de",
+);
+/// Caminho no pacote, caminho no disco e SHA-256.
+const FROM_WINE: [(&str, &str, &str); 2] = [
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/comctl32.dll",
+        "/windows/system32/comctl32.dll",
+        "9268f0407cf2c5564c7968fffbb0ce40c7115416f8918efda2065e7499bad0b1",
+    ),
+    (
+        "usr/share/doc/libwine/copyright",
+        "/usr/share/doc/libwine/copyright",
+        "77af9cbd93466bb69bf0db844a94f65c2c9beda78009905dc617eade1a951ba2",
+    ),
+];
+
+/// Os arquivos do Wine, com os caminhos que terão no disco de dados.
+pub fn wine() -> Res<Vec<(String, Vec<u8>)>> {
+    let kept = |source: &str| Path::new(CACHE).join(format!("wine-{}", source.rsplit('/').next().unwrap_or(source)));
+    let read = || {
+        let one = |&(source, target, hash): &(&str, &str, &str)| {
+            let data = fs::read(kept(source)).ok().filter(|d| right(d, hash))?;
+            Some((target.to_owned(), data))
+        };
+        FROM_WINE.iter().map(one).collect::<Option<Vec<_>>>()
+    };
+    if let Some(files) = read() {
+        return Ok(files);
+    }
+    fs::create_dir_all(CACHE)?;
+    println!("Baixando a biblioteca de controles do Wine: 200 MB, só desta vez");
+    let deb = download(WINE.0, WINE.1)?;
+    let packed = data(&deb).ok_or("pacote em formato inesperado")?;
+    let mut tar = tar::Archive::new(ruzstd::decoding::StreamingDecoder::new(packed).map_err(|e| e.to_string())?);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+        if FROM_WINE.iter().any(|f| f.0 == path) {
+            let mut b = Vec::new();
+            entry.read_to_end(&mut b)?;
+            fs::write(kept(&path), b)?;
+        }
+    }
+    read().ok_or_else(|| "o pacote não tem os arquivos esperados".into())
+}
+
 /// Todos os arquivos, com os caminhos que terão no disco de dados.
 pub fn files() -> Res<Vec<(String, Vec<u8>)>> {
     fs::create_dir_all(EXTRACTED)?;
@@ -75,23 +126,31 @@ pub fn files() -> Res<Vec<(String, Vec<u8>)>> {
     Ok(out)
 }
 
+fn right(data: &[u8], hash: &str) -> bool {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>() == hash
+}
+
 fn package(path: &str, hash: &str) -> Res<Vec<u8>> {
-    let right = |data: &[u8]| Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>() == hash;
     let kept = Path::new(CACHE).join(path.rsplit('/').next().unwrap_or(path));
     if let Ok(data) = fs::read(&kept)
-        && right(&data)
+        && right(&data, hash)
     {
         return Ok(data);
     }
     println!("Baixando {path}");
-    let got = Command::new("curl").args(["-sSfL", "--max-time", "120", &format!("{SERVER}/{path}")]).output()?;
+    let got = download(path, hash)?;
+    fs::write(&kept, &got)?;
+    Ok(got)
+}
+
+fn download(path: &str, hash: &str) -> Res<Vec<u8>> {
+    let got = Command::new("curl").args(["-sSfL", "--max-time", "900", &format!("{SERVER}/{path}")]).output()?;
     if !got.status.success() {
         return Err(String::from_utf8_lossy(&got.stderr).trim().into());
     }
-    if !right(&got.stdout) {
+    if !right(&got.stdout, hash) {
         return Err("o conteúdo baixado não é o esperado".into());
     }
-    fs::write(&kept, &got.stdout)?;
     Ok(got.stdout)
 }
 

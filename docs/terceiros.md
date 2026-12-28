@@ -12,6 +12,7 @@ cada pacote vai no disco, em `/usr/share/doc/PACOTE/copyright`.
 | `fonts-liberation` 2.1.5-3build1 | Fontes com as medidas de Arial, Times New Roman e Courier New | SIL Open Font License 1.1 | [fonts-liberation_2.1.5-3build1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/fonts-liberation_2.1.5-3build1.dsc) |
 | `libtinfo6` 6.6+20251231-1 | Terminal | MIT (X11) | [ncurses_6.6+20251231-1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/ncurses_6.6+20251231-1.dsc) |
 | `zlib1g` 1.3.dfsg+really1.3.1-1ubuntu3 | Compressão | zlib | [zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc](https://archive.ubuntu.com/ubuntu/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc) |
+| `libwine` 10.0~repack-12ubuntu1, só o arquivo `comctl32.dll` | Controles do Wine para programas de Windows: barras de ferramentas, abas, listas e árvores | LGPL 2.1 ou posterior | [wine_10.0~repack-12ubuntu1.dsc](https://archive.ubuntu.com/ubuntu/pool/universe/w/wine/wine_10.0~repack-12ubuntu1.dsc) |
 
 Cada `.dsc` lista os arquivos do código-fonte, que estão na mesma pasta do servidor. Uma vez
 retirada do servidor principal, a versão continua no
@@ -21,4 +22,5 @@ retirada do servidor principal, a versão continua no
 entregas do projeto levam uma cópia na pasta `fontes-de-terceiros`. Quem recebe pode trocar
 qualquer uma dessas bibliotecas por outra versão: são arquivos comuns da partição de dados.
 
-Nenhum arquivo da Microsoft é incluído. As DLLs do sistema são código próprio deste projeto.
+Nenhum arquivo da Microsoft é incluído. As DLLs do sistema são código próprio deste projeto, menos
+a `comctl32.dll`, que é a do Wine e fica como um arquivo separado em `C:\Windows\System32`.
