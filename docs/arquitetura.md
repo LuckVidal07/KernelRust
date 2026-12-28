@@ -54,6 +54,34 @@ As posições do programa, da pilha e da memória são sorteadas quando o proces
 tem RDRAND. Sem ele, ficam fixas, e `getrandom` é recusada em vez de devolver bytes
 previsíveis.
 
+## Sandbox
+
+O modelo é o do Flatpak: nada além do próprio programa, a não ser o que quem usa liberar.
+A parte que decide fica em `crates/sandbox` e não depende do kernel; `kernel/src/sandbox.rs`
+a liga aos processos.
+
+- **Quem é o programa:** a pasta dele, ou a que contém a `bin` em que ele está. Soltos na
+  raiz, em `/tmp`, em `/documentos` ou nas pastas do sistema, cada um é um programa à parte.
+- **Arquivos:** as camadas Linux e Windows só recebem o disco por uma `View`. Ela troca `/tmp`
+  e `/users/usuario` pelas pastas do programa em `/sandbox`, e responde que não existe a
+  tudo o que não foi liberado. `/sandbox` e `/sistema` não são alcançadas nem com permissão
+  para o disco inteiro, e `/bin` e `/windows` nunca aceitam gravação.
+- **Processos e objetos:** um programa só vê, encerra ou abre os da mesma sandbox. Nomes de
+  eventos, mutexes, grupos e canos valem só dentro dela.
+- **Herança:** o que um programa inicia fica na sandbox dele, com as mesmas permissões. Assim,
+  chamar outro programa não dá acesso a mais nada.
+- **Console:** fica fora da sandbox, junto com o `cmd.exe` do sistema quando é o console que o
+  chama. Os programas que esse `cmd` inicia recebem cada um a sua. Um arquivo que ele
+  redireciona (`prog > saida.txt`) chega ao programa já aberto, sem permissão para a pasta.
+- **Permissões:** ficam em `/sistema/permissoes.txt`, que só o console grava, e são fixadas
+  quando o programa começa. `process::allows_video` responde pela de vídeo, negada por padrão.
+
+O autoteste roda `fuga` e `fuga.exe`, que tentam sair da sandbox por caminhos, nomes, processos,
+objetos e outros programas. Limites: não há cota de disco, memória ou processador por
+programa, só a de 64 processos por sandbox; o console é dividido por todos, e um programa
+em segundo plano pode ler o que for digitado nele; o espaço livre do disco é visível; quem
+está em uma pasta sem permissão recebe erro ao usar caminhos relativos.
+
 ## Disco e arquivos
 
 O driver atende controladores AHCI (SATA) e espera cada comando por consulta, cedendo
@@ -193,6 +221,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 ## Suposições a confirmar
 
+- Na sandbox, a pasta de um programa é só de leitura para ele e a permissão vale para a
+  pasta inteira, não para cada executável.
 - O nome "Fusao" veio do nome do projeto.
 - Só x86_64 com UEFI. PCs que só têm BIOS antigo não iniciam.
 - O sistema se apresenta aos programas Windows como Windows 10, porque ferramentas
@@ -214,12 +244,11 @@ O relógio tem resolução de 10 ms.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Isolamento por programa (sandbox), com permissões escolhidas por quem usa.
-2. Programas dinâmicos no Linux.
-3. `iostream` e `locale` da `msvcp140`.
-4. Janelas e desenho (`user32` e `gdi32`), com mouse.
-5. Rede.
-6. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+1. Programas dinâmicos no Linux.
+2. `iostream` e `locale` da `msvcp140`.
+3. Janelas e desenho (`user32` e `gdi32`), com mouse.
+4. Rede, com uma permissão própria na sandbox.
+5. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
    firmware assinado pelo fabricante.
-7. Programas de 32 bits.
+6. Programas de 32 bits.

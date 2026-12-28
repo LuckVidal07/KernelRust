@@ -17,5 +17,6 @@ linux = { path = "../crates/linux" }
 nt = { path = "../crates/nt" }
 fs = { path = "../crates/fs" }
 venus = { path = "../crates/venus" }
+sandbox = { path = "../crates/sandbox" }
 base = { path = "../crates/base" }
 spleen-font = { version = "0.2", features = ["s12x24"] }

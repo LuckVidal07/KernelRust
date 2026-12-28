@@ -241,7 +241,7 @@ fn write_data(disk: File) -> Res<()> {
     for dir in ["/tmp", "/documentos"] {
         v.create_dir(dir).map_err(error)?;
     }
-    let new = OpenOptions { create: true, exclusive: true, truncate: false };
+    let new = OpenOptions { create: true, exclusive: true, truncate: false, write: true };
     let id = v.open("/documentos/leia-me.txt", new).map_err(error)?;
     v.write_at(id, 0, README.as_bytes()).map_err(error)?;
     v.close(id);

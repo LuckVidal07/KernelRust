@@ -94,7 +94,8 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+/// Os nomes não diferenciam maiúsculas de minúsculas.
+pub fn same_name(a: &str, b: &str) -> bool {
     a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 

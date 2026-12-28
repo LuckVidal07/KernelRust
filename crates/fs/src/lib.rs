@@ -15,7 +15,7 @@ pub mod path;
 #[cfg(test)]
 mod tests;
 
-pub use fat::Volume;
+pub use fat::{Volume, same_name};
 pub use format::format;
 
 use alloc::string::String;
@@ -37,6 +37,8 @@ pub enum FsError {
     /// Aberto por alguém, ou operação impossível sobre si mesmo.
     Busy,
     TooLarge,
+    /// O programa não tem permissão.
+    Denied,
     Io,
     Corrupt,
     /// Nenhum disco montado.
@@ -62,6 +64,8 @@ pub struct OpenOptions {
     /// Com `create`: falha se já existir.
     pub exclusive: bool,
     pub truncate: bool,
+    /// Vai gravar no arquivo. Só a sandbox olha isto.
+    pub write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +105,10 @@ pub trait Files {
     fn remove_file(&mut self, path: &str, only_closed: bool) -> Result<(), FsError>;
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), FsError>;
     fn sync(&mut self) -> Result<(), FsError>;
+    /// O programa pode apagar o que está em `path` ou mudar seu nome?
+    fn can_change(&mut self, _path: &str) -> Result<(), FsError> {
+        Ok(())
+    }
     /// (total, livre) em bytes.
     fn space(&mut self) -> Result<(u64, u64), FsError>;
 }
