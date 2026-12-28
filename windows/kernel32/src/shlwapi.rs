@@ -662,9 +662,8 @@ macro_rules! constant {
         }
     )*};
 }
-// Nada é preenchido sozinho, não há associações de arquivos e o registro está vazio.
+// Nada é preenchido sozinho, não há associações de arquivos.
 const NOT_IMPLEMENTED: u32 = 0x8000_4001;
-const FILE_NOT_FOUND: u32 = 2;
 constant! {
     SHAutoComplete(usize, u32) -> u32 = 0;
     AssocQueryStringW(u32, u32, usize, usize, usize, usize) -> u32 = 0x8007_0483;
@@ -672,11 +671,57 @@ constant! {
     SHCreateStreamOnFileW(usize, u32, usize) -> u32 = NOT_IMPLEMENTED;
     SHCreateStreamOnFileEx(usize, u32, u32, i32, usize, usize) -> u32 = NOT_IMPLEMENTED;
     SHCreateMemStream(usize, u32) -> usize = 0;
-    SHGetValueW(usize, usize, usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    SHGetValueA(usize, usize, usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    SHSetValueW(usize, usize, usize, u32, usize, u32) -> u32 = 5;
-    SHDeleteKeyW(usize, usize) -> u32 = FILE_NOT_FOUND;
-    SHDeleteKeyA(usize, usize) -> u32 = FILE_NOT_FOUND;
-    SHDeleteValueW(usize, usize, usize) -> u32 = FILE_NOT_FOUND;
     IsOS(u32) -> i32 = FALSE;
+}
+
+// Os atalhos para o registro têm equivalentes na `advapi32`, carregada só se alguém os usar.
+macro_rules! registry {
+    ($($name:ident = $target:literal ($($arg:ident: $ty:ty),*);)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $name($($arg: $ty),*) -> u32 {
+            // SAFETY: os nomes terminam em zero, e a função achada tem a assinatura descrita.
+            unsafe {
+                let f = module::GetProcAddress(module::LoadLibraryA(c"advapi32.dll".as_ptr().cast()), $target.as_ptr().cast());
+                let f: unsafe extern "system" fn($($ty),*) -> u32 = core::mem::transmute(f);
+                f($($arg),*)
+            }
+        }
+    )*};
+}
+registry! {
+    SHSetValueW = c"RegSetKeyValueW" (key: usize, sub: usize, name: usize, kind: u32, data: usize, len: u32);
+    SHSetValueA = c"RegSetKeyValueA" (key: usize, sub: usize, name: usize, kind: u32, data: usize, len: u32);
+    SHDeleteKeyW = c"RegDeleteTreeW" (key: usize, sub: usize);
+    SHDeleteKeyA = c"RegDeleteTreeA" (key: usize, sub: usize);
+    SHDeleteValueW = c"RegDeleteKeyValueW" (key: usize, sub: usize, name: usize);
+    SHDeleteValueA = c"RegDeleteKeyValueA" (key: usize, sub: usize, name: usize);
+    SHRegGetValueW = c"RegGetValueW"
+        (key: usize, sub: usize, name: usize, flags: u32, kind: usize, out: usize, cap: usize);
+    SHRegGetValueA = c"RegGetValueA"
+        (key: usize, sub: usize, name: usize, flags: u32, kind: usize, out: usize, cap: usize);
+}
+/// Qualquer tipo serve; os textos saem com as variáveis trocadas.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SHGetValueW(
+    k: usize,
+    sub: usize,
+    name: usize,
+    kind: usize,
+    out: usize,
+    cap: usize,
+) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { SHRegGetValueW(k, sub, name, 0xffff, kind, out, cap) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SHGetValueA(
+    k: usize,
+    sub: usize,
+    name: usize,
+    kind: usize,
+    out: usize,
+    cap: usize,
+) -> u32 {
+    // SAFETY: idem.
+    unsafe { SHRegGetValueA(k, sub, name, 0xffff, kind, out, cap) }
 }

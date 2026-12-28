@@ -14,3 +14,4 @@ doc = false
 
 [dependencies]
 apoio = { path = "../apoio" }
+registro = { path = "../../crates/registro" }

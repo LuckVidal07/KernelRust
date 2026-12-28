@@ -80,6 +80,7 @@ const TESTS: &[Test] = &[
     ("janelas: mensagens, desenho e controles", || run_program("janela.exe teste") == Some(0)),
     ("janela obedece ao mouse e ao teclado", window),
     ("menus, listas, fontes e texto em várias linhas", || run_program("controles.exe teste") == Some(0)),
+    ("registro do Windows, também entre processos", || run_program("registro.exe teste") == Some(0)),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];

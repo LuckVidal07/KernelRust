@@ -50,10 +50,8 @@ unsafe impl core::alloc::GlobalAlloc for Heap {
 #[global_allocator]
 static HEAP: Heap = Heap;
 
-const FILE_NOT_FOUND: u32 = 2;
 const ACCESS_DENIED: u32 = 5;
 const NOT_SUPPORTED: u32 = 50;
-const NO_MORE_ITEMS: u32 = 259;
 
 fn fail(code: u32) -> i32 {
     // SAFETY: chamada simples.
@@ -71,6 +69,7 @@ macro_rules! constant {
 }
 
 mod devices;
+mod registry;
 mod sddl;
 
 // ---- bytes aleatórios ----
@@ -128,56 +127,6 @@ constant! {
     CryptCreateHash(usize, u32, usize, u32, usize) -> i32 = fail(NOT_SUPPORTED);
     BCryptOpenAlgorithmProvider(usize, usize, usize, u32) -> u32 = STATUS_NOT_SUPPORTED;
     BCryptCloseAlgorithmProvider(usize, u32) -> u32 = 0;
-}
-
-// ---- registro ----
-
-// O registro existe, mas está vazio e não aceita gravação.
-constant! {
-    RegCloseKey(usize) -> u32 = 0;
-    RegOpenKeyTransactedW(usize, usize, u32, u32, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegConnectRegistryW(usize, usize, usize) -> u32 = NOT_SUPPORTED;
-    RegQueryValueExW(usize, usize, usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegQueryValueExA(usize, usize, usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegGetValueW(usize, usize, usize, u32, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegGetValueA(usize, usize, usize, u32, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegQueryInfoKeyW(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegEnumKeyExW(usize, u32, usize, usize, usize, usize, usize, usize) -> u32 = NO_MORE_ITEMS;
-    RegEnumKeyW(usize, u32, usize, u32) -> u32 = NO_MORE_ITEMS;
-    RegEnumValueW(usize, u32, usize, usize, usize, usize, usize, usize) -> u32 = NO_MORE_ITEMS;
-    RegCreateKeyExW(usize, usize, u32, usize, u32, u32, usize, usize, usize) -> u32 = ACCESS_DENIED;
-    RegCreateKeyW(usize, usize, usize) -> u32 = ACCESS_DENIED;
-    RegCreateKeyTransactedW(usize, usize, u32, usize, u32, u32, usize, usize, usize, usize, usize) -> u32 = ACCESS_DENIED;
-    RegSetValueExW(usize, usize, u32, u32, usize, u32) -> u32 = ACCESS_DENIED;
-    RegDeleteKeyW(usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegDeleteKeyExW(usize, usize, u32, u32) -> u32 = FILE_NOT_FOUND;
-    RegDeleteTreeW(usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegDeleteValueW(usize, usize) -> u32 = FILE_NOT_FOUND;
-    RegFlushKey(usize) -> u32 = 0;
-    RegQueryValueW(usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegOpenKeyExW(_: usize, _: *const u16, _: u32, _: u32, out: *mut usize) -> u32 {
-    // SAFETY: contrato da função.
-    unsafe { out.write(0) };
-    FILE_NOT_FOUND
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegOpenKeyExA(_: usize, _: *const u8, _: u32, _: u32, out: *mut usize) -> u32 {
-    // SAFETY: idem.
-    unsafe { out.write(0) };
-    FILE_NOT_FOUND
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegOpenKeyW(key: usize, name: *const u16, out: *mut usize) -> u32 {
-    // SAFETY: idem.
-    unsafe { RegOpenKeyExW(key, name, 0, 0, out) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegOpenKeyA(key: usize, name: *const u8, out: *mut usize) -> u32 {
-    // SAFETY: idem.
-    unsafe { RegOpenKeyExA(key, name, 0, 0, out) }
 }
 
 /// Adivinha se um arquivo está em UTF-16: pela marca do começo, ou por ter metade dos bytes

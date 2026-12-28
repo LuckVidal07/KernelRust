@@ -130,7 +130,8 @@ fn system_name(file: &[u8]) -> Option<Name> {
         || own_cxx.iter().any(|n| same(n, file))
     {
         b"msvcrt.dll"
-    } else if starts(b"api-ms-win-security-") || starts(b"api-ms-win-core-com-") {
+    } else if starts(b"api-ms-win-security-") || starts(b"api-ms-win-core-registry") || starts(b"api-ms-win-core-com-")
+    {
         b"outras.dll"
     } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") || same(b"shlwapi.dll", file) {
         b"kernel32.dll"
