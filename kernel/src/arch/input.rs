@@ -14,7 +14,7 @@ const LIMIT: usize = 256;
 /// Texto para o console.
 static QUEUE: Lock<VecDeque<char>> = Lock::new(VecDeque::new());
 /// O que aconteceu, para as janelas.
-static EVENTS: Lock<VecDeque<Event>> = Lock::new(VecDeque::new());
+static EVENTS: Lock<Events> = Lock::new(Events { queue: VecDeque::new(), buttons: 0, moving: false });
 static KEYBOARD: Lock<Keyboard> = Lock::new(Keyboard::new(Layout::American));
 
 /// Ligado, as teclas vão só para a fila de eventos, e Ctrl+C é uma tecla como as outras.
@@ -41,9 +41,18 @@ pub enum Event {
     },
 }
 
+struct Events {
+    queue: VecDeque<Event>,
+    /// Estado dos botões no último evento do mouse.
+    buttons: u8,
+    /// Esse evento foi só movimento, sem mudar botões.
+    moving: bool,
+}
+
 const CTRL_C: char = '\u{3}';
 
-fn text(c: char) {
+/// Entrega um caractere ao console.
+pub fn text(c: char) {
     if c == CTRL_C {
         crate::process::interrupt_all();
         return;
@@ -55,7 +64,19 @@ fn text(c: char) {
 }
 
 fn event(e: Event) {
-    let mut q = EVENTS.lock();
+    let mut events = EVENTS.lock();
+    let Events { queue: q, buttons: last, moving } = &mut *events;
+    if let Event::Mouse { dx, dy, wheel, buttons } = e {
+        let same = core::mem::replace(last, buttons) == buttons;
+        // Movimentos seguidos viram um só. Um clique não: ele vale no ponto em que aconteceu.
+        if core::mem::replace(moving, same)
+            && same
+            && let Some(Event::Mouse { dx: x, dy: y, wheel: w, .. }) = q.back_mut()
+        {
+            (*x, *y, *w) = (x.saturating_add(dx), y.saturating_add(dy), w.saturating_add(wheel));
+            return;
+        }
+    }
     // Quem não consome não prende os eventos novos: saem os mais antigos.
     if q.len() == LIMIT {
         q.pop_front();
@@ -82,9 +103,12 @@ pub fn mouse(dx: i32, dy: i32, wheel: i32, buttons: u8) {
 }
 
 /// Próximo evento, para o sistema de janelas.
-#[expect(dead_code, reason = "ainda não há janelas")]
 pub fn next_event() -> Option<Event> {
-    EVENTS.lock().pop_front()
+    EVENTS.lock().queue.pop_front()
+}
+
+pub fn has_events() -> bool {
+    !EVENTS.lock().queue.is_empty()
 }
 
 pub fn layout() -> Layout {
@@ -98,7 +122,7 @@ pub fn set_layout(layout: Layout) {
 pub fn init() {
     // Reserva já, para que os tratadores de interrupção nunca aloquem.
     QUEUE.lock().reserve(LIMIT);
-    EVENTS.lock().reserve(LIMIT);
+    EVENTS.lock().queue.reserve(LIMIT);
     start_ps2();
     serial::enable_input();
 }
@@ -176,6 +200,7 @@ pub fn poll_ps2() {
     for _ in 0..16 {
         let Some((b, from_mouse)) = ps2_byte() else { return };
         if from_mouse {
+            super::mouse::receive(b);
             continue;
         }
         let found = PS2.lock().decode(b);

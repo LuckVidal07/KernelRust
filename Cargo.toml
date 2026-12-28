@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "crates/fs", "crates/sandbox", "crates/cmd", "crates/venus", "crates/usb", "crates/acpi", "crates/net", "loader", "kernel", "programas", "programas/dinamicos", "windows/apoio", "windows/ntdll", "windows/kernel32", "windows/msvcrt", "windows/outras", "windows/ws2_32", "windows/vulkan", "windows/programas", "xtask"]
+members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "crates/fs", "crates/sandbox", "crates/cmd", "crates/venus", "crates/registro", "crates/desktop", "crates/usb", "crates/acpi", "crates/net", "crates/som", "crates/ondas", "loader", "kernel", "programas", "programas/dinamicos", "windows/apoio", "windows/ntdll", "windows/kernel32", "windows/msvcrt", "windows/outras", "windows/ws2_32", "windows/vulkan", "windows/janelas", "windows/programas", "xtask"]
 # Só o que roda no computador de desenvolvimento entra no `cargo test`/`cargo build` padrão.
-default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "crates/fs", "crates/sandbox", "crates/cmd", "crates/venus", "crates/usb", "crates/acpi", "crates/net", "xtask"]
+default-members = ["crates/base", "crates/abi", "crates/linux", "crates/nt", "crates/ntabi", "crates/fs", "crates/sandbox", "crates/cmd", "crates/venus", "crates/registro", "crates/desktop", "crates/usb", "crates/acpi", "crates/net", "crates/som", "crates/ondas", "xtask"]
 
 [workspace.package]
 version = "0.15.0"
@@ -23,3 +23,9 @@ panic = "abort"
 # Os testes do sistema de arquivos varrem discos inteiros.
 [profile.dev.package.fs]
 opt-level = 2
+
+# Um dos pacotes que o xtask abre tem mais de 1 GB.
+[profile.dev.package.ruzstd]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

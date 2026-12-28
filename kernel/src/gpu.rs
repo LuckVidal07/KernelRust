@@ -67,7 +67,7 @@ const _: () = assert!(MAX_SUBMIT / (PAGE as usize) < CLIENT_PIECES);
 /// Parte da memória do hospedeiro que o kernel usa.
 const MAX_WINDOW: u64 = 1 << 30;
 /// Áreas de cada cliente. Juntas, podem ocupar até metade da janela.
-const MAX_BLOBS: usize = 128;
+const MAX_BLOBS: usize = 1024;
 /// Prazo de um comando, em tiques.
 const PATIENCE: u64 = 20 * timer::HZ;
 

@@ -1,11 +1,15 @@
-//! Usa a placa de vídeo só pela interface normal do Vulkan, como um jogo.
+//! Usa a placa de vídeo só pela interface normal do Vulkan, como um jogo. Com `janela`, abre
+//! uma e desenha nela até ser fechada.
 #![no_std]
 #![no_main]
 extern crate alloc;
 
 use alloc::vec::Vec;
-use ash::vk;
+use ash::{khr, vk};
 use programas_windows::*;
+
+#[path = "../janela_vulkan.rs"]
+mod janela;
 
 type Res<T = ()> = Result<T, vk::Result>;
 
@@ -38,6 +42,8 @@ fn vulkan() -> Option<ash::Entry> {
 
 struct Placa {
     instancia: ash::Instance,
+    fisica: vk::PhysicalDevice,
+    familia: u32,
     d: ash::Device,
     fila: vk::Queue,
     memorias: vk::PhysicalDeviceMemoryProperties,
@@ -53,11 +59,17 @@ struct Buffer {
 }
 
 impl Placa {
-    fn abrir(vulkan: &ash::Entry) -> Res<Self> {
+    /// Com `janela`, também com o que é preciso para desenhar em uma.
+    fn abrir(vulkan: &ash::Entry, janela: bool) -> Res<Self> {
         // SAFETY: estruturas válidas pela duração de cada chamada, aqui e nas demais funções.
         unsafe {
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-            let instancia = vulkan.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+            let nomes = [khr::surface::NAME.as_ptr(), khr::win32_surface::NAME.as_ptr()];
+            let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+            if janela {
+                info = info.enabled_extension_names(&nomes);
+            }
+            let instancia = vulkan.create_instance(&info, None)?;
             let fisica = instancia.enumerate_physical_devices()?[0];
             let p = instancia.get_physical_device_properties(fisica);
             let nome = p.device_name_as_c_str().map_or("?", |n| n.to_str().unwrap_or("?"));
@@ -76,7 +88,11 @@ impl Placa {
             let filas = [vk::DeviceQueueCreateInfo::default().queue_family_index(familia).queue_priorities(&[1.0])];
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-            let info = vk::DeviceCreateInfo::default().queue_create_infos(&filas);
+            let nomes = [khr::swapchain::NAME.as_ptr()];
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&filas);
+            if janela {
+                info = info.enabled_extension_names(&nomes);
+            }
             let d = instancia.create_device(fisica, &info.push_next(&mut v12).push_next(&mut v13), None)?;
             let info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(familia)
@@ -89,7 +105,9 @@ impl Placa {
                 c: d.allocate_command_buffers(&info)?[0],
                 pronto: d.create_fence(&vk::FenceCreateInfo::default(), None)?,
                 grupo,
+                familia,
                 d,
+                fisica,
                 instancia,
             })
         }
@@ -170,29 +188,57 @@ const COR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
-fn desenhar(p: &Placa) -> Res<bool> {
-    const LADO: u32 = 256;
+/// Muda a organização de uma imagem, depois de tudo o que já foi pedido.
+fn mudar(d: &ash::Device, c: vk::CommandBuffer, imagem: vk::Image, antes: vk::ImageLayout, depois: vk::ImageLayout) {
+    let tudo = vk::PipelineStageFlags::ALL_COMMANDS;
+    let b = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        .old_layout(antes)
+        .new_layout(depois)
+        .image(imagem)
+        .subresource_range(COR);
+    // SAFETY: ver `Placa::abrir`.
+    unsafe { d.cmd_pipeline_barrier(c, tudo, tudo, vk::DependencyFlags::empty(), &[], &[], &[b]) };
+}
+
+/// Grava o desenho do triângulo, girado por `angulo`.
+fn pintar(
+    d: &ash::Device,
+    c: vk::CommandBuffer,
+    (imagem, vista): (vk::Image, vk::ImageView),
+    (formato, desenho): (vk::PipelineLayout, vk::Pipeline),
+    tamanho: vk::Extent2D,
+    angulo: f32,
+) {
+    // SAFETY: ver `Placa::abrir`.
+    unsafe {
+        let desenhando = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        mudar(d, c, imagem, vk::ImageLayout::UNDEFINED, desenhando);
+        let area = vk::Rect2D::default().extent(tamanho);
+        let alvo = [vk::RenderingAttachmentInfo::default()
+            .image_view(vista)
+            .image_layout(desenhando)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&alvo);
+        d.cmd_begin_rendering(c, &info);
+        d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, desenho);
+        let (width, height) = (tamanho.width as f32, tamanho.height as f32);
+        d.cmd_set_viewport(c, 0, &[vk::Viewport { width, height, max_depth: 1.0, ..Default::default() }]);
+        d.cmd_set_scissor(c, 0, &[area]);
+        let giro: Vec<u8> = [angulo, height / width].iter().flat_map(|v| v.to_le_bytes()).collect();
+        d.cmd_push_constants(c, formato, vk::ShaderStageFlags::VERTEX, 0, &giro);
+        d.cmd_draw(c, 3, 1, 0, 0);
+        d.cmd_end_rendering(c);
+    }
+}
+
+/// Tudo o que define como o triângulo é desenhado.
+fn triangulo(p: &Placa) -> Res<(vk::PipelineLayout, vk::Pipeline)> {
     let d = &p.d;
     // SAFETY: ver `Placa::abrir`.
     unsafe {
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(FORMATO)
-            .extent(vk::Extent3D { width: LADO, height: LADO, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
-        let imagem = d.create_image(&info, None)?;
-        let memoria = p.reservar(d.get_image_memory_requirements(imagem), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        d.bind_image_memory(imagem, memoria, 0)?;
-        let info = vk::ImageViewCreateInfo::default()
-            .image(imagem)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(FORMATO)
-            .subresource_range(COR);
-        let vista = d.create_image_view(&info, None)?;
-
         let (vertices, cores) = (p.sombreador(VERTICES)?, p.sombreador(CORES)?);
         let constantes = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(8)];
         let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&constantes);
@@ -227,44 +273,41 @@ fn desenhar(p: &Placa) -> Res<bool> {
             .layout(formato)
             .push_next(&mut sem_passo);
         let desenho = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+        [vertices, cores].iter().for_each(|&s| d.destroy_shader_module(s, None));
+        Ok((formato, desenho))
+    }
+}
+
+fn desenhar(p: &Placa) -> Res<bool> {
+    const LADO: u32 = 256;
+    let d = &p.d;
+    // SAFETY: ver `Placa::abrir`.
+    unsafe {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(FORMATO)
+            .extent(vk::Extent3D { width: LADO, height: LADO, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        let imagem = d.create_image(&info, None)?;
+        let memoria = p.reservar(d.get_image_memory_requirements(imagem), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        d.bind_image_memory(imagem, memoria, 0)?;
+        let info = vk::ImageViewCreateInfo::default()
+            .image(imagem)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(FORMATO)
+            .subresource_range(COR);
+        let vista = d.create_image_view(&info, None)?;
+
+        let (formato, desenho) = triangulo(p)?;
         let copia = p.buffer((LADO * LADO) as usize, vk::BufferUsageFlags::TRANSFER_DST)?;
 
         p.executar(|d, c| {
-            let tudo = vk::PipelineStageFlags::ALL_COMMANDS;
-            let mudar = |antes, depois| {
-                let b = vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                    .old_layout(antes)
-                    .new_layout(depois)
-                    .image(imagem)
-                    .subresource_range(COR);
-                d.cmd_pipeline_barrier(c, tudo, tudo, vk::DependencyFlags::empty(), &[], &[], &[b]);
-            };
-            let desenhando = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-            mudar(vk::ImageLayout::UNDEFINED, desenhando);
-            let area = vk::Rect2D::default().extent(vk::Extent2D { width: LADO, height: LADO });
-            let alvo = [vk::RenderingAttachmentInfo::default()
-                .image_view(vista)
-                .image_layout(desenhando)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&alvo);
-            d.cmd_begin_rendering(c, &info);
-            d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, desenho);
-            let lado = LADO as f32;
-            d.cmd_set_viewport(
-                c,
-                0,
-                &[vk::Viewport { width: lado, height: lado, max_depth: 1.0, ..Default::default() }],
-            );
-            d.cmd_set_scissor(c, 0, &[area]);
-            let giro: Vec<u8> = [0.0f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-            d.cmd_push_constants(c, formato, vk::ShaderStageFlags::VERTEX, 0, &giro);
-            d.cmd_draw(c, 3, 1, 0, 0);
-            d.cmd_end_rendering(c);
+            pintar(d, c, (imagem, vista), (formato, desenho), vk::Extent2D { width: LADO, height: LADO }, 0.0);
             let copiando = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-            mudar(desenhando, copiando);
+            mudar(d, c, imagem, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, copiando);
             let regiao = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
                     aspect_mask: COR.aspect_mask,
@@ -279,7 +322,6 @@ fn desenhar(p: &Placa) -> Res<bool> {
         p.soltar(copia);
         d.destroy_pipeline(desenho, None);
         d.destroy_pipeline_layout(formato, None);
-        [vertices, cores].iter().for_each(|&s| d.destroy_shader_module(s, None));
         d.destroy_image_view(vista, None);
         d.destroy_image(imagem, None);
         d.free_memory(memoria, None);
@@ -402,7 +444,7 @@ fn esperar(p: &Placa) -> Res<bool> {
 fn testar(vulkan: &ash::Entry) -> Res<bool> {
     // Duas vezes: a segunda precisa encontrar tudo como a primeira.
     for _ in 0..2 {
-        let p = Placa::abrir(vulkan)?;
+        let p = Placa::abrir(vulkan, false)?;
         // Outra instância do mesmo programa divide a conversa com o hospedeiro.
         // SAFETY: ver `Placa::abrir`.
         let outra = unsafe { vulkan.create_instance(&vk::InstanceCreateInfo::default(), None)? };
@@ -424,6 +466,13 @@ extern "system" fn mainCRTStartup() -> u32 {
         println!("         vulkan-1.dll não encontrada");
         return 1;
     };
+    if "janela".encode_utf16().eq(a.iter().copied()) {
+        let r = janela::mostrar(&vulkan);
+        if let Err(e) = r {
+            println!("triangulo.exe: {e:?}. Este programa precisa de Vulkan e da permissão de vídeo.");
+        }
+        return u32::from(r.is_err());
+    }
     let r = testar(&vulkan);
     // Sem permissão, o programa vê um computador sem Vulkan.
     let esperado = if "negado".encode_utf16().eq(a.iter().copied()) {

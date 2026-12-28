@@ -1,12 +1,13 @@
 //! Console interativo mínimo.
 
 use crate::arch::timer;
+use crate::area::Wish;
 use crate::device;
 use crate::disk::{self, Shared};
 use crate::gpu::{self, Error};
 use crate::process;
 use crate::sandbox::{is_tool, rules, save};
-use crate::{console, mm, print, println, selftest, tty, vulkan};
+use crate::{area, console, mm, print, println, selftest, tty, vulkan, windows};
 use ::sandbox::{Access, app_of, inside, private_name};
 use abi::{LaunchError, Life};
 use alloc::format;
@@ -18,6 +19,7 @@ use fs::{Files, FsError, OpenOptions};
 pub fn run() -> ! {
     println!("Digite \"ajuda\" para ver os comandos.");
     let mut cwd = String::from("/");
+    area::set(true);
     loop {
         console::set_color(console::ACCENT);
         match cwd.as_str() {
@@ -25,8 +27,11 @@ pub fn run() -> ! {
             dir => print!("fusao {dir}> "),
         }
         console::set_color(console::TEXT);
-        let line = tty::read_line(process::idle);
-        execute(line.trim(), &mut cwd);
+        match tty::read_line(process::idle) {
+            (line, None) => execute(line.trim(), &mut cwd),
+            // A pasta é só deste comando.
+            (line, Some(folder)) => launch(&line, &folder),
+        }
         // Tudo já foi escrito; isto só garante que o disco não guardou nada na memória.
         let _ = Shared.sync();
     }
@@ -83,6 +88,7 @@ fn execute(line: &str, cwd: &mut String) {
             println!("rede       mostra a placa e o endereço de rede");
             println!("ping       confere se um computador responde: ping example.com");
             println!("teclado    mostra ou troca a disposição: teclado internacional, americano ou abnt2");
+            println!("volume     mostra ou muda o volume: volume 50, ou volume mudo");
             println!("registro   grava o diagnóstico em /sistema/registro.txt");
             println!("limpar     limpa a tela");
             println!("reiniciar  reinicia o computador");
@@ -127,8 +133,16 @@ fn execute(line: &str, cwd: &mut String) {
                 println!("{:10} {state}", s.name());
             }
         }
+        "vulkan" if windows::any() => {
+            println!("vulkan: feche as janelas antes; este desenho ocupa a tela inteira");
+        }
         "vulkan" => {
-            if let Err(e) = show_vulkan() {
+            let bar = area::set(false);
+            // Devolve a tela ao console, de onde o desenho a toma.
+            windows::update();
+            let result = show_vulkan();
+            area::set(bar);
+            if let Err(e) = result {
                 println!("vulkan: {}", explain_gpu(e));
             }
         }
@@ -297,6 +311,23 @@ fn known(app: &str) -> Result<(), String> {
         return Err(format!("{app} faz parte do console e já acessa tudo"));
     }
     Ok(())
+}
+
+/// Grava uma permissão que quem usa concedeu em uma pergunta.
+pub fn grant(app: &str, wish: &Wish) -> Result<(), String> {
+    match wish {
+        Wish::Path(access, path) => allow(app, *access, path),
+        Wish::Video | Wish::Network => {
+            known(app)?;
+            let mut rules = rules();
+            if *wish == Wish::Video {
+                rules.allow_video(app)
+            } else {
+                rules.allow_network(app)
+            };
+            save(&rules).map_err(|e| String::from(explain(e)))
+        }
+    }
 }
 
 fn allow(app: &str, access: Access, path: &str) -> Result<(), String> {
@@ -472,7 +503,7 @@ fn launch(line: &str, cwd: &str) {
     }
 }
 
-fn describe(e: &LaunchError) -> String {
+pub fn describe(e: &LaunchError) -> String {
     use abi::LoadError::*;
     String::from(match e {
         LaunchError::NotFound => "comando ou programa desconhecido",
@@ -482,13 +513,12 @@ fn describe(e: &LaunchError) -> String {
         LaunchError::NoMemory | LaunchError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
         LaunchError::Load(Unsupported) => "só há suporte a programas de 64 bits",
         LaunchError::Load(MissingLoader(path)) => return format!("falta o carregador de bibliotecas {path}"),
-        LaunchError::Load(Graphical) => "programa com janelas, ainda sem suporte",
         LaunchError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
         LaunchError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
     })
 }
 
-fn meaning(code: i32) -> &'static str {
+pub fn meaning(code: i32) -> &'static str {
     match code as u32 {
         0xc000_0005 => " (acesso inválido à memória)",
         0xc000_001d => " (instrução inválida)",

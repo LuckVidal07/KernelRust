@@ -6,7 +6,7 @@ use crate::device::{Device, Queue};
 use crate::{QueryPerformanceCounter, QueryPerformanceFrequency, SwitchToThread, result};
 use venus::table;
 
-fn now_ns() -> u64 {
+pub fn now_ns() -> u64 {
     let (mut count, mut frequency) = (0, 0);
     // SAFETY: as duas só gravam no endereço dado.
     unsafe {

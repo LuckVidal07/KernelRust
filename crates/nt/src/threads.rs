@@ -2,7 +2,7 @@
 
 use crate::handles::Item;
 use crate::syscall::{Args, NtProcess, Res, code, read_u64, system_time};
-use crate::world::{ALWAYS, KEYBOARD, Object, Wait, Waiter};
+use crate::world::{ALWAYS, EVENTS, KEYBOARD, Object, Wait, Waiter};
 use abi::{Memory, Outcome, Prot, Services, Start};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -55,6 +55,11 @@ pub fn deadline(at: u64, sys: &mut dyn Services) -> Result<Option<u64>, u32> {
         t if t < 0 => Some(sys.after(t.unsigned_abs().saturating_mul(100))),
         t => Some(sys.uptime_ns().saturating_add((t as u64).saturating_sub(system_time(sys)).saturating_mul(100))),
     })
+}
+
+/// Há algo no teclado do console e na fila de eventos, para quem espera por eles?
+fn given(ids: &[u32], sys: &mut dyn Services) -> (bool, bool) {
+    (ids.contains(&KEYBOARD) && sys.console_ready(), ids.contains(&EVENTS) && sys.windows().pending())
 }
 
 /// Um bit para cada núcleo do processador.
@@ -234,7 +239,7 @@ impl NtProcess {
                 let (ids, all) = (core::mem::take(ids), *all);
                 outside = s.outside(&ids);
                 due = s.tick(&ids, now);
-                s.waiters[i].result = s.satisfy(me, &ids, all, input && sys.console_ready());
+                s.waiters[i].result = s.satisfy(me, &ids, all, given(&ids, sys));
                 s.waiters[i].wait = Wait::Objects { ids, all };
             }
             let w = &s.waiters[i];
@@ -265,10 +270,10 @@ impl NtProcess {
         alertable: bool,
         sys: &mut dyn Services,
     ) -> Result<Outcome, u32> {
-        let keyboard = ids.contains(&KEYBOARD) && sys.console_ready();
+        let given = given(&ids, sys);
         let ready = self.world.with(|w| {
             w.tick(&ids, sys.uptime_ns());
-            w.satisfy(sys.thread(), &ids, all, keyboard)
+            w.satisfy(sys.thread(), &ids, all, given)
         });
         if let Some(r) = ready {
             return Ok(Outcome::Return(r.into()));
@@ -279,6 +284,9 @@ impl NtProcess {
     /// O que esperar por um handle qualquer. Um arquivo está pronto, a não ser que tenha uma
     /// operação em andamento; o console, quando há uma linha.
     fn awaited(&self, h: u64, sys: &dyn Services) -> Result<u32, u32> {
+        if h == ntabi::window::EVENTS {
+            return Ok(EVENTS);
+        }
         let file = self.table.with(|t| match t.get(h).map(|s| &s.item) {
             Ok(Item::File(o)) => Some(o.is_console() && o.read),
             _ => None,

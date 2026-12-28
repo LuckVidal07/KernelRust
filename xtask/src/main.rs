@@ -2,6 +2,7 @@
 //! `rodar` ou `testar`, a máquina virtual oferece Vulkan (só em Linux).
 
 mod bibliotecas;
+mod gravacao;
 
 use std::env;
 use std::error::Error;
@@ -21,7 +22,9 @@ const HEADS: u64 = 16;
 const TRACK: u64 = 63;
 /// Cerca de 128 MiB, em cilindros inteiros: parte dos programas calcula o tamanho
 /// de um VHD pela geometria e cortaria o fim de um disco com outro tamanho.
-const DISK_SIZE: u64 = 260 * HEADS * TRACK * SECTOR;
+/// Com programas adicionais grandes, cresce o que for preciso.
+const DISK_SIZE: u64 = 260 * CYLINDER;
+const CYLINDER: u64 = HEADS * TRACK * SECTOR;
 /// Partição de boot. O resto do disco é a partição de dados.
 const BOOT_SIZE: u64 = 40 << 20;
 const UEFI: &str = "x86_64-unknown-uefi";
@@ -29,13 +32,14 @@ const BARE: &str = "x86_64-unknown-none";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const WINDOWS: &str = "x86_64-pc-windows-msvc";
 /// Pacote e nome da DLL. O nome da do Vulkan tem um hífen, que o Rust não aceita.
-const DLLS: [(&str, &str); 6] = [
+const DLLS: [(&str, &str); 7] = [
     ("ntdll", "ntdll"),
     ("kernel32", "kernel32"),
     ("msvcrt", "msvcrt"),
     ("outras", "outras"),
     ("ws2_32", "ws2_32"),
     ("vulkan", "vulkan-1"),
+    ("janelas", "janelas"),
 ];
 const TEST_TIMEOUT: Duration = Duration::from_secs(180);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
@@ -49,7 +53,7 @@ const VULKAN: &[&str] = &[
     "-vga",
     "none",
     "-device",
-    "virtio-vga-gl,hostmem=256M,blob=true,venus=true",
+    "virtio-vga-gl,hostmem=1G,blob=true,venus=true",
     "-display",
     "sdl,gl=on",
     "-object",
@@ -57,6 +61,9 @@ const VULKAN: &[&str] = &[
     "-machine",
     "memory-backend=ram",
 ];
+
+/// Uma placa de som como a das placas-mãe. O que ela toca vai para um arquivo.
+const SOUND: [&str; 6] = ["-display", "none", "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=som"];
 
 /// Nome, processador, MiB de memória, núcleos, onde está o disco, opções do QEMU e do kernel.
 type Config = (&'static str, &'static str, &'static str, &'static str, Bus, &'static [&'static str], &'static str);
@@ -71,7 +78,7 @@ fn main() -> Res<()> {
         ["rodar", "vulkan"] => run(VULKAN),
         ["testar"] => test(&[
             ("basica", "qemu64", "128", "1", Bus::Sata, &["-display", "none"], ""),
-            ("completa", "max", "512", "4", Bus::Sata, &["-display", "none"], ""),
+            ("completa", "max", "512", "4", Bus::Sata, &SOUND, "exigir-som"),
             ("6gib", "max", "6144", "2", Bus::Nvme, &["-display", "none"], ""),
             (
                 "placa",
@@ -93,13 +100,33 @@ fn main() -> Res<()> {
 struct Contents {
     boot: Vec<(String, Vec<u8>)>,
     data: Vec<(String, Vec<u8>)>,
+    /// Bytes dos programas adicionais que estão em `data`.
+    extra: u64,
+}
+
+/// Todos os arquivos de uma pasta, com os caminhos que terão no disco.
+fn tree(from: &Path, to: &str, out: &mut Vec<(String, Vec<u8>)>) -> Res<()> {
+    for f in files::read_dir(from)? {
+        let f = f?;
+        let to = format!("{to}/{}", f.file_name().to_string_lossy());
+        if f.file_type()?.is_dir() {
+            tree(&f.path(), &to, out)?;
+        } else {
+            out.push((to, files::read(f.path())?));
+        }
+    }
+    Ok(())
 }
 
 /// Compila tudo e reúne os arquivos do disco.
 fn build() -> Res<Contents> {
     // Sem elas o sistema funciona, mas só com programas Linux estáticos.
-    let libraries = bibliotecas::files().unwrap_or_else(|e| {
+    let mut libraries = bibliotecas::files().unwrap_or_else(|e| {
         println!("AVISO: o disco vai sem as bibliotecas do Linux, e programas dinâmicos não vão abrir: {e}");
+        vec![]
+    });
+    let wine = bibliotecas::wine().unwrap_or_else(|e| {
+        println!("AVISO: o disco vai sem as bibliotecas do Wine: muitos programas de janela e os de DirectX 12 não vão abrir: {e}");
         vec![]
     });
     for (package, target) in [("loader", UEFI), ("kernel", BARE), ("programas", LINUX)] {
@@ -165,15 +192,24 @@ fn build() -> Res<Contents> {
     if !libraries.is_empty() {
         files.push(("fusao/programas/dinamico".into(), files::read(dynamic)?));
     }
-    // Programas adicionais, à escolha de quem compila.
+    // Programas adicionais, à escolha de quem compila: os arquivos soltos entram junto dos do
+    // sistema, e cada pasta vai para a raiz do disco de dados.
+    let mut folders = vec![];
     if let Ok(extra) = files::read_dir("extras") {
         for f in extra {
             let f = f?;
+            if f.file_type()?.is_dir() {
+                tree(&f.path(), &format!("/{}", f.file_name().to_string_lossy()), &mut folders)?;
+                continue;
+            }
             files.push((format!("fusao/programas/{}", f.file_name().to_string_lossy()), files::read(f.path())?));
         }
     }
     files.sort();
-    Ok(Contents { boot: files, data: libraries })
+    libraries.extend(wine);
+    let extra = folders.iter().map(|f| (f.1.len() as u64).next_multiple_of(4096)).sum();
+    libraries.extend(folders);
+    Ok(Contents { boot: files, data: libraries, extra })
 }
 
 fn image() -> Res<()> {
@@ -341,8 +377,9 @@ const TABLE_COPY: usize = 33 * SECTOR as usize;
 /// Disco GPT com a partição de boot (sistema EFI) e a de dados.
 fn write_disk(path: &Path, contents: &Contents, cmdline: &str) -> Res<()> {
     let mut disk = File::options().read(true).write(true).create(true).truncate(true).open(path)?;
-    disk.set_len(DISK_SIZE)?;
-    let sectors = u32::try_from(DISK_SIZE / SECTOR - 1)?;
+    let size = DISK_SIZE + contents.extra.next_multiple_of(CYLINDER);
+    disk.set_len(size)?;
+    let sectors = u32::try_from(size / SECTOR - 1)?;
     gpt::mbr::ProtectiveMBR::with_lb_size(sectors).overwrite_lba0(&mut disk)?;
 
     let mut table = gpt::GptConfig::new()
@@ -351,7 +388,7 @@ fn write_disk(path: &Path, contents: &Contents, cmdline: &str) -> Res<()> {
         .create_from_device(disk, None)?;
     let id = table.add_partition("Fusao", BOOT_SIZE, gpt::partition_types::EFI, 0, Some(2048))?;
     // Deixa 1 MiB no fim, para a cópia da tabela e o alinhamento.
-    let rest = DISK_SIZE - BOOT_SIZE - (2 << 20);
+    let rest = size - BOOT_SIZE - (2 << 20);
     table.add_partition(fs::PARTITION, rest, gpt::partition_types::BASIC, 0, Some(2048))?;
     let (start, len) = {
         let p = &table.partitions()[&id];
@@ -549,6 +586,10 @@ fn test(configs: &[Config]) -> Res<()> {
         } else {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
         }
+        let recording = PathBuf::from(format!("target/teste-{name}.wav"));
+        if options.contains("exigir-som") {
+            machine.arg("-audiodev").arg(format!("wav,id=som,out.frequency=48000,path={}", recording.display()));
+        }
         let child = machine
             .args(["-cpu", cpu, "-m", mem, "-smp", cores, "-no-reboot"])
             .args(*video)
@@ -557,11 +598,11 @@ fn test(configs: &[Config]) -> Res<()> {
             .arg(format!("file:{}", log.display()))
             .stdin(Stdio::null())
             .spawn()?;
-        running.push((name, log, child, disk, before, foreign, foreign_before));
+        running.push((name, options, log, child, disk, before, foreign, foreign_before));
     }
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut failed = false;
-    for (name, log, mut child, disk, before, foreign, foreign_before) in running {
+    for (name, options, log, mut child, disk, before, foreign, foreign_before) in running {
         let code = loop {
             if let Some(status) = child.try_wait()? {
                 break status.code();
@@ -584,6 +625,13 @@ fn test(configs: &[Config]) -> Res<()> {
         } else {
             Err("autoteste falhou".into())
         };
+        let result = result.and_then(|()| {
+            if options.contains("exigir-som") {
+                gravacao::check(&PathBuf::from(format!("target/teste-{name}.wav")))
+            } else {
+                Ok(())
+            }
+        });
         if result.is_ok() {
             println!("ok      {name}");
         } else {

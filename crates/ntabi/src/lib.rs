@@ -95,10 +95,16 @@ pub enum Call {
     FlushView,
     /// Placa de vídeo: operação de `video` e até três argumentos.
     Video,
+    /// Janelas: operação de `window` e até três argumentos.
+    Window,
+    /// Memória do computador: total e livre, em bytes.
+    Ram,
+    /// Som: operação de `sound` e até três argumentos.
+    Sound,
 }
 
 impl Call {
-    pub const ALL: [Self; 75] = [
+    pub const ALL: [Self; 78] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -174,6 +180,9 @@ impl Call {
         Self::UnmapView,
         Self::FlushView,
         Self::Video,
+        Self::Window,
+        Self::Ram,
+        Self::Sound,
     ];
 }
 
@@ -477,6 +486,98 @@ pub mod video {
     pub const SHARE: u32 = 3;
     /// Endereço devolvido por `SHARE`.
     pub const UNSHARE: u32 = 4;
+}
+
+/// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
+/// valores dos recados ocupam dois, primeiro a metade baixa.
+/// Operações de `Call::Sound`.
+pub mod sound {
+    /// Lugar para quantas amostras, e onde gravar o número da fila (32 bits).
+    pub const OPEN: u32 = 0;
+    pub const CLOSE: u32 = 1;
+    /// Fila (metade baixa) e quantas amostras (metade alta), o endereço delas e onde gravar
+    /// quantas couberam (32 bits). Cada amostra são dois números de 16 bits, a 48 kHz.
+    pub const WRITE: u32 = 2;
+    /// Fila e onde gravar dois números de 64 bits: amostras à espera e já tocadas.
+    pub const STATE: u32 = 3;
+    /// Fila, o que fazer e um valor.
+    pub const CONTROL: u32 = 4;
+
+    pub const PLAY: u64 = 0;
+    pub const PAUSE: u64 = 1;
+    pub const CLEAR: u64 = 2;
+    /// Esquerdo na metade baixa e direito na alta, até 256.
+    pub const VOLUME: u64 = 3;
+
+    /// Maior escrita de uma vez.
+    pub const MAX_WRITE: u32 = 4800;
+}
+
+pub mod window {
+    /// Onde gravar: largura, altura, x, y, botões, teclas de combinação, janela com o teclado e
+    /// altura sem a barra de tarefas.
+    pub const DESK: u32 = 0;
+    /// Pedido (área, opções, estado, endereço e tamanho do título) e onde gravar o número.
+    pub const CREATE: u32 = 1;
+    pub const DESTROY: u32 = 2;
+    /// Janela, o que mudar e quatro valores.
+    pub const CHANGE: u32 = 3;
+    /// Janela e onde gravar: conteúdo, área com moldura, estado e se tem o teclado.
+    pub const INFO: u32 = 4;
+    /// Janela e pedido: área, endereço dos pontos e pontos por linha.
+    pub const PRESENT: u32 = 5;
+    /// Onde gravar o próximo evento: janela, tipo e valores. `NO_MORE_FILES` se não houver.
+    pub const NEXT: u32 = 6;
+    /// Thread e recado: janela, mensagem e dois valores de 64 bits.
+    pub const POST: u32 = 7;
+    /// Abre um programa como o menu do sistema faria: linha e pasta, cada uma com endereço e
+    /// tamanho. Só para as ferramentas do sistema.
+    pub const OPEN: u32 = 8;
+
+    /// Opções de uma janela.
+    pub const FRAME: i32 = 1;
+    pub const RESIZABLE: i32 = 2;
+    pub const ABOVE: i32 = 4;
+    pub const ACTIVATE: i32 = 8;
+    pub const ANYWHERE: i32 = 16;
+    /// Só na criação: nunca recebe o teclado, como os menus.
+    pub const PASSIVE: i32 = 32;
+
+    pub const HIDDEN: i32 = 0;
+    pub const NORMAL: i32 = 1;
+    pub const MINIMIZED: i32 = 2;
+    pub const MAXIMIZED: i32 = 3;
+
+    pub const SET_AREA: i32 = 0;
+    /// Endereço e tamanho.
+    pub const SET_TITLE: i32 = 1;
+    /// Estado e se pede o teclado.
+    pub const SET_SHOW: i32 = 2;
+    pub const SET_ACTIVE: i32 = 3;
+    pub const SET_STYLE: i32 = 4;
+    /// Forma do ponteiro: número de `abi::window::Pointer`.
+    pub const SET_POINTER: i32 = 5;
+    /// Lugar do ponteiro na tela.
+    pub const SET_PLACE: i32 = 6;
+
+    /// Valores em um evento.
+    pub const EVENT: usize = 9;
+    pub const CLOSE: i32 = 1;
+    pub const AREA: i32 = 2;
+    pub const SHOW: i32 = 3;
+    pub const FOCUS: i32 = 4;
+    /// Código, apertada, repetida, caractere e teclas de combinação.
+    pub const KEY: i32 = 5;
+    /// x, y, dx, dy, roda, botões e teclas de combinação.
+    pub const MOUSE: i32 = 6;
+    pub const LEAVE: i32 = 7;
+    /// Mensagem e dois valores de 64 bits.
+    pub const POSTED: i32 = 8;
+
+    pub const MAX_TITLE: usize = 512;
+    pub const MAX_LINE: usize = 2048;
+    /// Em uma espera por objetos: a fila de eventos desta thread.
+    pub const EVENTS: u64 = 0xffff_ffff_ffff_ff00;
 }
 
 /// Tipos de objeto de `Call::OpenNamed`.

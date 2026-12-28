@@ -1,7 +1,7 @@
 //! Dispositivo e filas.
 
 use crate::calls::{Ids, ask, send, with};
-use crate::instance::Object;
+use crate::instance::{LOCAL, Object};
 use crate::result;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -15,7 +15,7 @@ pub struct Queue {
     id: u64,
     pub device: *const Device,
     flags: u32,
-    family: u32,
+    pub family: u32,
     index: u32,
     timeline: u32,
 }
@@ -24,6 +24,7 @@ pub struct Queue {
 #[repr(C)]
 pub struct Device {
     id: u64,
+    pub physical: *const Object,
     /// Cada uma em um lugar fixo, que o programa guarda.
     #[allow(clippy::vec_box)]
     pub queues: Vec<Box<Queue>>,
@@ -36,6 +37,11 @@ pub struct DeviceInfo {
     flags: u32,
     queue_count: u32,
     queues: *const QueueInfo,
+    layer_count: u32,
+    layers: u64,
+    extension_count: u32,
+    extensions: *const *const u8,
+    features: u64,
 }
 
 #[repr(C)]
@@ -67,15 +73,21 @@ pub unsafe extern "system" fn vkCreateDevice(
 ) -> i32 {
     // SAFETY: contrato do Vulkan.
     unsafe {
-        let device = Box::into_raw(Box::new(Device { id: Ids.fresh(), queues: Vec::new() }));
+        let device = Box::into_raw(Box::new(Device { id: Ids.fresh(), physical, queues: Vec::new() }));
         out.write(device);
-        let r = ask(&table::CREATE_DEVICE, &[physical as u64, info as u64, 0, out as u64]) as i32;
+        // O hospedeiro não fica sabendo das extensões feitas aqui.
+        let mut info = info.read();
+        let names = (0..info.extension_count as usize).map(|i| *info.extensions.add(i));
+        let local = |n: &*const u8| LOCAL.iter().any(|(l, _)| l.as_bytes() == apoio::cstr(*n));
+        let names: Vec<*const u8> = names.filter(|n| !local(n)).collect();
+        (info.extension_count, info.extensions) = (names.len() as u32, names.as_ptr());
+        let r = ask(&table::CREATE_DEVICE, &[physical as u64, &raw const info as u64, 0, out as u64]) as i32;
         if r != result::SUCCESS {
             drop(Box::from_raw(device));
             out.write(null_mut());
             return r;
         }
-        let wanted = core::slice::from_raw_parts((*info).queues, (*info).queue_count as usize);
+        let wanted = core::slice::from_raw_parts(info.queues, info.queue_count as usize);
         for q in wanted {
             for index in 0..q.count {
                 if !open_queue(device, q.flags, q.family, index) {

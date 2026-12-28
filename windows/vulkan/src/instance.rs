@@ -43,18 +43,21 @@ impl Extension {
     }
 }
 
-/// Extensões da instância. Todas já fazem parte do Vulkan 1.1.
-const EXTENSIONS: [(&str, u32); 5] = [
+/// Extensões da instância. As que não são de janelas já fazem parte do Vulkan 1.1.
+const EXTENSIONS: [(&str, u32); 8] = [
     ("VK_KHR_device_group_creation", 1),
     ("VK_KHR_external_fence_capabilities", 1),
     ("VK_KHR_external_memory_capabilities", 1),
     ("VK_KHR_external_semaphore_capabilities", 1),
     ("VK_KHR_get_physical_device_properties2", 2),
+    ("VK_KHR_get_surface_capabilities2", 1),
+    ("VK_KHR_surface", 25),
+    ("VK_KHR_win32_surface", 6),
 ];
 
 /// Devolve uma lista como o Vulkan pede: só a quantidade, se `out` for nulo, ou os itens que
 /// couberem.
-unsafe fn give<T: Copy>(items: &[T], count: *mut u32, out: *mut T) -> i32 {
+pub unsafe fn give<T: Copy>(items: &[T], count: *mut u32, out: *mut T) -> i32 {
     // SAFETY: contrato do Vulkan: há lugar para `*count` itens em `out`.
     unsafe {
         if out.is_null() {
@@ -239,7 +242,10 @@ pub unsafe extern "system" fn vkEnumeratePhysicalDeviceGroups(_: u64, count: *mu
     }
 }
 
-/// Só as extensões que o protocolo transporta.
+/// Extensões do dispositivo feitas deste lado.
+pub const LOCAL: [(&str, u32); 2] = [("VK_KHR_swapchain", 70), ("VK_KHR_swapchain_mutable_format", 1)];
+
+/// As extensões que o protocolo transporta e as feitas aqui.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkEnumerateDeviceExtensionProperties(
     physical: u64,
@@ -265,6 +271,7 @@ pub unsafe extern "system" fn vkEnumerateDeviceExtensionProperties(
         }
         all.truncate(n as usize);
         all.retain(|e| table::EXTENSIONS.iter().any(|n| n.as_bytes() == e.name()));
+        all.extend(LOCAL.map(|(n, v)| Extension::named(n, v)));
         give(&all, count, out)
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "janelas"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doc = false
+
+[dependencies]
+apoio = { path = "../apoio" }
+base = { path = "../../crates/base" }
+ntabi = { path = "../../crates/ntabi" }
+spleen-font = { version = "0.2.0", features = ["all"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["opentype-layout", "no-std-float"] }
+ab_glyph_rasterizer = { version = "0.1", default-features = false, features = ["libm"] }
+libm = "0.2"
