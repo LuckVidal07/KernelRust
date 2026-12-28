@@ -669,6 +669,18 @@ pub unsafe extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flag
         r
     }))
 }
+/// A troca de nome é imediata: não há andamento a contar.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn MoveFileWithProgressW(
+    from: *const u16,
+    to: *const u16,
+    _progress: usize,
+    _data: usize,
+    flags: u32,
+) -> i32 {
+    // SAFETY: idem.
+    unsafe { MoveFileExW(from, to, flags) }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32 {
     // SAFETY: idem.
@@ -1136,6 +1148,19 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
                 }
             }
         }))
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetDiskFreeSpaceExA(
+    name: *const u8,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    // SAFETY: contrato da função.
+    unsafe {
+        let wide = (!name.is_null()).then(|| widen(name));
+        GetDiskFreeSpaceExW(wide.as_ref().map_or(null(), |w| w.as_ptr()), available, total, free)
     }
 }
 #[unsafe(no_mangle)]

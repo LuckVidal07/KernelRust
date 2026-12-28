@@ -2,13 +2,15 @@
 
 use crate::io::Locked;
 use crate::section::{Backing, View};
+use crate::sound::{Control, Frame as Sample, Queue, Sound, SoundError};
+use crate::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use crate::{
     Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, Mapping, MemError, Memory, Process, Prot,
-    Services, Start,
+    Services, Shared, Start, Video, VideoError,
 };
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use fs::{FileId, Files, FsError, RamDisk, Volume};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Os arquivos mapeados são de todo o processo: só um teste por vez pode mexer neles.
@@ -119,6 +121,12 @@ pub struct Fake {
     pub launched: Vec<(String, Vec<Vec<u8>>)>,
     pub forked: Vec<Box<dyn Process>>,
     pub notified: u32,
+    /// Permissão de vídeo, e os comandos enviados desde que a placa foi aberta.
+    pub may_use_video: bool,
+    pub video: Option<Vec<Vec<u8>>>,
+    /// O que foi pedido ao sistema de janelas, em texto, e o que `next` ainda vai entregar.
+    pub windows: Vec<String>,
+    pub events: VecDeque<(u32, Event)>,
     pub network: crate::net::Offline,
     pub affinity: u64,
     pub barriers: u32,
@@ -147,6 +155,10 @@ impl Default for Fake {
             launched: vec![],
             forked: vec![],
             notified: 0,
+            may_use_video: false,
+            video: None,
+            windows: vec![],
+            events: VecDeque::new(),
             network: crate::net::Offline,
             affinity: 0xf,
             barriers: 0,
@@ -310,7 +322,107 @@ impl Common for Fake {
     }
 }
 
+impl Video for Fake {
+    fn open(&mut self) -> Result<(), VideoError> {
+        match (self.may_use_video, &self.video) {
+            (false, _) => Err(VideoError::Denied),
+            (_, Some(_)) => Err(VideoError::Invalid),
+            _ => {
+                self.video = Some(vec![]);
+                Ok(())
+            }
+        }
+    }
+    fn close(&mut self) -> Result<(), VideoError> {
+        self.video.take().map(drop).ok_or(VideoError::Invalid)
+    }
+    fn submit(&mut self, commands: Vec<u8>) -> Result<(), VideoError> {
+        self.video.as_mut().ok_or(VideoError::Invalid)?.push(commands);
+        Ok(())
+    }
+    fn share(&mut self, _: u64, size: u64) -> Result<Shared, VideoError> {
+        self.video.as_ref().ok_or(VideoError::Invalid)?;
+        let addr = self.map_anywhere(size.next_multiple_of(PAGE), Prot::RW).map_err(|_| VideoError::NoMemory)?;
+        Ok(Shared { addr, resource: 5 })
+    }
+    fn unshare(&mut self, addr: u64) -> Result<(), VideoError> {
+        self.unmap(addr, PAGE).map_err(|_| VideoError::Invalid)
+    }
+}
+
+/// Só a janela 5 existe.
+impl Windows for Fake {
+    fn desk(&mut self) -> Result<Desk, WindowError> {
+        Ok(Desk { width: 800, height: 600, x: -1, focus: 5, ..Desk::default() })
+    }
+    fn create(&mut self, options: Options) -> Result<u32, WindowError> {
+        self.windows.push(format!("{options:?}"));
+        Ok(5)
+    }
+    fn destroy(&mut self, window: u32) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push("fim".into()))
+    }
+    fn change(&mut self, window: u32, change: Change) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push(format!("{change:?}")))
+    }
+    fn info(&mut self, window: u32) -> Result<Info, WindowError> {
+        let area = Rect::new(1, 2, 3, 4);
+        if window == 5 { Ok(Info { area, ..Info::default() }) } else { Err(WindowError::Invalid) }
+    }
+    fn present(&mut self, window: u32, area: Rect, from: u64, stride: u32) -> Result<(), WindowError> {
+        self.info(window).map(|_| self.windows.push(format!("{area:?} {from:#x} {stride}")))
+    }
+    fn next(&mut self) -> Option<(u32, Event)> {
+        self.events.pop_front()
+    }
+    fn pending(&self) -> bool {
+        !self.events.is_empty()
+    }
+    fn post(&mut self, _: u32, window: u32, event: Event) -> Result<(), WindowError> {
+        self.events.push_back((window, event));
+        Ok(())
+    }
+    fn open(&mut self, line: String, folder: String) -> Result<(), WindowError> {
+        self.windows.push(format!("{line} em {folder}"));
+        Ok(())
+    }
+}
+
+/// Só a fila 3 existe, com lugar para 100 amostras.
+impl Sound for Fake {
+    fn open(&mut self, size: usize) -> Result<u32, SoundError> {
+        self.windows.push(format!("som {size}"));
+        if size == 100 { Ok(3) } else { Err(SoundError::Invalid) }
+    }
+    fn close(&mut self, queue: u32) -> Result<(), SoundError> {
+        self.state(queue).map(drop)
+    }
+    fn write(&mut self, queue: u32, frames: &[Sample]) -> Result<usize, SoundError> {
+        self.state(queue)?;
+        let n = frames.len().min(100);
+        self.windows.push(format!("{:?}", &frames[..n.min(2)]));
+        Ok(n)
+    }
+    fn state(&mut self, queue: u32) -> Result<Queue, SoundError> {
+        if queue == 3 { Ok(Queue { waiting: 7, played: 1 << 40 }) } else { Err(SoundError::Invalid) }
+    }
+    fn control(&mut self, queue: u32, control: Control) -> Result<(), SoundError> {
+        self.state(queue)?;
+        self.windows.push(format!("{control:?}"));
+        Ok(())
+    }
+}
+
 impl Services for Fake {
+    fn sound(&mut self) -> &mut dyn Sound {
+        self
+    }
+    fn video(&mut self) -> &mut dyn Video {
+        self
+    }
+    fn windows(&mut self) -> &mut dyn Windows {
+        self
+    }
     fn memory(&mut self) -> &mut dyn Memory {
         self
     }

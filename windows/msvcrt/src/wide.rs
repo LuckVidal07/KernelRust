@@ -415,6 +415,11 @@ pub extern "C" fn iswctype(c: u16, kind: u16) -> i32 {
 pub extern "C" fn _isctype(c: i32, kind: i32) -> i32 {
     if (0..128).contains(&c) { (class(c as u32) & kind as u16).into() } else { 0 }
 }
+/// Os textos são UTF-8: nenhum byte começa um caractere duplo.
+#[unsafe(no_mangle)]
+pub extern "C" fn _ismbblead(_: u32) -> i32 {
+    0
+}
 static CTYPE: Global<[u16; 257]> = Global::new([0; 257]);
 /// Tabela com as propriedades de -1 a 255.
 #[unsafe(no_mangle)]

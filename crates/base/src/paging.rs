@@ -16,8 +16,11 @@ pub const DIRTY: u64 = 1 << 6;
 const HUGE: u64 = 1 << 7;
 /// Página prometida, mas ainda sem quadro. É um dos bits que o processador ignora.
 const LAZY: u64 = 1 << 9;
+/// O endereço não é de um quadro de RAM: é memória de um dispositivo, que nunca volta ao
+/// alocador. Outro bit que o processador ignora.
+pub const FOREIGN: u64 = 1 << 10;
 /// O quadro é de RAM, mas o dono dele não são estas tabelas, que nunca o devolvem. Outro bit
-/// que o processador ignora; o 10 fica reservado para a memória de dispositivos.
+/// que o processador ignora.
 pub const SHARED: u64 = 1 << 11;
 pub const NO_EXEC: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -166,8 +169,8 @@ impl<P: Phys> Mapper<P> {
         Ok(new)
     }
 
-    /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um. Quem chama deve
-    /// invalidar a TLB.
+    /// Remove uma página de 4 KiB e devolve seu quadro, se já tinha um e ele é de RAM. Quem
+    /// chama deve invalidar a TLB.
     pub fn unmap(&mut self, virt: u64) -> Option<u64> {
         self.clear(virt, false).map(|c| c.frame)
     }
@@ -179,7 +182,7 @@ impl<P: Phys> Mapper<P> {
         let promise = if keep && *e != 0 { *e & (USER | WRITE | NO_EXEC) | LAZY } else { 0 };
         // Um programa em outro núcleo pode estar escrevendo na página neste instante.
         let old = atomic(e).swap(promise, Relaxed);
-        let (shared, dirty) = (old & SHARED != 0, old & DIRTY != 0);
+        let (shared, dirty) = (old & (SHARED | FOREIGN) != 0, old & DIRTY != 0);
         (old & PRESENT != 0).then_some(Cleared { frame: old & ADDR, shared, dirty })
     }
 
@@ -187,7 +190,7 @@ impl<P: Phys> Mapper<P> {
     pub fn protect(&mut self, virt: u64, flags: u64) -> bool {
         let Some(e) = self.leaf(virt).filter(|e| **e != 0) else { return false };
         // Só o processador mexe nela ao mesmo tempo, e só para ligar bits.
-        let new = |e| Some(e & (ADDR | PRESENT | LAZY | SHARED | DIRTY) | flags);
+        let new = |e| Some(e & (ADDR | PRESENT | LAZY | SHARED | FOREIGN | DIRTY) | flags);
         let _ = atomic(e).try_update(Relaxed, Relaxed, new);
         if flags & USER != 0 {
             // Uma área criada sem acesso tem tabelas que também o negam.
@@ -243,7 +246,7 @@ impl<P: Phys> Mapper<P> {
                 continue;
             }
             if level == 0 {
-                if e & SHARED == 0 {
+                if e & (SHARED | FOREIGN) == 0 {
                     free(e & ADDR);
                 }
             } else {
@@ -367,6 +370,21 @@ mod tests {
         let mut freed = 0;
         m.clear_low_half(&mut |_| freed += 1);
         assert_eq!(freed, 5); // só as tabelas
+    }
+
+    #[test]
+    fn foreign_pages_are_never_freed() {
+        let mut m = mapper(10);
+        for v in [0x1000, 0x2000] {
+            m.map(v, 0x9000_0000 + v, PAGE, USER | WRITE | NO_EXEC | FOREIGN, false).unwrap();
+        }
+        assert!(m.protect(0x1000, USER | NO_EXEC));
+        assert_eq!(m.lookup(0x1000), Some((0x9000_1000, USER | NO_EXEC | PRESENT | FOREIGN)));
+        let gone = Cleared { frame: 0x9000_1000, shared: true, dirty: false };
+        assert_eq!((m.clear(0x1000, false), m.lookup(0x1000)), (Some(gone), None));
+        let mut freed = 0;
+        m.clear_low_half(&mut |_| freed += 1);
+        assert_eq!(freed, 3); // só as tabelas
     }
 
     #[test]

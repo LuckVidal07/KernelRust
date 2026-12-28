@@ -34,6 +34,22 @@ impl Function {
         (id as u16, (id >> 16) as u16)
     }
 
+    /// Posições das capacidades com este número.
+    pub fn capabilities(self, id: u8) -> impl Iterator<Item = u32> {
+        let mut at = if self.read(4) >> 20 & 1 != 0 { self.read(0x34) & 0xfc } else { 0 };
+        // O limite impede que uma lista em círculo prenda o kernel.
+        core::iter::repeat_with(move || {
+            let here = (at >= 0x40).then_some(at)?;
+            let head = self.read(here);
+            at = head >> 8 & 0xfc;
+            Some((here, head as u8))
+        })
+        .take(48)
+        .map_while(|c| c)
+        .filter(move |c| c.1 == id)
+        .map(|c| c.0)
+    }
+
     /// Endereço físico de uma área de memória do dispositivo.
     pub fn memory_bar(self, index: u32) -> Option<u64> {
         if index > 5 {
@@ -47,6 +63,18 @@ impl Function {
         };
         let base = u64::from(high) << 32 | u64::from(low & !0xf);
         (low & 1 == 0 && base != 0).then_some(base)
+    }
+
+    /// Tira o dispositivo do modo de economia em que o firmware pode tê-lo deixado.
+    pub fn power_on(self) {
+        const POWER: u8 = 1;
+        let Some(at) = self.capabilities(POWER).next() else { return };
+        let state = self.read(at + 4);
+        if state & 3 != 0 {
+            // SAFETY: estado D0, o de funcionamento normal. O bit 15 se apaga com 1.
+            unsafe { self.write(at + 4, state & !(3 | 1 << 15)) };
+            crate::sync::wait(3, || false);
+        }
     }
 
     /// Classe, subclasse e interface de programação.

@@ -221,3 +221,15 @@ pub extern "system" fn SetConsoleCtrlHandler(_: usize, _: i32) -> i32 {
 pub extern "system" fn GenerateConsoleCtrlEvent(_: u32, _: u32) -> i32 {
     fail(error::NOT_SUPPORTED)
 }
+
+/// Processos que usam o console: este e o interpretador de comandos do kernel, que não tem
+/// número e aparece como zero. Um programa que se visse sozinho esperaria uma tecla no fim.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetConsoleProcessList(out: *mut u32, room: u32) -> u32 {
+    let all = [GetCurrentProcessId(), 0];
+    if room as usize >= all.len() {
+        // SAFETY: contrato do Windows: há lugar para `room` números.
+        unsafe { out.copy_from_nonoverlapping(all.as_ptr(), all.len()) };
+    }
+    all.len() as u32
+}

@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use base::ansi::{Parser, Step};
 use base::bootinfo::{Framebuffer, PixelOrder};
 use core::fmt::{self, Write};
+use core::ops::Range;
+use desktop::{Canvas, Rect};
 use spleen_font::{FONT_12X24, PSF2Font};
 
 const GLYPH_W: usize = 12;
@@ -37,6 +39,17 @@ struct Screen {
     y: usize,
     color: u32,
     parser: Parser,
+    /// Outra coisa está na tela: o texto continua guardado, sem ser desenhado.
+    hidden: bool,
+    /// Primeira linha de pontos alterada e a seguinte à última.
+    dirty: Option<(u32, u32)>,
+    /// O mesmo, do que mudou no texto enquanto ele estava escondido.
+    unseen: Option<(u32, u32)>,
+}
+
+fn stretch(range: &mut Option<(u32, u32)>, first: u32, end: u32) {
+    let (a, b) = range.unwrap_or((first, end));
+    *range = Some((a.min(first), b.max(end)));
 }
 
 static SCREEN: Lock<Option<Screen>> = Lock::new(None);
@@ -50,13 +63,45 @@ impl Screen {
         }
         let font = PSF2Font::new(FONT_12X24).ok()?;
         let cells = alloc::vec![BLANK; cols * rows];
-        let mut s = Self { fb, font, cols, rows, cells, x: 0, y: 0, color: TEXT, parser: Parser::new() };
-        for y in 0..fb.height as usize {
-            for x in 0..fb.width as usize {
-                s.pixel(x, y, BACKGROUND);
+        let mut s = Self {
+            fb,
+            font,
+            cols,
+            rows,
+            cells,
+            x: 0,
+            y: 0,
+            color: TEXT,
+            parser: Parser::new(),
+            hidden: false,
+            dirty: None,
+            unseen: None,
+        };
+        s.wipe();
+        Some(s)
+    }
+
+    fn wipe(&mut self) {
+        for y in 0..self.fb.height as usize {
+            for x in 0..self.fb.width as usize {
+                self.pixel(x, y, BACKGROUND);
             }
         }
-        Some(s)
+        self.touch(0, self.fb.height);
+    }
+
+    fn touch(&mut self, first: u32, end: u32) {
+        stretch(&mut self.dirty, first, end.min(self.fb.height));
+    }
+
+    /// Desenha tudo de novo a partir do texto guardado.
+    fn redraw(&mut self) {
+        self.wipe();
+        for slot in 0..self.cells.len() {
+            if self.cells[slot] != BLANK {
+                self.paint(slot % self.cols, slot / self.cols);
+            }
+        }
     }
 
     fn pixel(&mut self, x: usize, y: usize, rgb: u32) {
@@ -72,12 +117,50 @@ impl Screen {
         unsafe { (self.fb.virt as *mut u32).add(y * self.fb.stride as usize + x).write_volatile(v) }
     }
 
+    fn copy(&mut self, image: &[u32], columns: Range<usize>, rows: Range<usize>) {
+        let (width, height, stride) = (self.fb.width as usize, self.fb.height as usize, self.fb.stride as usize);
+        assert!(columns.end <= width && rows.end <= height && image.len() >= width * height);
+        for y in rows.clone() {
+            let from = &image[y * width..][columns.clone()];
+            // SAFETY: a área foi conferida acima; ver também `pixel`.
+            unsafe {
+                let to = (self.fb.virt as *mut u32).add(y * stride + columns.start);
+                match self.fb.order {
+                    PixelOrder::Bgr => to.copy_from_nonoverlapping(from.as_ptr(), from.len()),
+                    PixelOrder::Rgb => {
+                        for (i, v) in from.iter().enumerate() {
+                            to.add(i).write_volatile(v.swap_bytes() >> 8);
+                        }
+                    }
+                }
+            }
+        }
+        self.touch(rows.start as u32, rows.end as u32);
+    }
+
     fn draw(&mut self, col: usize, row: usize, cell: Cell) {
         let slot = row * self.cols + col;
         if self.cells[slot] == cell {
             return;
         }
         self.cells[slot] = cell;
+        if !self.hidden {
+            self.paint(col, row);
+        } else {
+            let top = (MARGIN + row * GLYPH_H) as u32;
+            stretch(&mut self.unseen, top, top + GLYPH_H as u32);
+        }
+    }
+
+    fn paint(&mut self, col: usize, row: usize) {
+        self.glyph(col, row, |s, x, y, on, cell| s.pixel(x, y, if on { cell.color } else { BACKGROUND }));
+        let top = (MARGIN + row * GLYPH_H) as u32;
+        self.touch(top, top + GLYPH_H as u32);
+    }
+
+    /// Chama `dot` para cada ponto de um caractere.
+    fn glyph(&mut self, col: usize, row: usize, mut dot: impl FnMut(&mut Self, usize, usize, bool, Cell)) {
+        let cell = self.cells[row * self.cols + col];
         let mut buf = [0; 4];
         let glyph = self
             .font
@@ -86,8 +169,7 @@ impl Screen {
         let Some(glyph) = glyph else { return };
         for (gy, line) in glyph.enumerate() {
             for (gx, on) in line.enumerate().take(GLYPH_W) {
-                let color = if on { cell.color } else { BACKGROUND };
-                self.pixel(MARGIN + col * GLYPH_W + gx, MARGIN + row * GLYPH_H + gy, color);
+                dot(self, MARGIN + col * GLYPH_W + gx, MARGIN + row * GLYPH_H + gy, on, cell);
             }
         }
     }
@@ -170,6 +252,113 @@ impl Screen {
 pub fn init(fb: &Framebuffer) {
     let screen = Screen::new(*fb);
     *SCREEN.lock() = screen;
+}
+
+/// Passa para outra tela, levando o texto que já foi escrito.
+pub fn attach(fb: &Framebuffer) {
+    let Some(mut new) = Screen::new(*fb) else { return };
+    let mut screen = SCREEN.lock();
+    if let Some(old) = screen.as_ref() {
+        // Se a tela nova tiver menos linhas, ficam as últimas.
+        let skip = (old.y + 1).saturating_sub(new.rows);
+        for row in skip..=old.y {
+            for col in 0..old.cols.min(new.cols) {
+                new.cells[(row - skip) * new.cols + col] = old.cells[row * old.cols + col];
+            }
+        }
+        (new.x, new.y, new.color) = (old.x.min(new.cols), old.y - skip, old.color);
+        new.redraw();
+    }
+    *screen = Some(new);
+}
+
+/// Esconde o texto, para outra imagem ocupar a tela, ou o mostra de novo.
+pub fn hide(hidden: bool) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.hidden = hidden;
+        s.unseen = None;
+        if !hidden {
+            s.redraw();
+        }
+    }
+}
+
+/// Deixa `points` linhas de pontos do fim da tela para outro uso.
+pub fn reserve(points: u32) {
+    let mut screen = SCREEN.lock();
+    let Some(s) = screen.as_mut() else { return };
+    let rows = ((s.fb.height as usize).saturating_sub(2 * MARGIN + points as usize) / GLYPH_H).max(1);
+    // Se não couber tudo, ficam as últimas linhas escritas.
+    let skip = (s.y + 1).saturating_sub(rows);
+    s.cells.drain(..skip * s.cols);
+    s.cells.resize(rows * s.cols, BLANK);
+    (s.rows, s.y) = (rows, s.y - skip);
+    if s.hidden {
+        s.unseen = Some((0, s.fb.height));
+    } else {
+        s.redraw();
+    }
+}
+
+/// Linhas em que o texto mudou enquanto estava escondido.
+pub fn take_hidden() -> Option<(u32, u32)> {
+    SCREEN.lock().as_mut()?.unseen.take()
+}
+
+/// Desenha o texto em outro lugar que não a tela.
+pub fn paint(canvas: &mut Canvas) {
+    let clip = canvas.clip();
+    canvas.fill(&clip, BACKGROUND);
+    let mut screen = SCREEN.lock();
+    let Some(s) = screen.as_mut() else { return };
+    let span = |from: i32, to: i32, size: usize, most: usize| {
+        let at = |v: i32| (v - MARGIN as i32).max(0) as usize;
+        at(from) / size..at(to).div_ceil(size).min(most)
+    };
+    for row in span(clip.y, clip.bottom(), GLYPH_H, s.rows) {
+        for col in span(clip.x, clip.right(), GLYPH_W, s.cols) {
+            if s.cells[row * s.cols + col].ch != ' ' {
+                s.glyph(col, row, |_, x, y, on, cell| {
+                    if on {
+                        canvas.point(x as i32, y as i32, cell.color);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Leva à tela uma parte de uma imagem do tamanho dela.
+pub fn copy(image: &[u32], area: &Rect) {
+    /// Linhas por vez, para não segurar as interrupções por muito tempo.
+    const STEP: usize = 32;
+    let rows = area.y as usize..area.bottom() as usize;
+    for first in rows.clone().step_by(STEP) {
+        let mut screen = SCREEN.lock();
+        let Some(s) = screen.as_mut() else { return };
+        let end = (first + STEP).min(rows.end);
+        s.copy(image, area.x as usize..area.right() as usize, first..end);
+    }
+}
+
+/// Largura e altura em pontos, se há tela.
+pub fn screen_size() -> Option<(u32, u32)> {
+    SCREEN.lock().as_ref().map(|s| (s.fb.width, s.fb.height))
+}
+
+pub fn mark_dirty(first: u32, end: u32) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.touch(first, end);
+    }
+}
+
+pub fn is_dirty() -> bool {
+    SCREEN.lock().as_ref().is_some_and(|s| s.dirty.is_some())
+}
+
+/// Linhas de pontos alteradas desde a última chamada.
+pub fn take_dirty() -> Option<(u32, u32)> {
+    SCREEN.lock().as_mut()?.dirty.take()
 }
 
 pub fn set_color(color: u32) {

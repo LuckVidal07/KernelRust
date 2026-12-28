@@ -1,11 +1,13 @@
 //! Console interativo mínimo.
 
 use crate::arch::timer;
+use crate::area::Wish;
 use crate::device;
 use crate::disk::{self, Shared};
+use crate::gpu::{self, Error};
 use crate::process;
 use crate::sandbox::{is_tool, rules, save};
-use crate::{console, mm, print, println, selftest, tty};
+use crate::{area, console, mm, print, println, selftest, tty, vulkan, windows};
 use ::sandbox::{Access, app_of, inside, private_name};
 use abi::{LaunchError, Life};
 use alloc::format;
@@ -17,6 +19,7 @@ use fs::{Files, FsError, OpenOptions};
 pub fn run() -> ! {
     println!("Digite \"ajuda\" para ver os comandos.");
     let mut cwd = String::from("/");
+    area::set(true);
     loop {
         console::set_color(console::ACCENT);
         match cwd.as_str() {
@@ -24,8 +27,11 @@ pub fn run() -> ! {
             dir => print!("fusao {dir}> "),
         }
         console::set_color(console::TEXT);
-        let line = tty::read_line(process::idle);
-        execute(line.trim(), &mut cwd);
+        match tty::read_line(process::idle) {
+            (line, None) => execute(line.trim(), &mut cwd),
+            // A pasta é só deste comando.
+            (line, Some(folder)) => launch(&line, &folder),
+        }
         // Tudo já foi escrito; isto só garante que o disco não guardou nada na memória.
         let _ = Shared.sync();
     }
@@ -76,11 +82,13 @@ fn execute(line: &str, cwd: &mut String) {
             println!("copiar     copia um arquivo: copiar a.txt b.txt");
             println!("mover      move ou troca o nome: mover a.txt pasta/b.txt");
             println!("apagar     apaga um arquivo ou uma pasta vazia, sem volta");
+            println!("vulkan     desenha por cinco segundos com o Vulkan da máquina virtual");
             println!("testes     repete o autoteste");
             println!("hardware   lista os dispositivos do computador");
             println!("rede       mostra a placa e o endereço de rede");
             println!("ping       confere se um computador responde: ping example.com");
             println!("teclado    mostra ou troca a disposição: teclado internacional, americano ou abnt2");
+            println!("volume     mostra ou muda o volume: volume 50, ou volume mudo");
             println!("registro   grava o diagnóstico em /sistema/registro.txt");
             println!("limpar     limpa a tela");
             println!("reiniciar  reinicia o computador");
@@ -125,6 +133,19 @@ fn execute(line: &str, cwd: &mut String) {
                 println!("{:10} {state}", s.name());
             }
         }
+        "vulkan" if windows::any() => {
+            println!("vulkan: feche as janelas antes; este desenho ocupa a tela inteira");
+        }
+        "vulkan" => {
+            let bar = area::set(false);
+            // Devolve a tela ao console, de onde o desenho a toma.
+            windows::update();
+            let result = show_vulkan();
+            area::set(bar);
+            if let Err(e) = result {
+                println!("vulkan: {}", explain_gpu(e));
+            }
+        }
         "testes" => {
             selftest::run(false);
         }
@@ -132,6 +153,51 @@ fn execute(line: &str, cwd: &mut String) {
         // SAFETY: a falha é o objetivo; o tratador para o kernel com segurança.
         "pane" => unsafe { core::ptr::without_provenance_mut::<u8>(0xdead_0000).write_volatile(1) },
         _ => launch(line, cwd),
+    }
+}
+
+/// Mostra um triângulo girando e mede a velocidade.
+fn show_vulkan() -> Result<(), Error> {
+    let session = vulkan::open()?;
+    let p = session.properties.clone();
+    let (w, h) = gpu::device().as_ref().map_or((0, 0), gpu::Gpu::size);
+    println!("{} (Vulkan {}.{})", p.name, p.api >> 22 & 0x7f, p.api >> 12 & 0x3ff);
+    if p.kind == venus::Kind::Cpu {
+        println!("Sem placa de vídeo no hospedeiro: o processador dele faz o desenho.");
+    }
+    let mut scene = vulkan::Scene::new(session, w, h)?;
+    console::hide(true);
+    let start = timer::ticks();
+    let mut frames = 0;
+    let result = loop {
+        let passed = timer::ticks() - start;
+        if passed >= 5 * timer::HZ {
+            break Ok(passed);
+        }
+        // Meia volta por segundo, mais ou menos.
+        if let Err(e) = scene.draw(passed as f32 * 0.03) {
+            break Err(e);
+        }
+        vulkan::present(&scene);
+        frames += 1;
+    };
+    drop(scene);
+    console::hide(false);
+    let tenths = frames * 10 * timer::HZ / result?;
+    println!("{frames} quadros de {w}x{h}, {}.{} por segundo", tenths / 10, tenths % 10);
+    Ok(())
+}
+
+fn explain_gpu(e: Error) -> String {
+    match e {
+        Error::Unsupported if !gpu::present() => "nenhuma placa virtio-gpu nesta máquina".into(),
+        Error::Unsupported => "a máquina virtual não oferece Vulkan 1.3; veja o README".into(),
+        Error::Limit => "há programas demais usando a placa".into(),
+        Error::Timeout | Error::Lost => "a placa parou de responder".into(),
+        Error::NoMemory => "memória insuficiente".into(),
+        Error::Malformed => "resposta inválida da máquina virtual".into(),
+        Error::Refused(code) => alloc::format!("pedido recusado pela máquina virtual ({code:#x})"),
+        Error::Vulkan(code) => alloc::format!("erro {code} do Vulkan"),
     }
 }
 
@@ -169,7 +235,7 @@ fn permissions(command: &str, rest: &str, cwd: &str) -> Option<Result<(), String
                 let mut rules = rules();
                 rules.allow_video(&app);
                 save(&rules).map_err(|e| String::from(explain(e)))?;
-                println!("{app} poderá usar a placa de vídeo quando o Fusao a oferecer aos programas");
+                println!("{app} pode usar a placa de vídeo, a partir da próxima vez que for iniciado");
                 Ok(())
             })
         }
@@ -245,6 +311,23 @@ fn known(app: &str) -> Result<(), String> {
         return Err(format!("{app} faz parte do console e já acessa tudo"));
     }
     Ok(())
+}
+
+/// Grava uma permissão que quem usa concedeu em uma pergunta.
+pub fn grant(app: &str, wish: &Wish) -> Result<(), String> {
+    match wish {
+        Wish::Path(access, path) => allow(app, *access, path),
+        Wish::Video | Wish::Network => {
+            known(app)?;
+            let mut rules = rules();
+            if *wish == Wish::Video {
+                rules.allow_video(app)
+            } else {
+                rules.allow_network(app)
+            };
+            save(&rules).map_err(|e| String::from(explain(e)))
+        }
+    }
 }
 
 fn allow(app: &str, access: Access, path: &str) -> Result<(), String> {
@@ -420,7 +503,7 @@ fn launch(line: &str, cwd: &str) {
     }
 }
 
-fn describe(e: &LaunchError) -> String {
+pub fn describe(e: &LaunchError) -> String {
     use abi::LoadError::*;
     String::from(match e {
         LaunchError::NotFound => "comando ou programa desconhecido",
@@ -430,13 +513,12 @@ fn describe(e: &LaunchError) -> String {
         LaunchError::NoMemory | LaunchError::Load(Memory(abi::MemError::OutOfMemory)) => "memória insuficiente",
         LaunchError::Load(Unsupported) => "só há suporte a programas de 64 bits",
         LaunchError::Load(MissingLoader(path)) => return format!("falta o carregador de bibliotecas {path}"),
-        LaunchError::Load(Graphical) => "programa com janelas, ainda sem suporte",
         LaunchError::Load(MissingSystemFile) => "falta ntdll.dll no disco",
         LaunchError::Load(Malformed | Memory(_)) => "arquivo inválido ou não suportado",
     })
 }
 
-fn meaning(code: i32) -> &'static str {
+pub fn meaning(code: i32) -> &'static str {
     match code as u32 {
         0xc000_0005 => " (acesso inválido à memória)",
         0xc000_001d => " (instrução inválida)",
