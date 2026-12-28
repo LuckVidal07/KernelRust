@@ -1,9 +1,9 @@
 //! Discos SATA por controladores AHCI, conforme a especificação publicada pela Intel.
 //!
-//! Um comando por vez, sem interrupções. Os dados passam por uma área própria, então
-//! o disco nunca recebe endereços de memória de programas nem do heap.
+//! Um comando por vez, sem interrupções.
 
 use crate::arch::{pci, timer};
+use crate::dma::{self, Area, FRAMES};
 use crate::mm;
 use crate::sync::wait;
 use alloc::string::String;
@@ -46,8 +46,6 @@ const FIS_AT: u64 = 0x400;
 const TABLE_AT: u64 = 0x500;
 const PRDT_AT: u64 = TABLE_AT + 0x80;
 
-/// Quadros da área de transferência: 64 KiB por comando.
-const FRAMES: usize = 16;
 const MAX_SECTORS: usize = FRAMES * PAGE as usize / SECTOR;
 
 const IDENTIFY: u8 = 0xec;
@@ -77,7 +75,7 @@ pub struct Disk {
     port: Regs,
     /// Página com lista de comandos, respostas e tabela de transferência.
     control: u64,
-    frames: [u64; FRAMES],
+    area: Area,
     sectors: u64,
     pub model: String,
     /// A porta não respondeu nem ao reinício: não é mais usada.
@@ -91,14 +89,15 @@ impl Disk {
             return None; // nada conectado
         }
         let wide = hba.get(CAP) >> 31 != 0;
-        let mut got: Vec<u64> = (0..=FRAMES).map_while(|_| mm::alloc_frame()).collect();
-        if got.len() <= FRAMES || got.iter().any(|&f| !wide && f >= 1 << 32) || !Self::stop(port) {
-            got.into_iter().for_each(mm::free_frame);
+        if !Self::stop(port) {
             return None;
         }
-        let control = got.pop()?;
-        let mut disk =
-            Self { port, control, frames: got.try_into().ok()?, sectors: 0, model: String::new(), dead: false };
+        let [control] = dma::frames(wide)?;
+        let Some(area) = Area::new(wide) else {
+            mm::free_frame(control);
+            return None;
+        };
+        let mut disk = Self { port, control, area, sectors: 0, model: String::new(), dead: false };
         port.set(IE, 0);
         disk.start();
         let ready = |p: Regs| p.get(TFD) & 0x88 == 0 && p.get(SSTS) & 0xf == 3;
@@ -110,7 +109,8 @@ impl Disk {
             // Leitor de CD, ou disco que não atende. Só devolve a memória se o
             // controlador parou mesmo de usá-la.
             if Self::stop(port) {
-                disk.frames.into_iter().chain([control]).for_each(mm::free_frame);
+                disk.area.free();
+                mm::free_frame(control);
             }
             return None;
         }
@@ -179,7 +179,7 @@ impl Disk {
                 0,
             ],
         );
-        for (i, f) in self.frames[..pages].iter().enumerate() {
+        for (i, f) in self.area.0[..pages].iter().enumerate() {
             let len = (count * SECTOR - i * PAGE as usize).min(PAGE as usize) as u32;
             self.put(PRDT_AT + i as u64 * 16, &[*f as u32, (*f >> 32) as u32, 0, len - 1]);
         }
@@ -197,29 +197,12 @@ impl Disk {
         Ok(())
     }
 
-    /// Trechos da área de transferência, na ordem.
-    fn pieces(&self, len: usize) -> impl Iterator<Item = (*mut u8, core::ops::Range<usize>)> {
-        let page = PAGE as usize;
-        self.frames
-            .into_iter()
-            .zip((0..len).step_by(page))
-            .map(move |(f, at)| (mm::phys_to_virt(f), at..len.min(at + page)))
-    }
-
-    fn take(&self, buf: &mut [u8]) {
-        for (p, r) in self.pieces(buf.len()) {
-            let part = &mut buf[r];
-            // SAFETY: quadro exclusivo deste disco, sem comando em andamento.
-            unsafe { p.copy_to_nonoverlapping(part.as_mut_ptr(), part.len()) };
-        }
-    }
-
     fn identify(&mut self) -> bool {
         let mut id = [0u8; SECTOR];
         if self.command(IDENTIFY, 0, 1).is_err() {
             return false;
         }
-        self.take(&mut id);
+        self.area.take(&mut id);
         let word = |i: usize| u16::from_le_bytes([id[i * 2], id[i * 2 + 1]]);
         // Cada palavra traz dois caracteres na ordem trocada.
         let model: String = (27..47).flat_map(|i| word(i).to_be_bytes()).filter(u8::is_ascii).map(char::from).collect();
@@ -246,7 +229,7 @@ impl Device for Disk {
         self.check(sector, buf.len())?;
         for (i, part) in buf.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
             self.command(READ, sector + (i * MAX_SECTORS) as u64, part.len() / SECTOR)?;
-            self.take(part);
+            self.area.take(part);
         }
         Ok(())
     }
@@ -254,10 +237,7 @@ impl Device for Disk {
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), FsError> {
         self.check(sector, data.len())?;
         for (i, part) in data.chunks(MAX_SECTORS * SECTOR).enumerate() {
-            for (p, r) in self.pieces(part.len()) {
-                // SAFETY: ver `take`.
-                unsafe { p.copy_from_nonoverlapping(part[r.clone()].as_ptr(), r.len()) };
-            }
+            self.area.give(part);
             self.command(WRITE, sector + (i * MAX_SECTORS) as u64, part.len() / SECTOR)?;
         }
         Ok(())
