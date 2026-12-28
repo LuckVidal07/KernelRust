@@ -81,6 +81,8 @@ struct Window {
     frame: bool,
     resizable: bool,
     above: bool,
+    /// Não recebe o teclado: menus e listas abertas.
+    passive: bool,
     show: Show,
     /// Como estava antes de ser minimizada.
     previous: Show,
@@ -242,6 +244,7 @@ impl Desktop {
             frame: o.frame,
             resizable: o.resizable,
             above: o.above,
+            passive: o.passive,
             show: Show::Hidden,
             previous: Show::Normal,
             pointer: Pointer::Arrow,
@@ -598,7 +601,7 @@ impl Desktop {
     /// Alt+Tab: percorre as janelas e o console, da menos recente para a mais recente.
     fn next_window(&mut self) {
         let mut order: Vec<Option<u32>> =
-            self.windows.iter().filter(|w| w.show != Show::Hidden).map(|w| Some(w.id)).collect();
+            self.windows.iter().filter(|w| w.show != Show::Hidden && !w.passive).map(|w| Some(w.id)).collect();
         order.sort_by_key(|&id| id);
         order.insert(0, None);
         let now = order.iter().position(|&o| o == self.focus).unwrap_or(0);
@@ -744,7 +747,11 @@ impl Desktop {
             return;
         };
         let minimized = self.window(id).is_some_and(|w| w.show == Show::Minimized);
-        self.activate(Some(id));
+        if self.window(id).is_some_and(|w| w.passive) {
+            self.raise(id);
+        } else {
+            self.activate(Some(id));
+        }
         if minimized {
             self.grab = Some(Grab::Desk);
             return;

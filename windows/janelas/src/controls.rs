@@ -1,6 +1,7 @@
 //! Controles prontos: textos fixos, botões, caixas de marcar e de escolher.
 
 use crate::edit::{Edit, edit};
+use crate::lists::{Combo, List};
 use crate::types::*;
 use crate::*;
 
@@ -8,18 +9,29 @@ type Proc = extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
 /// Classes que existem em todo programa: nome, procedimento, estilo, bytes extras e ponteiro.
 /// A primeira é a dos diálogos.
-pub const CLASSES: [(&str, Proc, u32, i32, usize); 4] = [
+pub const CLASSES: [(&str, Proc, u32, i32, usize); 9] = [
     ("#32770", dialog::DefDlgProcW, class::DOUBLE_CLICKS, 48, misc::ARROW),
     ("Button", button, class::DOUBLE_CLICKS, 0, misc::ARROW),
     ("Static", label, class::DOUBLE_CLICKS, 0, misc::ARROW),
     ("Edit", edit, class::DOUBLE_CLICKS, 0, misc::TEXT),
+    ("ListBox", lists::list, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ComboBox", lists::combo_box, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ComboLBox", lists::list, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("ScrollBar", scroll::bar, class::DOUBLE_CLICKS, 0, misc::ARROW),
+    ("#32768", menu::popup, 0, 0, misc::ARROW),
 ];
+
+/// Números fixos das classes dos diálogos e dos menus.
+pub const DIALOG_ATOM: u16 = 0x8002;
+pub const MENU_ATOM: u16 = 0x8000;
 
 /// Estado próprio de um controle.
 pub enum Control {
     None,
     Button(Button),
     Edit(Edit),
+    List(List),
+    Combo(Combo),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -196,6 +208,13 @@ mod bs {
     pub const OWNER_DRAW: u32 = 0xb;
 }
 
+/// Um visto, em traços de dois pontos.
+pub fn tick(dc: usize, x: i32, y: i32, ink: u32) {
+    for (dx, dy) in [(2, 5), (3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4), (10, 3)] {
+        color(dc, &Rect::sized(x + dx, y + dy, 1, 2), ink);
+    }
+}
+
 fn draw_button(h: Hwnd) {
     let style = style(h);
     let kind = style & 0xf;
@@ -232,7 +251,7 @@ fn draw_button(h: Hwnd) {
         if kind == bs::GROUP {
             outline(dc, &Rect { t: r.t + line / 2, ..r }, 0xdc_dcdc);
             if !text.is_empty() {
-                let at = Rect::sized(r.l + 8, r.t, letter * (text.len() as i32 + 1), line).meet(&r);
+                let at = Rect::sized(r.l + 8, r.t, text::measure(dc, &text) + letter, line).meet(&r);
                 fill(dc, &at, brush);
                 write(dc, &text, Rect { l: at.l + letter / 2, ..at }, 0x20);
             }
@@ -258,10 +277,7 @@ fn draw_button(h: Hwnd) {
             outline(dc, &mark, 0x33_3333);
             match b.checked {
                 1 => {
-                    // Um visto, em traços de dois pontos.
-                    for (x, y) in [(2, 5), (3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4), (10, 3)] {
-                        color(dc, &Rect::sized(mark.l + x, mark.t + y, 1, 2), 0);
-                    }
+                    tick(dc, mark.l, mark.t, 0);
                 }
                 2 => color(dc, &mark.shrink(3), 0x33_3333),
                 _ => {}
@@ -270,7 +286,7 @@ fn draw_button(h: Hwnd) {
         let at = Rect { l: mark.r + 5, ..r };
         write(dc, &text, at, 0x24);
         if focused {
-            let wide = letter * text.len() as i32 + 2;
+            let wide = text::measure(dc, &text) + 2;
             let around = Rect::sized(at.l - 1, r.t + (r.h() - line) / 2 - 1, wide, line + 2).meet(&r);
             // SAFETY: variável local.
             unsafe { draw::DrawFocusRect(dc, &around) };
@@ -280,22 +296,10 @@ fn draw_button(h: Hwnd) {
 
 /// WM_DRAWITEM: a janela que contém o botão o desenha.
 fn draw_item(h: Hwnd, dc: usize, r: Rect, pressed: bool, focused: bool, disabled: bool) {
-    #[repr(C)]
-    struct Item {
-        kind: u32,
-        id: u32,
-        item: u32,
-        action: u32,
-        state: u32,
-        window: Hwnd,
-        dc: usize,
-        area: Rect,
-        data: usize,
-    }
     let id = state().windows.get(&h).map_or(0, |w| w.id);
     let state = u32::from(pressed) | u32::from(disabled) << 2 | u32::from(focused) << 4;
-    let item = Item { kind: 4, id: id as u32, item: 0, action: 1, state, window: h, dc, area: r, data: 0 };
-    send::send(window::GetParent(h), 0x2b, id, &raw const item as isize);
+    let item = menu::Drawn { kind: 4, id: id as u32, item: 0, action: 1, state, window: h, dc, area: r, data: 0 };
+    send::send(window::GetParent(h), wm::DRAWITEM, id, &raw const item as isize);
 }
 
 /// Aplica um clique ao estado do botão e avisa.

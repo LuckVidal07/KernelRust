@@ -69,6 +69,8 @@ pub struct Options {
     pub resizable: bool,
     /// Fica acima das comuns.
     pub above: bool,
+    /// Nunca recebe o teclado: menus e listas abertas.
+    pub passive: bool,
     pub show: Show,
     /// Recebe o teclado ao aparecer, se quem o tem agora permitir.
     pub activate: bool,

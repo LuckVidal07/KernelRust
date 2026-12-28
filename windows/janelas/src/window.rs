@@ -27,6 +27,15 @@ pub struct Window {
     /// Com e sem a moldura, no conteúdo de quem a contém; ou na tela, nas principais.
     pub outer: Rect,
     pub inner: Rect,
+    /// O que o kernel dá a uma principal: o conteúdo, mais o menu e as barras de rolagem. Nas
+    /// outras é igual a `outer`.
+    pub canvas: Rect,
+    /// O programa cuida da moldura toda.
+    own_frame: bool,
+    /// Barras de rolagem: horizontal e vertical.
+    pub bars: [scroll::Bar; 2],
+    /// Cópia do menu do sistema, se o programa a pediu.
+    pub system_menu: usize,
     pub thread: u32,
     /// Janela do kernel, criada quando esta aparece pela primeira vez.
     pub kernel: u32,
@@ -91,7 +100,7 @@ fn around(inner: &Rect, f: &Rect) -> Rect {
 impl Window {
     /// Opções da moldura no kernel.
     fn flags(&self) -> i32 {
-        let framed = self.outer != self.inner;
+        let framed = self.outer != self.canvas;
         let mut f = 0;
         if framed {
             f |= k::FRAME;
@@ -102,11 +111,40 @@ impl Window {
         if self.ex & ws::EX_TOPMOST != 0 {
             f |= k::ABOVE;
         }
+        if self.ex & ws::EX_NOACTIVATE != 0 {
+            f |= k::PASSIVE;
+        }
         f
     }
 }
 
 impl State {
+    /// Refaz as áreas de dentro a partir da moldura, do menu e das barras de rolagem. Sem
+    /// `frame`, a moldura já está certa: é a que o kernel deu.
+    pub fn settle(&mut self, h: Hwnd, framed: bool) {
+        let Some(w) = self.windows.get_mut(&h) else { return };
+        let top = w.parent == 0;
+        if w.own_frame {
+            (w.canvas, w.inner) = (w.outer, w.outer);
+            return;
+        }
+        let border = frame(w.style, w.ex);
+        if framed || !top {
+            w.canvas = if top { inside(&w.outer, &border) } else { w.outer };
+        }
+        let mut c = if top { w.canvas } else { inside(&w.outer, &border) };
+        let (menu, width, style) = (if top { w.id } else { 0 }, c.w(), w.style);
+        c.t = (c.t + self.bar_height(menu, width)).min(c.b);
+        if style & ws::VSCROLL != 0 && c.w() >= scroll::SIZE {
+            c.r -= scroll::SIZE;
+        }
+        if style & ws::HSCROLL != 0 && c.h() >= scroll::SIZE {
+            c.b -= scroll::SIZE;
+        }
+        if let Some(w) = self.windows.get_mut(&h) {
+            w.inner = c;
+        }
+    }
     pub fn is_inside(&self, h: Hwnd, ancestor: Hwnd) -> bool {
         let mut at = h;
         while let Some(w) = self.windows.get(&at) {
@@ -151,7 +189,9 @@ impl State {
     pub fn under(&self, root: Hwnd, x: i32, y: i32) -> Vec<Hwnd> {
         fn go(s: &State, h: Hwnd, x: i32, y: i32, out: &mut Vec<Hwnd>) {
             let Some(w) = s.windows.get(&h) else { return };
-            for &c in &w.children {
+            // O menu e as barras de rolagem não têm filhas.
+            let client = Rect::sized(0, 0, w.inner.w(), w.inner.h()).contains(x, y);
+            for &c in w.children.iter().filter(|_| client) {
                 let Some(k) = s.windows.get(&c) else { continue };
                 // O mouse passa direto pelas filhas desativadas.
                 if k.style & (ws::VISIBLE | ws::DISABLED) == ws::VISIBLE && k.outer.contains(x, y) {
@@ -233,7 +273,11 @@ fn create(r: Request) -> Hwnd {
                 extra: alloc::vec![0; c.window_extra as usize],
                 title: Vec::new(),
                 outer,
-                inner: inside(&outer, &frame(style, r.ex)),
+                inner: outer,
+                canvas: outer,
+                own_frame: false,
+                bars: [scroll::Bar::WINDOW; 2],
+                system_menu: 0,
                 thread: me,
                 kernel: 0,
                 surface: None,
@@ -255,6 +299,7 @@ fn create(r: Request) -> Hwnd {
                 pointer: -1,
             },
         );
+        s.settle(h, true);
         s.mine();
         if parent == 0 {
             s.tops.insert(0, h);
@@ -265,6 +310,15 @@ fn create(r: Request) -> Hwnd {
         (h, c.proc, c.ansi, c.name)
     };
     let style = r.style;
+    let class_menu = state().class(&r.class).map_or(0, |c| c.menu);
+    if style & ws::CHILD == 0 && r.menu == 0 && class_menu != 0 {
+        let menu = menu::from_class(r.instance, class_menu, ansi);
+        let mut s = state();
+        if let Some(w) = s.windows.get_mut(&h) {
+            w.id = menu;
+        }
+        s.settle(h, true);
+    }
     if style & ws::CHILD == 0 {
         let mut limits = min_max(&screen);
         send::send(h, wm::GETMINMAXINFO, 0, limits.as_mut_ptr() as isize);
@@ -337,6 +391,13 @@ fn frame_from_program(h: Hwnd) {
     if parent != 0 {
         return;
     }
+    {
+        let mut s = state();
+        if let Some(w) = s.windows.get_mut(&h) {
+            w.own_frame = false;
+        }
+        s.settle(h, true);
+    }
     // NCCALCSIZE_PARAMS: três retângulos e um ponteiro para WINDOWPOS.
     let mut position =
         WindowPos { hwnd: h, x: outer.l, y: outer.t, w: outer.w(), h: outer.h(), ..WindowPos::default() };
@@ -345,8 +406,10 @@ fn frame_from_program(h: Hwnd) {
     let wanted = params.0[0];
     if let Some(w) = state().windows.get_mut(&h)
         && wanted == outer
+        && w.inner != outer
     {
-        w.inner = outer;
+        (w.inner, w.canvas) = (outer, outer);
+        w.own_frame = true;
     }
 }
 
@@ -404,6 +467,10 @@ unsafe fn text_or_number(p: *const u16) -> Vec<u16> {
 fn finish(h: Hwnd) {
     let mut s = state();
     let Some(w) = s.windows.remove(&h) else { return };
+    if w.parent == 0 {
+        s.destroy_menu(w.id);
+    }
+    s.destroy_menu(w.system_menu);
     s.tops.retain(|&t| t != h);
     if let Some(p) = s.windows.get_mut(&w.parent) {
         p.children.retain(|&c| c != h);
@@ -509,11 +576,13 @@ pub fn sync(h: Hwnd) {
             k::MAXIMIZED => w.style |= ws::MAXIMIZE,
             _ => {}
         }
-        w.inner = Rect::sized(i[0], i[1], i[2], i[3]);
+        w.canvas = Rect::sized(i[0], i[1], i[2], i[3]);
         w.outer = Rect::sized(i[4], i[5], i[6], i[7]);
         if i[8] == k::NORMAL {
             w.restored = w.outer;
         }
+        s.settle(h, false);
+        let Some(w) = s.windows.get_mut(&h) else { return };
         if w.style & ws::MINIMIZE == 0 {
             w.was_maximized = w.style & ws::MAXIMIZE != 0;
         }
@@ -562,8 +631,7 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
             }
         }
         // Quem desenha a própria moldura continua sem a nossa.
-        let own = before.0 == before.1 && !reframe;
-        let f = if own { Rect::EMPTY } else { frame(x.style, x.ex) };
+        x.own_frame &= !reframe;
         let changed = area != x.outer || reframe;
         if changed {
             if parent != 0 {
@@ -571,10 +639,10 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
             }
             let Some(x) = s.windows.get_mut(&h) else { return 0 };
             x.outer = area;
-            x.inner = inside(&area, &f);
             if x.style & (ws::MINIMIZE | ws::MAXIMIZE) == 0 {
                 x.restored = area;
             }
+            s.settle(h, true);
         }
         if parent != 0 && flags & swp::NOZORDER == 0 {
             s.reorder(h, p.after);
@@ -587,21 +655,23 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
     {
         let mut s = state();
         let Some(x) = s.windows.get_mut(&h) else { return 0 };
-        let (outer, inner, id, f) = (x.outer, x.inner, x.kernel, x.flags());
+        let (outer, inner, id, f) = (x.outer, x.canvas, x.kernel, x.flags());
         if id != 0 {
             on_kernel = true;
             if reframe || flags & swp::NOZORDER == 0 {
                 kernel::change(id, k::SET_STYLE, [f, 0, 0, 0]);
             }
-            if (outer, inner) != before {
+            if (outer, x.inner) != before {
                 kernel::change(id, k::SET_AREA, [inner.l, inner.t, inner.w(), inner.h()]);
                 // O kernel pode ter ajustado o pedido.
                 if let Some(i) = kernel::info(id) {
-                    x.inner = Rect::sized(i[0], i[1], i[2], i[3]);
+                    x.canvas = Rect::sized(i[0], i[1], i[2], i[3]);
                     x.outer = Rect::sized(i[4], i[5], i[6], i[7]);
+                    s.settle(h, false);
                 }
             }
         }
+        let Some(x) = s.windows.get_mut(&h) else { return 0 };
         let resized = (before.1.w(), before.1.h()) != (x.inner.w(), x.inner.h());
         let moved = before.0 != x.outer;
         if (resized || flags & swp::FRAMECHANGED != 0 || moved && parent != 0) && flags & swp::NOREDRAW == 0 {
@@ -732,7 +802,7 @@ pub extern "system" fn ShowWindow(h: Hwnd, how: i32) -> i32 {
             w.style &= !ws::VISIBLE
         }
         if w.kernel == 0 && show {
-            let r = w.inner;
+            let r = w.canvas;
             let flags = w.flags() | if activate { k::ACTIVATE } else { 0 };
             let area = [r.l, r.t, r.w().max(1), r.h().max(1)];
             // Nasce no tamanho comum e só depois é maximizada, para ter para onde voltar.
@@ -996,9 +1066,13 @@ pub unsafe extern "system" fn GetWindowRect(h: Hwnd, out: *mut Rect) -> i32 {
     1
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn AdjustWindowRectEx(r: *mut Rect, style: u32, _menu: i32, ex: u32) -> i32 {
+pub unsafe extern "system" fn AdjustWindowRectEx(r: *mut Rect, style: u32, menu: i32, ex: u32) -> i32 {
+    let mut f = frame(style, ex);
+    if menu != 0 && style & ws::CHILD == 0 {
+        f.t += menu::BAR;
+    }
     // SAFETY: idem.
-    unsafe { r.write(around(&r.read().tame(), &frame(style, ex))) };
+    unsafe { r.write(around(&r.read().tame(), &f)) };
     1
 }
 #[unsafe(no_mangle)]
@@ -1095,6 +1169,7 @@ pub extern "system" fn SetParent(h: Hwnd, new: Hwnd) -> Hwnd {
     s.uncover(h);
     let Some(w) = s.windows.get_mut(&h) else { return fail(INVALID_WINDOW) as usize };
     let old = core::mem::replace(&mut w.parent, new);
+    w.own_frame = false;
     if new != 0 && w.kernel != 0 {
         kernel::destroy(core::mem::take(&mut w.kernel));
         w.surface = None;
@@ -1109,6 +1184,7 @@ pub extern "system" fn SetParent(h: Hwnd, new: Hwnd) -> Hwnd {
     } else if let Some(p) = s.windows.get_mut(&new) {
         p.children.insert(0, h);
     }
+    s.settle(h, true);
     s.invalidate(h, None, true, true);
     let visible = s.windows.get_mut(&h).is_some_and(|w| w.style & ws::VISIBLE != 0 && new == 0);
     if visible && let Some(w) = s.windows.get_mut(&h) {
@@ -1336,7 +1412,7 @@ fn restyle(h: Hwnd, index: i32, new: u32) -> u32 {
         let mut s = state();
         let Some(w) = s.windows.get_mut(&h) else { return old };
         *if index == -16 { &mut w.style } else { &mut w.ex } = both[1];
-        if w.kernel != 0 && w.outer != w.inner {
+        if w.kernel != 0 && w.outer != w.canvas {
             // Botões e bordas de ajuste mudam já; a moldura, só com SWP_FRAMECHANGED.
             let f = w.flags();
             kernel::change(w.kernel, k::SET_STYLE, [f, 0, 0, 0]);

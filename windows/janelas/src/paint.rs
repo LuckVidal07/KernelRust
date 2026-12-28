@@ -12,16 +12,17 @@ impl State {
     pub fn in_root(&self, h: Hwnd, whole: bool) -> Option<(Hwnd, Rect)> {
         let w = self.windows.get(&h)?;
         if w.parent == 0 {
-            return Some((h, Rect::sized(0, 0, w.inner.w(), w.inner.h())));
+            let area = if whole { w.outer } else { w.inner };
+            return Some((h, area.shift(-w.canvas.l, -w.canvas.t)));
         }
         let mut area = if whole { w.outer } else { w.inner };
         let mut at = w.parent;
         loop {
             let p = self.windows.get(&at)?;
-            if p.parent == 0 {
-                return Some((at, area));
-            }
             area = area.shift(p.inner.l, p.inner.t);
+            if p.parent == 0 {
+                return Some((at, area.shift(-p.canvas.l, -p.canvas.t)));
+            }
             at = p.parent;
         }
     }
@@ -29,7 +30,7 @@ impl State {
     /// A imagem do conteúdo de uma janela principal, criada quando falta.
     pub fn surface(&mut self, root: Hwnd) -> Option<View> {
         let w = self.windows.get_mut(&root)?;
-        let (width, height) = (w.inner.w().max(1), w.inner.h().max(1));
+        let (width, height) = (w.canvas.w().max(1), w.canvas.h().max(1));
         if w.surface.as_ref().is_none_or(|s| (s.view.w, s.view.h) != (width, height)) {
             let new = Bitmap::color(width, height)?;
             if let Some(old) = &w.surface {
@@ -240,7 +241,7 @@ pub unsafe extern "system" fn BeginPaint(h: Hwnd, out: *mut Paint) -> usize {
         let Some(w) = s.windows.get_mut(&h) else { return fail(INVALID_WINDOW) as usize };
         let area = core::mem::take(&mut w.invalid);
         let (erase, border) = (core::mem::take(&mut w.erase), core::mem::take(&mut w.border_dirty));
-        let border = border && w.parent != 0 && w.outer != w.inner;
+        let border = border && (w.canvas != w.inner);
         let own = w.own_dc;
         let dc = if own != 0 { own } else { s.new_dc(h, false) };
         if let Some(d) = s.dc(dc) {
@@ -401,6 +402,7 @@ pub unsafe extern "system" fn ScrollWindowEx(
         for c in s.windows.get(&h).map(|w| w.children.clone()).unwrap_or_default() {
             if let Some(w) = s.windows.get_mut(&c).filter(|w| area.is_none_or(|a| !a.meet(&w.outer).is_empty())) {
                 (w.outer, w.inner) = (w.outer.shift(dx, dy), w.inner.shift(dx, dy));
+                w.canvas = w.outer;
             }
         }
     }

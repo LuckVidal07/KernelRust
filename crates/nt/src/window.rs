@@ -105,6 +105,7 @@ pub fn call(a: &Args, sys: &mut dyn Services) -> Res {
                 frame: flags & w::FRAME != 0,
                 resizable: flags & w::RESIZABLE != 0,
                 above: flags & w::ABOVE != 0,
+                passive: flags & w::PASSIVE != 0,
                 activate: flags & w::ACTIVATE != 0,
                 show: show(state)?,
                 title: title(wide(t0, t1), len, sys.memory())?,

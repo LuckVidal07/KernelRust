@@ -23,11 +23,14 @@ mod fonts;
 mod gdi;
 mod input;
 mod kernel;
+mod lists;
+mod menu;
 mod misc;
 mod paint;
 mod queue;
 mod region;
 mod screen;
+mod scroll;
 mod send;
 mod text;
 mod types;
@@ -97,6 +100,7 @@ pub struct State {
     pub text: text::Cache,
     pub fonts: fonts::Fonts,
     pub misc: misc::Misc,
+    pub menus: menu::Menus,
     /// Contador de onde saem os handles.
     pub last: usize,
 }
@@ -111,6 +115,7 @@ static STATE: Global<State> = Global::new(State {
     text: text::Cache::new(),
     fonts: fonts::Fonts::new(),
     misc: misc::Misc::new(),
+    menus: menu::Menus::new(),
     last: 0,
 });
 static BUSY: Global<bool> = Global::new(false);

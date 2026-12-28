@@ -465,6 +465,8 @@ pub mod window {
     pub const ABOVE: i32 = 4;
     pub const ACTIVATE: i32 = 8;
     pub const ANYWHERE: i32 = 16;
+    /// Só na criação: nunca recebe o teclado, como os menus.
+    pub const PASSIVE: i32 = 32;
 
     pub const HIDDEN: i32 = 0;
     pub const NORMAL: i32 = 1;

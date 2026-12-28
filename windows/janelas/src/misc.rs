@@ -22,7 +22,8 @@ pub struct Misc {
     /// Ponteiros criados pelo programa que não têm nada para mostrar.
     blank_cursors: Vec<usize>,
     caret: (Hwnd, i32, i32),
-    menus: BTreeMap<usize, Vec<(usize, u32)>>,
+    /// Alt foi apertado e nada mais, até agora.
+    pub alone: bool,
     tables: BTreeMap<usize, Vec<Accelerator>>,
 }
 impl Misc {
@@ -38,7 +39,7 @@ impl Misc {
             shown: 0,
             blank_cursors: Vec::new(),
             caret: (0, 0, 0),
-            menus: BTreeMap::new(),
+            alone: false,
             tables: BTreeMap::new(),
         }
     }
@@ -748,137 +749,6 @@ constant! {
     TranslateMDISysAccel(Hwnd, usize) -> i32 = 0;
 }
 
-// ---- menus ----
-
-// Os menus guardam os itens e o estado deles, mas ainda não aparecem na tela.
-fn new_menu() -> usize {
-    let mut s = state();
-    let h = s.handle();
-    s.misc.menus.insert(h, Vec::new());
-    h
-}
-constant! {
-    CreateMenu() -> usize = new_menu();
-    CreatePopupMenu() -> usize = new_menu();
-    LoadMenuW(usize, usize) -> usize = new_menu();
-    LoadMenuA(usize, usize) -> usize = new_menu();
-    DrawMenuBar(Hwnd) -> i32 = 1;
-    TrackPopupMenu(usize, u32, i32, i32, i32, Hwnd, usize) -> i32 = 0;
-    TrackPopupMenuEx(usize, u32, i32, i32, Hwnd, usize) -> i32 = 0;
-    EndMenu() -> i32 = 1;
-    HiliteMenuItem(Hwnd, usize, u32, u32) -> i32 = 0;
-    SetMenuDefaultItem(usize, u32, u32) -> i32 = 1;
-    SetMenuInfo(usize, usize) -> i32 = 1;
-    GetMenuInfo(usize, usize) -> i32 = 0;
-    GetMenuItemInfoW(usize, u32, i32, usize) -> i32 = 0;
-    SetMenuItemInfoW(usize, u32, i32, usize) -> i32 = 1;
-    GetMenuBarInfo(Hwnd, i32, i32, usize) -> i32 = 0;
-    GetMenuItemRect(Hwnd, usize, u32, usize) -> i32 = 0;
-    GetMenuStringW(usize, u32, usize, i32, u32) -> i32 = 0;
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn DestroyMenu(h: usize) -> i32 {
-    state().misc.menus.remove(&h).is_some().into()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn IsMenu(h: usize) -> i32 {
-    state().misc.menus.contains_key(&h).into()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn AppendMenuW(h: usize, flags: u32, id: usize, _: usize) -> i32 {
-    match state().misc.menus.get_mut(&h) {
-        Some(m) => {
-            m.push((id, flags));
-            1
-        }
-        None => fail(1401), // ERROR_INVALID_MENU_HANDLE
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn AppendMenuA(h: usize, flags: u32, id: usize, text: usize) -> i32 {
-    AppendMenuW(h, flags, id, text)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn InsertMenuW(h: usize, _: u32, flags: u32, id: usize, text: usize) -> i32 {
-    AppendMenuW(h, flags, id, text)
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn InsertMenuItemW(h: usize, _: u32, _: i32, item: *const [u32; 5]) -> i32 {
-    // SAFETY: MENUITEMINFO: tamanho, campos presentes, tipo, estado e número.
-    let v = unsafe { item.read() };
-    AppendMenuW(h, v[3], v[4] as usize, 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuItemCount(h: usize) -> i32 {
-    state().misc.menus.get(&h).map_or(-1, |m| m.len() as i32)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuItemID(h: usize, i: i32) -> u32 {
-    state().misc.menus.get(&h).and_then(|m| m.get(i as usize)).map_or(u32::MAX, |m| m.0 as u32)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetSubMenu(h: usize, i: i32) -> usize {
-    let s = state();
-    let item = s.misc.menus.get(&h).and_then(|m| m.get(i as usize)).copied();
-    item.filter(|i| s.misc.menus.contains_key(&i.0)).map_or(0, |i| i.0)
-}
-/// Estado antigo de um item; muda os bits de `mask` para os de `new`.
-fn mark(h: usize, id: u32, new: u32, mask: u32, by_position: bool) -> u32 {
-    let mut s = state();
-    let Some(m) = s.misc.menus.get_mut(&h) else { return u32::MAX };
-    let item = if by_position { m.get_mut(id as usize) } else { m.iter_mut().find(|i| i.0 == id as usize) };
-    let Some(i) = item else { return u32::MAX };
-    let old = i.1;
-    i.1 = old & !mask | new & mask;
-    old
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn CheckMenuItem(h: usize, id: u32, flags: u32) -> u32 {
-    match mark(h, id, flags, 8, flags & 0x400 != 0) {
-        u32::MAX => u32::MAX,
-        old => old & 8,
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn EnableMenuItem(h: usize, id: u32, flags: u32) -> i32 {
-    match mark(h, id, flags, 3, flags & 0x400 != 0) {
-        u32::MAX => -1,
-        old => (old & 3) as i32,
-    }
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenuState(h: usize, id: u32, flags: u32) -> u32 {
-    mark(h, id, 0, 0, flags & 0x400 != 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn DeleteMenu(h: usize, id: u32, flags: u32) -> i32 {
-    let mut s = state();
-    let Some(m) = s.misc.menus.get_mut(&h) else { return 0 };
-    let at = if flags & 0x400 != 0 { Some(id as usize) } else { m.iter().position(|i| i.0 == id as usize) };
-    let Some(i) = at.filter(|&i| i < m.len()) else { return 0 };
-    m.remove(i);
-    1
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn RemoveMenu(h: usize, id: u32, flags: u32) -> i32 {
-    DeleteMenu(h, id, flags)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn SetMenu(h: Hwnd, menu: usize) -> i32 {
-    let mut s = state();
-    let Some(w) = s.windows.get_mut(&h).filter(|w| w.parent == 0) else { return fail(INVALID_WINDOW) };
-    w.id = menu;
-    1
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMenu(h: Hwnd) -> usize {
-    state().windows.get(&h).filter(|w| w.parent == 0).map_or(0, |w| w.id)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn GetSystemMenu(_: Hwnd, revert: i32) -> usize {
-    if revert != 0 { 0 } else { new_menu() }
-}
-
 // ---- área de transferência ----
 
 // Vale dentro do programa: o que um copia não chega aos outros.
@@ -1220,15 +1090,6 @@ constant! {
     DrawAnimatedRects(Hwnd, i32, usize, usize) -> i32 = 1;
     GrayStringW(usize, usize, usize, isize, i32, i32, i32, i32, i32) -> i32 = 0;
     // Não há barras de rolagem fora do conteúdo.
-    SetScrollInfo(Hwnd, i32, usize, i32) -> i32 = 0;
-    GetScrollInfo(Hwnd, i32, usize) -> i32 = 0;
-    SetScrollPos(Hwnd, i32, i32, i32) -> i32 = 0;
-    GetScrollPos(Hwnd, i32) -> i32 = 0;
-    SetScrollRange(Hwnd, i32, i32, i32, i32) -> i32 = 1;
-    GetScrollRange(Hwnd, i32, usize, usize) -> i32 = 0;
-    ShowScrollBar(Hwnd, i32, i32) -> i32 = 1;
-    EnableScrollBar(Hwnd, u32, u32) -> i32 = 0;
-    GetScrollBarInfo(Hwnd, i32, usize) -> i32 = 0;
 }
 
 // ---- textos ----

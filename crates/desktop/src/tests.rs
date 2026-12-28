@@ -316,3 +316,22 @@ fn every_border_resizes() {
         assert_eq!(area(&d, w), expected, "a partir de {x}, {y}");
     }
 }
+
+#[test]
+fn passive_windows_never_take_the_keyboard() {
+    let mut d = Desktop::new(640, 480);
+    let main = window(&mut d, ME, Rect::new(100, 100, 300, 200));
+    let area = Rect::new(120, 120, 50, 50);
+    let menu =
+        d.create(ME, Options { area, above: true, passive: true, show: Show::Normal, ..Options::default() }).unwrap();
+    go(&mut d, 130, 130, 0);
+    go(&mut d, 130, 130, LEFT);
+    go(&mut d, 130, 130, 0);
+    assert_eq!(d.focus, Some(main));
+    // Alt+Tab vai ao console e volta à janela, sem parar no menu.
+    d.next_window();
+    assert_eq!(d.focus, None);
+    d.next_window();
+    assert_eq!(d.focus, Some(main));
+    assert!(d.window(menu).is_some());
+}

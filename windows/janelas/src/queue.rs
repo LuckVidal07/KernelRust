@@ -275,6 +275,33 @@ fn wait(handles: &[usize], ms: u32, alertable: bool) -> u32 {
     }
 }
 
+/// Próxima mensagem, para os laços daqui: menus, barras de rolagem. Espera até `ms`. O fim do
+/// programa volta para a fila e aparece como `Some` com WM_QUIT.
+pub fn next_within(ms: u32) -> Option<Msg> {
+    let start = now();
+    loop {
+        if let Some(m) = next(Filter { hwnd: 0, min: 0, max: 0 }, true) {
+            if m.message == wm::QUIT {
+                PostQuitMessage(m.w as i32);
+            }
+            return Some(m);
+        }
+        let left = ms.saturating_sub(now().wrapping_sub(start));
+        if left == 0 {
+            return None;
+        }
+        wait(&[], left, false);
+    }
+}
+/// Trata uma mensagem como o laço principal de um programa trataria.
+pub fn handle(m: &Msg) {
+    // SAFETY: variável local.
+    unsafe {
+        TranslateMessage(m);
+        dispatch(m);
+    }
+}
+
 unsafe fn take(out: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: bool) -> bool {
     let filter = Filter { hwnd, min, max };
     let Some(m) = next(filter, remove) else { return false };

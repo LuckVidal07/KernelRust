@@ -67,8 +67,8 @@ impl State {
                 menu: 0,
             });
         }
-        // Os diálogos têm um número fixo.
-        self.classes[0].atom = 0x8002;
+        self.classes[0].atom = controls::DIALOG_ATOM;
+        self.classes[controls::CLASSES.len() - 1].atom = controls::MENU_ATOM;
     }
     pub fn class(&mut self, name: &Name) -> Option<&mut Class> {
         self.builtin();
