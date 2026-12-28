@@ -86,6 +86,8 @@ struct Window {
     previous: Show,
     pointer: Pointer,
     pixels: Vec<u32>,
+    /// Botões do último evento do mouse, e se ele foi só movimento.
+    mouse: (u8, bool),
 }
 
 impl Window {
@@ -244,6 +246,7 @@ impl Desktop {
             previous: Show::Normal,
             pointer: Pointer::Arrow,
             pixels,
+            mouse: (0, false),
         });
         self.queues.entry(owner.thread).or_default();
         self.raise(id);
@@ -416,7 +419,16 @@ impl Desktop {
     fn push(&mut self, id: u32, event: Event) {
         let Some(thread) = self.window(id).map(|w| w.owner.thread) else { return };
         let Some(q) = self.queues.get_mut(&thread) else { return };
-        // O que só mostra o estado mais novo substitui o anterior ainda não lido.
+        // O que só mostra o estado mais novo substitui o anterior ainda não lido. Um clique
+        // não: ele vale no ponto em que aconteceu.
+        let mut moving = false;
+        if let Event::Mouse { buttons, .. } = event
+            && let Some(w) = self.windows.iter_mut().find(|w| w.id == id)
+        {
+            let same = w.mouse.0 == buttons;
+            moving = same && w.mouse.1;
+            w.mouse = (buttons, same);
+        }
         match (q.back_mut(), event) {
             (Some((last, Event::Area(old))), Event::Area(new)) if *last == id => {
                 *old = new;
@@ -425,7 +437,7 @@ impl Desktop {
             (
                 Some((last, Event::Mouse { x, y, dx, dy, wheel: 0, buttons, modifiers })),
                 Event::Mouse { x: nx, y: ny, dx: ndx, dy: ndy, wheel: 0, buttons: nb, modifiers: nm },
-            ) if *last == id && *buttons == nb && *modifiers == nm => {
+            ) if moving && *last == id && *buttons == nb && *modifiers == nm => {
                 (*x, *y, *dx, *dy) = (nx, ny, dx.saturating_add(ndx), dy.saturating_add(ndy));
                 return;
             }

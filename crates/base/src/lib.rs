@@ -8,5 +8,6 @@ pub mod elf;
 pub mod font;
 pub mod frames;
 pub mod heap;
+pub mod keyboard;
 pub mod layout;
 pub mod paging;

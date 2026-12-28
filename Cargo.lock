@@ -4,11 +4,15 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base",
  "fs",
 ]
+
+[[package]]
+name = "acpi"
+version = "0.11.0"
 
 [[package]]
 name = "android_system_properties"
@@ -21,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "apoio"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ntabi",
 ]
@@ -40,7 +44,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "bit_field"
@@ -112,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "cmd"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "core-foundation-sys"
@@ -156,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "abi",
  "base",
@@ -203,7 +207,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fs"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base",
 ]
@@ -291,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "janelas"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "base",
@@ -313,9 +317,10 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "abi",
+ "acpi",
  "base",
  "desktop",
  "fs",
@@ -323,12 +328,13 @@ dependencies = [
  "nt",
  "sandbox",
  "spleen-font",
+ "usb",
  "venus",
 ]
 
 [[package]]
 name = "kernel32"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -348,7 +354,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linux"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "abi",
  "base",
@@ -356,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "loader"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base",
  "uefi",
@@ -370,7 +376,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "msvcrt"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "libm",
@@ -379,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "nt"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "abi",
  "base",
@@ -388,11 +394,11 @@ dependencies = [
 
 [[package]]
 name = "ntabi"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "ntdll"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "base",
@@ -410,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "outras"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
 ]
@@ -432,15 +438,15 @@ dependencies = [
 
 [[package]]
 name = "programas"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "programas-dinamicos"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "programas-windows"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "ash",
@@ -501,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fs",
 ]
@@ -652,6 +658,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "usb"
+version = "0.11.0"
+
+[[package]]
 name = "uuid"
 version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "venus"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "version_check"
@@ -674,7 +684,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vulkan"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -786,14 +796,14 @@ dependencies = [
 
 [[package]]
 name = "ws2_32"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "apoio",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fatfs",
  "fs",

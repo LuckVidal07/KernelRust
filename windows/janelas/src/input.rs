@@ -181,6 +181,7 @@ fn key(code: u16, down: bool, repeat: bool, ch: Option<char>, modifiers: u8) {
     const ALT: u8 = 4;
     const CONTROL: u8 = 2;
     const F10: u8 = 0x79;
+    const RIGHT_ALT: u8 = 0xa5;
     let extended = code >= 0xe000;
     let (vk, side) = {
         let mut s = state();
@@ -200,11 +201,24 @@ fn key(code: u16, down: bool, repeat: bool, ch: Option<char>, modifiers: u8) {
         }
         (vk, side)
     };
+    if code == 0 {
+        // Só uma letra: a que veio depois de um acento que não combinou com ela.
+        let mut s = state();
+        let q = s.mine();
+        let hwnd = if q.focus != 0 { q.focus } else { q.active };
+        if let Some(c) = ch.filter(|_| hwnd != 0) {
+            let at = q.at;
+            s.push(Msg { hwnd, message: wm::CHAR, w: c as usize, l: 1, time: now(), at }, None, 0);
+        }
+        return;
+    }
     if vk == 0 {
         return;
     }
-    // Com Alt e sem Ctrl, ou com F10, a tecla é do sistema.
-    let system = modifiers & (ALT | CONTROL) == ALT || vk == F10 || vk == vk::MENU && down;
+    // Com Alt e sem Ctrl, ou com F10, a tecla é do sistema. O Alt da direita também serve
+    // para escrever.
+    let writes = ch.is_some() && state().mine().live[usize::from(RIGHT_ALT)] & 0x80 != 0;
+    let system = modifiers & (ALT | CONTROL) == ALT && !writes || vk == F10 || vk == vk::MENU && down;
     let message = match (system, down) {
         (false, true) => wm::KEYDOWN,
         (false, false) => wm::KEYUP,

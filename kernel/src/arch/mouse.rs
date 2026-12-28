@@ -77,15 +77,7 @@ fn start() -> Option<()> {
     tell(0xf4)
 }
 
-pub fn irq() {
-    // SAFETY: ler o estado e, se o byte é do mouse, o próprio byte.
-    unsafe {
-        if inb(CONTROL) & 0x21 == 0x21 {
-            receive(inb(DATA));
-        }
-    }
-}
-
+/// Um byte do mouse, separado dos do teclado por `input::poll_ps2`.
 pub fn receive(byte: u8) {
     let mut p = PACKET.lock();
     let now = timer::ticks();

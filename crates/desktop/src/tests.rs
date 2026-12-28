@@ -277,3 +277,22 @@ fn random_use_keeps_the_screen_right() {
         }
     }
 }
+
+#[test]
+fn a_click_keeps_its_place() {
+    let mut d = Desktop::new(640, 480);
+    let w = window(&mut d, ME, Rect::new(100, 100, 300, 200));
+    go(&mut d, 110, 110, 0);
+    go(&mut d, 120, 120, LEFT);
+    // Sem ninguém lendo a fila, só os movimentos seguidos se juntam.
+    [130, 140, 150].map(|x| go(&mut d, x, 120, LEFT));
+    go(&mut d, 150, 120, 0);
+    [160, 170].map(|x| go(&mut d, x, 120, 0));
+    let all = events(&mut d, ME.thread);
+    let mouse = all.iter().filter_map(|e| match e {
+        Event::Mouse { x, buttons, .. } => Some((*x, *buttons)),
+        _ => None,
+    });
+    assert_eq!(mouse.collect::<Vec<_>>(), [(10, 0), (20, LEFT), (50, LEFT), (50, 0), (70, 0)]);
+    assert_eq!(area(&d, w).x, 100);
+}

@@ -92,7 +92,7 @@ pub fn update() {
                         && down
                         && let Some(c) = ch
                     {
-                        input::push(c);
+                        input::text(c);
                     }
                 }
                 // Sem janelas não há ponteiro.
