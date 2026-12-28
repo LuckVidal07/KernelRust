@@ -14,6 +14,8 @@ pub struct Timer {
     period: u32,
     due: u32,
     proc: usize,
+    /// De `SetSystemTimer`, que os controles usam: chega como WM_SYSTIMER.
+    system: bool,
 }
 
 /// Chamado antes de cada mensagem de teclado: a tecla e o caractere que ela escreve.
@@ -228,7 +230,14 @@ fn next(filter: Filter, remove: bool) -> Option<Msg> {
     let time = now();
     for i in 0..s.mine().timers.len() {
         let t = &s.mine().timers[i];
-        let m = Msg { hwnd: t.hwnd, message: wm::TIMER, w: t.id, l: t.proc as isize, time, at: Point::default() };
+        let m = Msg {
+            hwnd: t.hwnd,
+            message: if t.system { wm::SYSTIMER } else { wm::TIMER },
+            w: t.id,
+            l: t.proc as isize,
+            time,
+            at: Point::default(),
+        };
         if due(t, time) && s.passes(&filter, &m) {
             if remove {
                 let t = &mut s.mine().timers[i];
@@ -418,7 +427,7 @@ pub unsafe extern "system" fn TranslateMessage(m: *const Msg) -> i32 {
 unsafe fn dispatch(m: *const Msg) -> isize {
     // SAFETY: contrato das funções que chamam esta.
     let m = unsafe { m.read() };
-    if m.message == wm::TIMER && m.l != 0 {
+    if matches!(m.message, wm::TIMER | wm::SYSTIMER) && m.l != 0 {
         // O relógio traz a função a chamar.
         // SAFETY: endereço que o programa deu a `SetTimer`.
         let f = unsafe { core::mem::transmute::<isize, extern "system" fn(Hwnd, u32, usize, u32)>(m.l) };
@@ -494,6 +503,13 @@ constant! {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetTimer(hwnd: Hwnd, id: usize, ms: u32, proc: usize) -> usize {
+    start_timer(hwnd, id, ms, proc, false)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn SetSystemTimer(hwnd: Hwnd, id: usize, ms: u32, proc: usize) -> usize {
+    start_timer(hwnd, id, ms, proc, true)
+}
+fn start_timer(hwnd: Hwnd, id: usize, ms: u32, proc: usize, system: bool) -> usize {
     let mut s = state();
     let owner = match s.windows.get(&hwnd) {
         Some(w) => w.thread,
@@ -510,8 +526,8 @@ pub extern "system" fn SetTimer(hwnd: Hwnd, id: usize, ms: u32, proc: usize) -> 
         }
     }
     let q = s.queue(owner);
-    q.timers.retain(|t| (t.hwnd, t.id) != (hwnd, id));
-    q.timers.push(Timer { hwnd, id, period, due, proc });
+    q.timers.retain(|t| (t.hwnd, t.id, t.system) != (hwnd, id, system));
+    q.timers.push(Timer { hwnd, id, period, due, proc, system });
     s.signal(owner);
     if hwnd == 0 { id } else { id.max(1) }
 }
@@ -521,10 +537,17 @@ pub extern "system" fn SetCoalescableTimer(hwnd: Hwnd, id: usize, ms: u32, proc:
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn KillTimer(hwnd: Hwnd, id: usize) -> i32 {
+    stop_timer(hwnd, id, false)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn KillSystemTimer(hwnd: Hwnd, id: usize) -> i32 {
+    stop_timer(hwnd, id, true)
+}
+fn stop_timer(hwnd: Hwnd, id: usize, system: bool) -> i32 {
     let mut s = state();
     let owner = s.windows.get(&hwnd).map_or_else(thread, |w| w.thread);
     let q = s.queue(owner);
     let before = q.timers.len();
-    q.timers.retain(|t| (t.hwnd, t.id) != (hwnd, id));
+    q.timers.retain(|t| (t.hwnd, t.id, t.system) != (hwnd, id, system));
     (q.timers.len() != before).into()
 }

@@ -20,7 +20,7 @@ pub struct Misc {
     /// Quantas vezes o ponteiro foi mostrado, menos quantas foi escondido.
     shown: i32,
     /// Ponteiros criados pelo programa que não têm nada para mostrar.
-    blank_cursors: Vec<usize>,
+    pub blank_cursors: Vec<usize>,
     caret: (Hwnd, i32, i32),
     /// Alt foi apertado e nada mais, até agora.
     pub alone: bool,
@@ -145,19 +145,15 @@ pub unsafe extern "system" fn CreateCursor(
     unsafe { blank(c, w, h, and, xor) };
     c
 }
-/// ICONINFO: ícone ou ponteiro, dois inteiros, máscara e cores.
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateIconIndirect(_info: usize) -> usize {
-    state().handle()
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn LoadImageW(module: usize, name: *const u16, kind: u32, _w: i32, _h: i32, flags: u32) -> usize {
+pub extern "system" fn LoadImageW(module: usize, name: *const u16, kind: u32, w: i32, _h: i32, flags: u32) -> usize {
     const FROM_FILE: u32 = 0x10;
     match kind {
         0 if flags & FROM_FILE == 0 => draw::load_bitmap(module, name),
         0 => fail(NOT_SUPPORTED) as usize,
         2 => LoadCursorW(module, name.addr()),
-        _ => state().handle(),
+        // SAFETY: contrato da função: um nome ou um número.
+        _ => unsafe { icons::load_image(module, name, w, flags, false) },
     }
 }
 #[unsafe(no_mangle)]
@@ -177,27 +173,13 @@ pub unsafe extern "system" fn LoadBitmapA(module: usize, name: *const u8) -> usi
     draw::load_bitmap(module, name.ended())
 }
 constant! {
-    // Os ícones existem como handles, mas ainda não são desenhados em lugar algum.
-    LoadIconW(usize, usize) -> usize = state().handle();
-    LoadIconA(usize, usize) -> usize = state().handle();
-    CreateIcon(usize, i32, i32, u8, u8, usize, usize) -> usize = state().handle();
-    CreateIconFromResource(usize, u32, i32, u32) -> usize = state().handle();
-    CreateIconFromResourceEx(usize, u32, i32, u32, i32, i32, u32) -> usize = state().handle();
-    LookupIconIdFromDirectory(usize, i32) -> i32 = 0;
-    LookupIconIdFromDirectoryEx(usize, i32, i32, i32, u32) -> i32 = 0;
-    CopyIcon(usize) -> usize = state().handle();
-    DestroyIcon(usize) -> i32 = 1;
-    DestroyCursor(usize) -> i32 = 1;
-    DrawIcon(usize, i32, i32, usize) -> i32 = 1;
-    DrawIconEx(usize, i32, i32, usize, i32, i32, u32, usize, u32) -> i32 = 1;
-    GetIconInfo(usize, usize) -> i32 = fail(NOT_SUPPORTED);
     LoadCursorFromFileW(usize) -> usize = 0;
     SetSystemCursor(usize, u32) -> i32 = 0;
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CopyImage(h: usize, kind: u32, _: i32, _: i32, _: u32) -> usize {
+pub extern "system" fn CopyImage(h: usize, kind: u32, w: i32, height: i32, _: u32) -> usize {
     if kind != 0 {
-        return h;
+        return icons::copy_image(h, w, height);
     }
     let mut s = state();
     let Some(v) = s.bitmap(h).map(|b| b.view.clone()) else { return 0 };
@@ -1225,139 +1207,44 @@ pub unsafe extern "system" fn LoadStringA(module: usize, id: u32, out: *mut u8, 
     resource_text(module, id).map_or(0, |t| unsafe { copy(&narrow(t), out, cap) })
 }
 
-/// O `printf` simples da `user32`: até 1023 caracteres, sem números com vírgula.
-unsafe fn format(f: &[u16], mut args: *const u64, wide_default: bool) -> Vec<u16> {
+/// O texto de `wsprintf`, que nunca passa de 1023 caracteres.
+unsafe fn format<U: apoio::printf::Unit>(f: &[U], args: *const u64) -> Vec<U> {
     let mut out = Vec::new();
-    let mut i = 0;
-    let at = |i: usize| f.get(i).and_then(|&c| u8::try_from(c).ok()).unwrap_or(0);
-    while i < f.len() {
-        if at(i) != b'%' {
-            out.push(f[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let (mut left, mut zero, mut alt) = (false, false, false);
-        loop {
-            match at(i) {
-                b'-' => left = true,
-                b'0' => zero = true,
-                b'#' => alt = true,
-                _ => break,
-            }
-            i += 1;
-        }
-        let number = |i: &mut usize| {
-            let mut n = 0usize;
-            while at(*i).is_ascii_digit() {
-                n = (n * 10 + usize::from(at(*i) - b'0')).min(1023);
-                *i += 1;
-            }
-            n
-        };
-        let width = number(&mut i);
-        let mut precision = None;
-        if at(i) == b'.' {
-            i += 1;
-            precision = Some(number(&mut i));
-        }
-        let (mut long, mut short, mut big) = (false, false, false);
-        loop {
-            match at(i) {
-                b'l' | b'w' => long = true,
-                b'h' => short = true,
-                b'I' if at(i + 1) == b'6' => {
-                    big = true;
-                    i += 2;
-                }
-                b'I' => big = true,
-                _ => break,
-            }
-            i += 1;
-        }
-        let kind = at(i);
-        i += 1;
-        if kind == b'%' {
-            out.push(kind.into());
-            continue;
-        }
-        // SAFETY: contrato das funções que chamam esta: há um argumento para cada formato.
-        let v = unsafe {
-            let v = args.read();
-            args = args.add(1);
-            v
-        };
-        let narrower = if big { v } else { v & 0xffff_ffff };
-        let digits = |t: alloc::string::String| -> Vec<u16> {
-            let missing = precision.unwrap_or(1).saturating_sub(t.len());
-            core::iter::repeat_n(u16::from(b'0'), missing).chain(t.encode_utf16()).collect()
-        };
-        let mut sign: Vec<u16> = Vec::new();
-        let body: Vec<u16> = match kind {
-            b'd' | b'i' => {
-                let n = if big { v as i64 } else { i64::from(v as i32) };
-                if n < 0 {
-                    sign.push(b'-'.into());
-                }
-                digits(alloc::format!("{}", n.unsigned_abs()))
-            }
-            b'u' => digits(alloc::format!("{narrower}")),
-            b'x' | b'X' => {
-                if alt {
-                    sign.extend([u16::from(b'0'), kind.into()]);
-                }
-                digits(if kind == b'x' { alloc::format!("{narrower:x}") } else { alloc::format!("{narrower:X}") })
-            }
-            b'p' => alloc::format!("{v:016X}").encode_utf16().collect(),
-            b'c' | b'C' => alloc::vec![v as u16],
-            b's' | b'S' => {
-                let wide_text = if long || short { long } else { (kind == b's') == wide_default };
-                // SAFETY: idem: o argumento é um texto terminado em zero.
-                let mut t =
-                    unsafe { if wide_text { apoio::wstr(v as *const u16).to_vec() } else { widen(v as *const u8) } };
-                t.truncate(precision.unwrap_or(usize::MAX));
-                t
-            }
-            _ => Vec::new(),
-        };
-        let missing = width.saturating_sub(sign.len() + body.len());
-        let fill = |c: u8| core::iter::repeat_n(u16::from(c), missing);
-        match (left, zero) {
-            (true, _) => out.extend(sign.into_iter().chain(body).chain(fill(b' '))),
-            (_, true) => out.extend(sign.into_iter().chain(fill(b'0')).chain(body)),
-            _ => out.extend(fill(b' ').chain(sign).chain(body)),
-        }
-    }
+    // SAFETY: contrato das funções que chamam esta.
+    unsafe { apoio::printf::format(f, args, &mut |c| out.push(c)) };
     out.truncate(1023);
     out
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn wvsprintfW(out: *mut u16, f: *const u16, args: *const u64) -> i32 {
     // SAFETY: contrato da função: `out` tem 1024 caracteres.
-    unsafe { copy(&format(apoio::wstr(f), args, true), out, 1024) }
+    unsafe { copy(&format(apoio::wstr(f), args), out, 1024) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn wvsprintfA(out: *mut u8, f: *const u8, args: *const u64) -> i32 {
     // SAFETY: idem.
-    unsafe { copy(&narrow(&format(&widen(f), args, false)), out, 1024) }
+    unsafe { copy(&format(apoio::cstr(f), args), out, 1024) }
 }
-/// Junta os argumentos dos registradores aos da pilha, na área que quem chama reserva.
-macro_rules! variadic {
-    ($($name:ident => $to:ident;)*) => {$(
-        #[unsafe(naked)]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "mov [rsp + 24], r8",
-                "mov [rsp + 32], r9",
-                "lea r8, [rsp + 24]",
-                "jmp {}",
-                sym $to,
-            )
-        }
-    )*};
-}
-variadic! {
+apoio::variadic! {
     wsprintfW => wvsprintfW;
     wsprintfA => wvsprintfA;
+}
+
+constant! {
+    // Não há metarquivos.
+    CreateMetaFileW(usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CloseMetaFile(usize) -> usize = 0;
+    DeleteMetaFile(usize) -> i32 = 1;
+    GetMetaFileW(usize) -> usize = 0;
+    PlayMetaFile(usize, usize) -> i32 = 0;
+    SetMetaFileBitsEx(u32, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CreateEnhMetaFileW(usize, usize, usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    CloseEnhMetaFile(usize) -> usize = 0;
+    DeleteEnhMetaFile(usize) -> i32 = 1;
+    GetEnhMetaFileW(usize) -> usize = 0;
+    GetEnhMetaFileBits(usize, u32, usize) -> u32 = 0;
+    GetEnhMetaFileHeader(usize, u32, usize) -> u32 = 0;
+    SetEnhMetaFileBits(u32, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    SetWinMetaFileBits(u32, usize, usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
+    PlayEnhMetaFile(usize, usize, usize) -> i32 = 0;
 }

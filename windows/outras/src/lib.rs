@@ -20,6 +20,8 @@ unsafe extern "system" {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SetLastError(code: u32);
+    fn LoadLibraryA(name: *const u8) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
     fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, cap: u32) -> u32;
 }
 
@@ -139,6 +141,36 @@ pub unsafe extern "system" fn RegOpenKeyExA(_: usize, _: *const u8, _: u32, _: u
     // SAFETY: idem.
     unsafe { out.write(0) };
     FILE_NOT_FOUND
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RegOpenKeyW(key: usize, name: *const u16, out: *mut usize) -> u32 {
+    // SAFETY: idem.
+    unsafe { RegOpenKeyExW(key, name, 0, 0, out) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RegOpenKeyA(key: usize, name: *const u8, out: *mut usize) -> u32 {
+    // SAFETY: idem.
+    unsafe { RegOpenKeyExA(key, name, 0, 0, out) }
+}
+
+/// Adivinha se um arquivo está em UTF-16: pela marca do começo, ou por ter metade dos bytes
+/// zerados. `tests` entra com o que conferir e sai com o que deu certo.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn IsTextUnicode(p: *const u8, len: i32, tests: *mut u32) -> i32 {
+    const ZEROS: u32 = 2;
+    const SIGNATURE: u32 = 8;
+    // SAFETY: contrato da função.
+    unsafe {
+        let b = core::slice::from_raw_parts(p, len.max(0) as usize);
+        let zeros = b.iter().skip(1).step_by(2).filter(|&&c| c == 0).count();
+        let found = if b.starts_with(&[0xff, 0xfe]) { SIGNATURE } else { 0 }
+            | if b.len() % 2 == 0 && zeros * 4 > b.len() { ZEROS } else { 0 };
+        if !tests.is_null() {
+            tests.write(tests.read() & found);
+        }
+        (found != 0).into()
+    }
 }
 
 // ---- usuário, permissões e registro de eventos ----
@@ -324,6 +356,42 @@ pub unsafe extern "system" fn SysStringLen(p: *const u16) -> u32 {
 }
 
 // ---- pastas e linha de comando ----
+
+/// Uma função da `janelas.dll`, que só é carregada quando for mesmo preciso.
+fn window_function(name: &core::ffi::CStr) -> usize {
+    // SAFETY: textos terminados em zero.
+    unsafe {
+        match LoadLibraryA(c"user32.dll".as_ptr().cast()) {
+            0 => 0,
+            m => GetProcAddress(m, name.as_ptr().cast()),
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ShellAboutW(owner: usize, name: *const u16, other: *const u16, _: usize) -> i32 {
+    match window_function(c"FusaoShellAbout") {
+        0 => 0,
+        f => {
+            // SAFETY: contrato da função, e a `janelas.dll` a exporta com esta assinatura.
+            unsafe {
+                let f: extern "system" fn(usize, *const u16, *const u16) -> i32 = core::mem::transmute(f);
+                f(owner, name, other)
+            }
+        }
+    }
+}
+/// Textos de até 299 letras.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ShellAboutA(owner: usize, name: *const u8, other: *const u8, icon: usize) -> i32 {
+    let (mut a, mut b) = ([0u16; 300], [0u16; 300]);
+    for (from, to) in [(name, &mut a), (other, &mut b)] {
+        // SAFETY: contrato da função; sobra um zero no fim.
+        let text = unsafe { apoio::cstr(from) }.utf8_chunks().flat_map(|c| c.valid().encode_utf16());
+        to[..299].iter_mut().zip(text).for_each(|(t, c)| *t = c);
+    }
+    // SAFETY: textos locais.
+    unsafe { ShellAboutW(owner, a.as_ptr(), b.as_ptr(), icon) }
+}
 
 const E_FAIL: u32 = 0x8000_4005;
 /// Pastas do usuário, pelas variáveis de ambiente que as guardam.

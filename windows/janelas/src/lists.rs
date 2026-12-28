@@ -537,7 +537,7 @@ fn scroll_to(h: Hwnd, top: i32) {
     }
 }
 /// O que fazer com um aviso de uma barra de rolagem: novo lugar.
-fn scrolled(h: Hwnd, which: i32, code: usize, now: i32, line: i32, page: i32) -> i32 {
+pub fn scrolled(h: Hwnd, which: i32, code: usize, now: i32, line: i32, page: i32) -> i32 {
     match code & 0xffff {
         0 => now - line,
         1 => now + line,
@@ -967,6 +967,9 @@ fn combo<R>(h: Hwnd, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
 }
 pub fn is_combo(h: Hwnd) -> bool {
     combo(h, |_| ()).is_some()
+}
+pub fn is_open(h: Hwnd) -> bool {
+    combo(h, |c| c.open) == Some(true)
 }
 fn parts(h: Hwnd) -> (Hwnd, Hwnd, bool) {
     combo(h, |c| (c.edit, c.list, c.open)).unwrap_or_default()

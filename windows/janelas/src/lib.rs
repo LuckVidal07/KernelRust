@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod bitmap;
 mod class;
+mod common;
 mod controls;
 mod default;
 mod dialog;
@@ -21,6 +22,7 @@ mod draw;
 mod edit;
 mod fonts;
 mod gdi;
+mod icons;
 mod input;
 mod kernel;
 mod lists;

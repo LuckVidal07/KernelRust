@@ -611,3 +611,163 @@ pub extern "system" fn DebugBreak() {
     // SAFETY: gera a exceção de ponto de parada, como no Windows.
     unsafe { core::arch::asm!("int3") }
 }
+/// Os blocos nunca se movem: o handle é o próprio endereço.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalSize(p: *mut u8) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: idem.
+    match unsafe { memory::HeapSize(memory::GetProcessHeap(), 0, p) } {
+        usize::MAX => 0,
+        n => n,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalReAlloc(p: *mut u8, size: usize, flags: u32) -> *mut u8 {
+    const MODIFY: u32 = 0x80;
+    if flags & MODIFY != 0 {
+        return p;
+    }
+    // SAFETY: idem. GMEM_ZEROINIT (0x40) vira HEAP_ZERO_MEMORY (8).
+    unsafe { memory::HeapReAlloc(memory::GetProcessHeap(), if flags & 0x40 != 0 { 8 } else { 0 }, p, size) }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GlobalHandle(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GlobalFlags(_: *mut u8) -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalLock(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalUnlock(_: *mut u8) -> i32 {
+    FALSE
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalHandle(p: *mut u8) -> *mut u8 {
+    p
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalFlags(_: *mut u8) -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LocalSize(p: *mut u8) -> usize {
+    // SAFETY: idem.
+    unsafe { GlobalSize(p) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LocalReAlloc(p: *mut u8, size: usize, flags: u32) -> *mut u8 {
+    // SAFETY: idem.
+    unsafe { GlobalReAlloc(p, size, flags) }
+}
+
+// ---- conferência de ponteiros, que o próprio Windows desaconselha ----
+
+/// Se a faixa toda está em páginas com uma destas permissões.
+fn allows(at: usize, len: usize, permissions: u32) -> bool {
+    let Some(end) = at.checked_add(len) else { return false };
+    let mut p = at;
+    while p < end {
+        let mut info = [0u64; 6];
+        // SAFETY: área local com o tamanho informado.
+        if unsafe { memory::VirtualQuery(p, info.as_mut_ptr().cast(), 48) } == 0 {
+            return false;
+        }
+        const COMMITTED: u32 = 0x1000;
+        const GUARD: u32 = 0x100;
+        let (state, protect) = (info[4] as u32, (info[4] >> 32) as u32);
+        if state != COMMITTED || protect & GUARD != 0 || protect & permissions == 0 {
+            return false;
+        }
+        p = info[0] as usize + info[3] as usize;
+    }
+    true
+}
+const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadReadPtr(p: usize, len: usize) -> i32 {
+    (len > 0 && !allows(p, len, READABLE)).into()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadWritePtr(p: usize, len: usize) -> i32 {
+    (len > 0 && !allows(p, len, WRITABLE)).into()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadCodePtr(p: usize) -> i32 {
+    (!allows(p, 1, READABLE)).into()
+}
+/// Confere só o começo: o resto do texto costuma estar na mesma página.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadStringPtrA(p: usize, max: usize) -> i32 {
+    IsBadReadPtr(p, max.min(1))
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn IsBadStringPtrW(p: usize, max: usize) -> i32 {
+    IsBadReadPtr(p, max.min(1) * 2)
+}
+
+// ---- DLLs que só são carregadas na primeira chamada ----
+
+/// ImgDelayDescr: marcas e, relativos à imagem que pede, o nome da DLL, o lugar do handle
+/// dela, a tabela de endereços e a de nomes.
+#[repr(C)]
+pub struct Delayed {
+    flags: u32,
+    dll: u32,
+    module: u32,
+    addresses: u32,
+    names: u32,
+}
+type Hook = extern "system" fn(u32, *const u8) -> usize;
+/// Acha a função de uma importação adiada e a guarda para as próximas chamadas.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ResolveDelayLoadedAPI(
+    base: *mut u8,
+    what: *const Delayed,
+    _: usize,
+    system_hook: Option<Hook>,
+    slot: *mut usize,
+    _: u32,
+) -> usize {
+    // SAFETY: contrato da função: a tabela é da imagem em `base`.
+    unsafe {
+        let d = &*what;
+        let name = base.add(d.dll as usize);
+        let handle = base.add(d.module as usize).cast::<usize>();
+        if handle.read() == 0 {
+            handle.write(module::LoadLibraryA(name));
+        }
+        let i = slot.offset_from(base.add(d.addresses as usize).cast()) as usize;
+        let entry = base.add(d.names as usize).cast::<u64>().add(i).read();
+        let function = if entry >> 63 != 0 {
+            core::ptr::without_provenance(usize::from(entry as u16))
+        } else {
+            base.add(entry as usize + 2).cast_const()
+        };
+        let found = if handle.read() == 0 { 0 } else { module::GetProcAddress(handle.read(), function) };
+        match (found, system_hook) {
+            (0, Some(hook)) => hook(name.addr() as u32, function),
+            (0, None) => 0,
+            (f, _) => {
+                slot.write(f);
+                f
+            }
+        }
+    }
+}
+/// O que substitui uma função que não existe: a exceção que o Windows usa.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DelayLoadFailureHook(_: *const u8, _: *const u8) -> usize {
+    extern "system" fn absent() -> usize {
+        fail(error::PROC_NOT_FOUND);
+        0
+    }
+    absent as *const () as usize
+}

@@ -223,6 +223,16 @@ pub unsafe extern "system" fn CompareStringEx(
     unsafe { CompareStringW(0, flags, a, a_len, b, b_len) }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    // SAFETY: idem.
+    unsafe { compare(a, -1, b, -1, true, false) - 2 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpA(a: *const u8, b: *const u8) -> i32 {
+    // SAFETY: idem.
+    unsafe { lstrcmpW(widen(a).as_ptr(), widen(b).as_ptr()) }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
     // SAFETY: idem.
     unsafe { compare(a, -1, b, -1, true, true) - 2 }
@@ -234,6 +244,8 @@ pub unsafe extern "system" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
 }
 
 const INVARIANT: u32 = 0x7f;
+/// O idioma dos menus e das mensagens, no sistema e nos programas que trazem vários: pt-BR.
+pub const PORTUGUESE: u16 = 0x416;
 macro_rules! constant {
     ($($name:ident($($arg:ty),*) -> $ret:ty = $value:expr;)*) => {$(
         #[unsafe(no_mangle)]
@@ -248,7 +260,7 @@ constant! {
     GetThreadLocale() -> u32 = INVARIANT;
     GetUserDefaultLangID() -> u16 = INVARIANT as u16;
     GetSystemDefaultLangID() -> u16 = INVARIANT as u16;
-    GetUserDefaultUILanguage() -> u16 = INVARIANT as u16;
+    GetUserDefaultUILanguage() -> u16 = PORTUGUESE;
     LocaleNameToLCID(*const u16, u32) -> u32 = INVARIANT;
     IsValidLocale(u32, u32) -> i32 = TRUE;
     IsValidLocaleName(*const u16) -> i32 = TRUE;

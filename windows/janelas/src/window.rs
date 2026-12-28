@@ -35,6 +35,8 @@ pub struct Window {
     /// Barras de rolagem: horizontal e vertical.
     pub bars: [scroll::Bar; 2],
     /// Cópia do menu do sistema, se o programa a pediu.
+    /// Imagem de um texto ou botão: se é um ícone, e o handle.
+    pub image: (bool, usize),
     pub system_menu: usize,
     pub thread: u32,
     /// Janela do kernel, criada quando esta aparece pela primeira vez.
@@ -278,6 +280,7 @@ fn create(r: Request) -> Hwnd {
                 own_frame: false,
                 bars: [scroll::Bar::WINDOW; 2],
                 system_menu: 0,
+                image: (false, 0),
                 thread: me,
                 kernel: 0,
                 surface: None,
@@ -1335,6 +1338,13 @@ pub extern "system" fn SetWindowTextA(h: Hwnd, text: *const u8) -> i32 {
     send::SendMessageA(h, wm::SETTEXT, 0, text as isize);
     IsWindow(h)
 }
+/// O texto guardado, sem perguntar à janela.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn InternalGetWindowText(h: Hwnd, out: *mut u16, cap: i32) -> i32 {
+    let title = state().windows.get(&h).map(|w| w.title.clone()).unwrap_or_default();
+    // SAFETY: contrato da função.
+    unsafe { copy(&title, out, cap) }
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowTextW(h: Hwnd, out: *mut u16, cap: i32) -> i32 {
     if cap <= 0 { 0 } else { send::SendMessageW(h, wm::GETTEXT, cap as usize, out as isize) as i32 }
@@ -1510,6 +1520,8 @@ props! {
 constant! {
     AnimateWindow(Hwnd, u32, u32) -> i32 = fail(NOT_SUPPORTED);
     ArrangeIconicWindows(Hwnd) -> u32 = 0;
+    CascadeWindows(Hwnd, u32, usize, u32, usize) -> u16 = 0;
+    TileWindows(Hwnd, u32, usize, u32, usize) -> u16 = 0;
     SetWindowRgn(Hwnd, usize, i32) -> i32 = 0;
     GetWindowRgn(Hwnd, usize) -> i32 = 0;
     // As janelas são sempre opacas.

@@ -164,7 +164,7 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
                     6 => color(dc, &r, 0xff_ffff),
                     7..=9 | 0x10..=0x12 => outline(dc, &r, 0xa0_a0a0),
                     // Ícones e imagens.
-                    3 | 0xe | 0xf => {}
+                    3 | 0xe | 0xf => _ = image(h, dc, r, false, style(h) & 0x200 != 0),
                     _ => {
                         // Esquerda, centro e direita; SS_SIMPLE e SS_LEFTNOWORDWRAP não quebram.
                         let mut flags = match kind {
@@ -185,6 +185,10 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
             });
             0
         }
+        // STM_SETICON, GETICON, SETIMAGE e GETIMAGE
+        0x170 => set_image(h, true, w, true),
+        0x172 => set_image(h, w == 1, l as usize, true),
+        0x171 | 0x173 => state().windows.get(&h).map_or(0, |w| w.image.1 as isize),
         wm::NCHITTEST if style(h) & NOTIFY == 0 => -1,
         wm::LBUTTONDOWN if style(h) & NOTIFY != 0 => {
             notify(h, NOTIFY_CLICK);
@@ -193,6 +197,35 @@ extern "system" fn label(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
         wm::GETDLGCODE => 0x100,
         _ => common(h, m, w, l),
     }
+}
+
+/// Troca a imagem de um controle e devolve a anterior. `fit`: ele fica do tamanho dela.
+fn set_image(h: Hwnd, icon: bool, image: usize, fit: bool) -> isize {
+    const KEEP_SIZE: u32 = 0x40 | 0x200 | 0x800;
+    let old = {
+        let mut s = state();
+        let Some(w) = s.windows.get_mut(&h) else { return 0 };
+        core::mem::replace(&mut w.image, (icon, image)).1
+    };
+    if fit
+        && style(h) & KEEP_SIZE == 0
+        && let Some((w, height)) = image_size(icon, image)
+    {
+        window::SetWindowPos(h, 0, 0, 0, w, height, 0x16);
+    }
+    repaint(h);
+    old as isize
+}
+fn image_size(icon: bool, image: usize) -> Option<(i32, i32)> {
+    if icon { icons::size(image) } else { state().bitmap(image).map(|b| (b.view.w, b.view.h)) }
+}
+/// Desenha a imagem de um controle, se houver. `center`: no meio da área.
+fn image(h: Hwnd, dc: usize, r: Rect, off: bool, center: bool) -> bool {
+    let (icon, image) = state().windows.get(&h).map_or((false, 0), |w| w.image);
+    let Some((w, height)) = image_size(icon, image) else { return false };
+    let (x, y) = if center { (r.l + (r.w() - w) / 2, r.t + (r.h() - height) / 2) } else { (r.l, r.t) };
+    let kind = if icon { 3 } else { 4 } | if off { 0x20 } else { 0 };
+    draw::DrawStateW(dc, 0, 0, image as isize, 0, x, y, 0, 0, kind) != 0
 }
 
 /// Tipos de botão, no estilo.
@@ -227,7 +260,8 @@ fn draw_button(h: Hwnd) {
             draw_item(h, dc, r, b.pressed, focused, disabled);
             return;
         }
-        let is_push = !matches!(kind, 2..=7 | 9);
+        // BS_PUSHLIKE: um botão que fica apertado enquanto marcado.
+        let is_push = !matches!(kind, 2..=7 | 9) || style & 0x1000 != 0;
         let brush = background(h, dc, if is_push { wm::CTLCOLORBTN } else { wm::CTLCOLORSTATIC });
         if kind != bs::GROUP {
             fill(dc, &r, brush);
@@ -238,9 +272,11 @@ fn draw_button(h: Hwnd) {
         }
         if is_push {
             let blue = kind == bs::DEFAULT || focused;
-            color(dc, &r, if b.pressed { 0xcc_e4f7 } else { 0xe1_e1e1 });
+            color(dc, &r, if b.pressed || b.checked == 1 { 0xcc_e4f7 } else { 0xe1_e1e1 });
             outline(dc, &r, if blue && !disabled { 0x00_78d7 } else { 0xad_adad });
-            write(dc, &text, r, 0x25);
+            if !image(h, dc, r, disabled, true) {
+                write(dc, &text, r, if style & 0x2000 != 0 { 0x11 } else { 0x25 });
+            }
             if focused {
                 // SAFETY: variável local.
                 unsafe { draw::DrawFocusRect(dc, &r.shrink(3)) };
@@ -401,6 +437,8 @@ extern "system" fn button(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
             bs::GROUP => 0x100,
             _ => 0x2000,
         },
+        0xf7 => set_image(h, w == 1, l as usize, false),
+        0xf6 => state().windows.get(&h).map_or(0, |w| w.image.1 as isize),
         GET_CHECK => button_mut(h, |b| b.checked).unwrap_or(0) as isize,
         SET_CHECK => {
             let most = if matches!(kind, bs::THREE_STATE | bs::AUTO_THREE) { 2 } else { 1 };

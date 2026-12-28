@@ -132,7 +132,7 @@ fn system_name(file: &[u8]) -> Option<Name> {
         b"msvcrt.dll"
     } else if starts(b"api-ms-win-security-") || starts(b"api-ms-win-core-com-") {
         b"outras.dll"
-    } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") {
+    } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") || same(b"shlwapi.dll", file) {
         b"kernel32.dll"
     } else if OTHERS.iter().any(|o| same(o, file)) {
         b"outras.dll"
@@ -161,7 +161,8 @@ const OTHERS: [&[u8]; 14] = [
     b"winmm.dll",
 ];
 /// Nomes atendidos pela `janelas.dll`.
-const WINDOWS: [&[u8]; 5] = [b"dwmapi.dll", b"gdi32.dll", b"msimg32.dll", b"shcore.dll", b"user32.dll"];
+const WINDOWS: [&[u8]; 7] =
+    [b"comdlg32.dll", b"dwmapi.dll", b"gdi32.dll", b"msimg32.dll", b"shcore.dll", b"user32.dll", b"winspool.drv"];
 
 /// Um módulo já carregado. Sem pasta, serve o de mesmo nome, venha de onde vier.
 fn find(name: &[u8]) -> Option<usize> {
@@ -430,7 +431,10 @@ const NUMBERED: [(&[u8], &[(u16, &[u8])]); 2] = [
 fn by_number(m: usize, number: u16) -> Option<usize> {
     let path = module(m).path;
     let path = path.bytes();
-    if path.iter().any(is_slash) {
+    // As nossas, sem uma lista, não têm nenhuma função pedida por número.
+    const OURS: [&[u8]; 7] =
+        [b"janelas.dll", b"kernel32.dll", b"msvcrt.dll", b"ntdll.dll", b"outras.dll", b"vulkan-1.dll", b"ws2_32.dll"];
+    if !OURS.iter().any(|o| same(o, path)) {
         // SAFETY: módulo carregado.
         return unsafe { export(m, b"", number, 0) };
     }

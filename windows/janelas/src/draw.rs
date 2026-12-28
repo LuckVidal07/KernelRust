@@ -458,7 +458,7 @@ pub extern "system" fn LineTo(hdc: usize, x: i32, y: i32) -> i32 {
     lines(hdc, [from, to].into_iter(), false);
     1
 }
-unsafe fn points<'a>(p: *const Point, n: i32) -> &'a [Point] {
+pub unsafe fn points<'a>(p: *const Point, n: i32) -> &'a [Point] {
     // SAFETY: contrato das funções que chamam esta.
     if n <= 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n as usize) } }
 }
@@ -479,6 +479,64 @@ pub unsafe extern "system" fn PolylineTo(hdc: usize, p: *const Point, n: i32) ->
     }
     1
 }
+/// O interior de um polígono, em trechos de uma linha. Vale a regra par-ímpar.
+pub fn polygon_rows(list: &[(i32, i32)], top: i32, bottom: i32) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut cuts = Vec::new();
+    for y in top..bottom {
+        cuts.clear();
+        for (i, &(x1, y1)) in list.iter().enumerate() {
+            let (x2, y2) = list[(i + 1) % list.len()];
+            if (y1 <= y) != (y2 <= y) {
+                let along = i64::from(y - y1) * i64::from(x2 - x1);
+                cuts.push(x1 + (along / i64::from(y2 - y1)) as i32);
+            }
+        }
+        cuts.sort_unstable();
+        let rows = cuts.chunks_exact(2).map(|pair| Rect { l: pair[0], r: pair[1], t: y, b: y + 1 });
+        out.extend(rows.filter(|r| !r.is_empty()));
+    }
+    out
+}
+/// Várias linhas de uma vez, com a quantidade de pontos de cada uma.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PolyPolyline(hdc: usize, mut p: *const Point, counts: *const u32, n: u32) -> i32 {
+    for i in 0..n as usize {
+        // SAFETY: contrato da função.
+        unsafe {
+            let count = counts.add(i).read();
+            Polyline(hdc, p, count as i32);
+            p = p.add(count as usize);
+        }
+    }
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PolyPolygon(hdc: usize, mut p: *const Point, counts: *const i32, n: i32) -> i32 {
+    for i in 0..n.max(0) as usize {
+        // SAFETY: idem.
+        unsafe {
+            let count = counts.add(i).read();
+            Polygon(hdc, p, count);
+            p = p.add(count.max(0) as usize);
+        }
+    }
+    1
+}
+/// Contorno de uma região, com a espessura dada.
+#[unsafe(no_mangle)]
+pub extern "system" fn FrameRgn(hdc: usize, region: usize, brush: usize, w: i32, h: i32) -> i32 {
+    let mut s = state();
+    let Some(all) = s.region(region).cloned() else { return 0 };
+    let sides = [(w, 0), (-w, 0), (0, h), (0, -h)];
+    let inside = sides.iter().fold(all.clone(), |r, &(x, y)| r.meet_all(&all.shift(sane(x), sane(y))));
+    let Some((p, look)) = s.place(hdc) else { return 1 };
+    let brush = s.brush(brush, Some(&look));
+    for r in all.minus_all(&inside).rects() {
+        s.fill_brush(&p, &look, &p.rect(r), &brush);
+    }
+    1
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Polygon(hdc: usize, p: *const Point, n: i32) -> i32 {
     // SAFETY: contrato da função.
@@ -490,20 +548,8 @@ pub unsafe extern "system" fn Polygon(hdc: usize, p: *const Point, n: i32) -> i3
             let list: Vec<_> = list.iter().map(|q| (sane(q.x) + p.x, sane(q.y) + p.y)).collect();
             let top = list.iter().map(|q| q.1).min().unwrap_or(0).max(0);
             let bottom = list.iter().map(|q| q.1).max().unwrap_or(0).min(p.view.h);
-            let mut cuts = Vec::new();
-            for y in top..bottom {
-                cuts.clear();
-                for (i, &(x1, y1)) in list.iter().enumerate() {
-                    let (x2, y2) = list[(i + 1) % list.len()];
-                    if (y1 <= y) != (y2 <= y) {
-                        let along = i64::from(y - y1) * i64::from(x2 - x1);
-                        cuts.push(x1 + (along / i64::from(y2 - y1)) as i32);
-                    }
-                }
-                cuts.sort_unstable();
-                for pair in cuts.chunks_exact(2) {
-                    s.fill_brush(&p, &look, &Rect { l: pair[0], r: pair[1], t: y, b: y + 1 }, &brush);
-                }
+            for r in polygon_rows(&list, top, bottom) {
+                s.fill_brush(&p, &look, &r, &brush);
             }
         }
     }
@@ -657,21 +703,28 @@ pub extern "system" fn AlphaBlend(
     blend: u32,
 ) -> i32 {
     let mut s = state();
-    let Some((view, area, _)) = source(&mut s, from, Rect::sized(sx, sy, sw, sh)) else { return 1 };
-    let Some((p, _)) = s.place(hdc) else { return 1 };
-    let to = p.rect(&Rect::sized(x, y, w, h));
-    let (opacity, own) = (blend >> 16 & 0xff, blend >> 24 & 1 != 0);
-    s.copy(&p, to, &Source { view: &view, area }, true, |_, _, new, old| {
-        for (n, &o) in new.iter_mut().zip(old) {
-            let alpha = if own { (*n >> 24) * opacity / 255 } else { opacity };
-            // As cores da origem já vêm multiplicadas pela opacidade dela.
-            *n = [24, 16, 8, 0].iter().fold(0, |v, &i| {
-                let part = |c: u32| c >> i & 255;
-                v | (part(*n) * opacity / 255 + part(o) * (255 - alpha) / 255).min(255) << i
-            });
-        }
-    });
+    if let Some((view, area, _)) = source(&mut s, from, Rect::sized(sx, sy, sw, sh)) {
+        s.blend_image(hdc, Rect::sized(x, y, w, h), &view, area, blend);
+    }
     1
+}
+impl State {
+    /// O trabalho de `AlphaBlend`, com uma imagem que não precisa estar em um DC.
+    pub fn blend_image(&mut self, hdc: usize, to: Rect, view: &View, area: Rect, blend: u32) {
+        let Some((p, _)) = self.place(hdc) else { return };
+        let to = p.rect(&to);
+        let (opacity, own) = (blend >> 16 & 0xff, blend >> 24 & 1 != 0);
+        self.copy(&p, to, &Source { view, area }, true, |_, _, new, old| {
+            for (n, &o) in new.iter_mut().zip(old) {
+                let alpha = if own { (*n >> 24) * opacity / 255 } else { opacity };
+                // As cores da origem já vêm multiplicadas pela opacidade dela.
+                *n = [24, 16, 8, 0].iter().fold(0, |v, &i| {
+                    let part = |c: u32| c >> i & 255;
+                    v | (part(*n) * opacity / 255 + part(o) * (255 - alpha) / 255).min(255) << i
+                });
+            }
+        });
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn GdiAlphaBlend(
@@ -828,5 +881,72 @@ pub fn load_bitmap(module: usize, name: *const u16) -> usize {
         }
         let data = LoadResource(module, entry) as *const u8;
         load_dib(data).map_or(0, |b| state().add(Object::Bitmap(b)))
+    }
+}
+
+/// Texto, ícone ou imagem, com a aparência de desligado se for pedido.
+#[unsafe(no_mangle)]
+pub extern "system" fn DrawStateW(
+    hdc: usize,
+    brush: usize,
+    proc: usize,
+    l: isize,
+    w: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32 {
+    const OFF: u32 = 0x20;
+    const FADED: u32 = 0x0080_0000;
+    let off = flags & OFF != 0;
+    match flags & 0xf {
+        0 if proc != 0 => {
+            // SAFETY: contrato da função: DRAWSTATEPROC. O DC passa a começar em (x, y).
+            unsafe {
+                let f: extern "system" fn(usize, isize, usize, i32, i32) -> i32 = core::mem::transmute(proc);
+                let mut old = Point::default();
+                gdi::OffsetViewportOrgEx(hdc, x, y, &mut old);
+                let r = f(hdc, l, w, cx, cy);
+                gdi::SetViewportOrgEx(hdc, old.x, old.y, core::ptr::null_mut());
+                r
+            }
+        }
+        kind @ (1 | 2) => {
+            let old = gdi::SetTextColor(hdc, if off { gdi::GetSysColor(17) } else { gdi::GetTextColor(hdc) });
+            let mode = gdi::SetBkMode(hdc, 1);
+            let mut r =
+                Rect { l: x, t: y, r: if cx > 0 { x + cx } else { 1 << 20 }, b: if cy > 0 { y + cy } else { 1 << 20 } };
+            let n = if w == 0 { -1 } else { w as i32 };
+            // SAFETY: contrato da função: um texto. DT_SINGLELINE, DT_NOCLIP e DT_NOPREFIX.
+            unsafe { text::DrawTextW(hdc, l as *const u16, n, &mut r, 0x120 | if kind == 1 { 0x800 } else { 0 }) };
+            gdi::SetBkMode(hdc, mode);
+            gdi::SetTextColor(hdc, old);
+            1
+        }
+        3 if off => {
+            let Some((iw, ih)) = icons::size(l as usize) else { return 0 };
+            // Pela metade da opacidade.
+            icons::faded(
+                hdc,
+                Rect::sized(x, y, if cx > 0 { cx } else { iw }, if cy > 0 { cy } else { ih }),
+                l as usize,
+            );
+            1
+        }
+        3 => icons::DrawIconEx(hdc, x, y, l as usize, cx, cy, 0, 0, 3),
+        4 => {
+            let mut s = state();
+            let Some(v) = s.bitmap(l as usize).map(|b| b.view.clone()) else { return 0 };
+            let to = Rect::sized(x, y, if cx > 0 { cx } else { v.w }, if cy > 0 { cy } else { v.h });
+            let area = v.area();
+            s.blend_image(hdc, to, &v, area, if off { FADED } else { 0xff_0000 });
+            1
+        }
+        _ => {
+            let _ = brush;
+            0
+        }
     }
 }

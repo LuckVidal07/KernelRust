@@ -19,6 +19,7 @@ mod memory;
 mod module;
 mod process;
 mod resource;
+mod shlwapi;
 mod sync;
 mod system;
 mod text;

@@ -173,7 +173,7 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
     };
     let count = r.u16();
     let [x, y, w, height] = [r.i16(), r.i16(), r.i16(), r.i16()];
-    let _menu = r.name();
+    let mut menu = r.name();
     let mut class = r.name();
     let mut title = r.name();
     let mut font = 0;
@@ -194,7 +194,15 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
     let (bx, by) = units(font);
     let (ux, uy) = (move |v: i32| v * bx / 4, move |v: i32| v * by / 8);
     let mut area = Rect::sized(ux(x), uy(y), ux(w), uy(height));
-    let framed = window::frame(style, ex);
+    let mut framed = window::frame(style, ex);
+    let menu = match &mut menu {
+        Name::Number(0) => 0,
+        Name::Text(t) if t.is_empty() => 0,
+        name => menu::LoadMenuW(instance, name.ended()),
+    };
+    if menu != 0 {
+        framed.t += menu::BAR;
+    }
     area = Rect { l: area.l, t: area.t, r: area.r + framed.l + framed.r, b: area.b + framed.t + framed.b };
     if style & ws::CHILD == 0 {
         let base = state().screen_area(owner).filter(|_| owner != 0);
@@ -226,7 +234,7 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             area.w(),
             area.h(),
             owner,
-            0,
+            menu,
             instance,
             0,
         )
@@ -265,16 +273,14 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
             r.p = r.p.byte_add(extra.into());
             at
         };
-        let title = match &mut title {
-            Name::Number(_) => core::ptr::null(),
-            t => t.ended(),
-        };
+        let is_static = matches!(&class, Name::Text(t) if same_text(t, &wide(b"Static")));
+        let title = title.ended();
         // SAFETY: idem.
         let c = unsafe {
             window::CreateWindowExW(
                 ex | 4,
                 class.ended(),
-                title,
+                if title.addr() < 0x1_0000 { core::ptr::null() } else { title },
                 style | ws::CHILD,
                 ux(x),
                 uy(y),
@@ -297,6 +303,18 @@ unsafe fn build(instance: usize, template: *const u16, owner: Hwnd, proc: usize,
         }
         if font != 0 {
             send::send(c, wm::SETFONT, font, 0);
+        }
+        // Num controle de imagem, o texto é o nome dela nos recursos.
+        let picture = match style & 0x1f {
+            3 => Some(1),
+            0xe => Some(0),
+            _ => None,
+        };
+        if let (Some(kind), true) = (picture, is_static) {
+            // SAFETY: um nome ou um número, tirado do modelo.
+            let icon = || unsafe { icons::LoadIconW(instance, title) };
+            let image = if kind == 1 { icon() } else { misc::LoadBitmapW(instance, title) };
+            send::send(c, 0x172, kind, image as isize);
         }
         // BS_DEFPUSHBUTTON
         if send::send(c, wm::GETDLGCODE, 0, 0) & 0x10 != 0 {
@@ -658,13 +676,8 @@ fn message(owner: Hwnd, text: &[u16], title: &[u16], kind: u32) -> i32 {
         _ => &[1],
     };
     let chosen = buttons[(kind >> 8 & 3) as usize % buttons.len()];
-    let sign = match kind & 0xf0 {
-        0x10 => Some("x"),
-        0x20 => Some("?"),
-        0x30 => Some("!"),
-        0x40 => Some("i"),
-        _ => None,
-    };
+    // IDI_ERROR, QUESTION, WARNING e INFORMATION.
+    let sign = Some(kind as usize >> 4 & 0xf).filter(|n| (1..=4).contains(n)).map(|n| 32512 + n);
     let screen = screen::size();
     let left = if sign.is_some() { 64 } else { 20 };
     let mut r = Rect::sized(0, 0, (screen.w() * 2 / 3).min(640) - left, 0);
@@ -700,9 +713,8 @@ fn message(owner: Hwnd, text: &[u16], title: &[u16], kind: u32) -> i32 {
             window::CreateWindowExW(4, class.as_ptr(), t.as_ptr(), style, r.l, r.t, r.w(), r.h(), d, id, 0, 0)
         };
         if let Some(mark) = sign {
-            let big = text::CreateFontW(-32, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, core::ptr::null());
-            let c = child(&label, &name(mark)[..1], 1, Rect::sized(16, 18, 32, 34), 0xffff);
-            send::send(c, wm::SETFONT, big, 0);
+            let c = child(&label, &[], 3, Rect::sized(16, 18, 32, 34), 0xffff);
+            send::send(c, 0x170, icons::LoadIconW(0, core::ptr::without_provenance(mark)), 0);
         }
         child(&label, text, 0x80, Rect::sized(left, 20, r.w() + 4, tall), 0xfffe);
         let mut x = w - f.l - f.r - buttons.len() as i32 * (each + 10) - 4;

@@ -14,6 +14,7 @@ pub enum Object {
     Font(Font),
     Region(Region),
     Palette,
+    Icon(icons::Icon),
     Dc(Box<Dc>),
 }
 
@@ -323,6 +324,7 @@ pub extern "system" fn GetObjectType(h: usize) -> u32 {
                 3
             }
         }
+        Some(Object::Icon(_)) => 0,
         Some(Object::Palette) => 5,
         Some(Object::Font(_)) => 6,
         Some(Object::Bitmap(_)) => 7,
@@ -846,6 +848,18 @@ pub extern "system" fn GetNearestColor(_: usize, color: u32) -> u32 {
     color & 0xff_ffff
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetDIBColorTable(hdc: usize, start: u32, n: u32, out: *mut u32) -> u32 {
+    let mut s = state();
+    let Some(Target::Bitmap(h)) = s.dc(hdc).map(|d| d.target) else { return 0 };
+    let Some(b) = s.bitmap(h) else { return 0 };
+    let colors = b.view.palette.iter().skip(start as usize).take(n as usize);
+    colors.clone().enumerate().for_each(|(i, &c)| {
+        // SAFETY: contrato da função.
+        unsafe { out.add(i).write(c) }
+    });
+    colors.count() as u32
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn SetDIBColorTable(hdc: usize, start: u32, n: u32, colors: *const u32) -> u32 {
     let mut s = state();
     let Some(Target::Bitmap(h)) = s.dc(hdc).map(|d| d.target) else { return 0 };
@@ -880,6 +894,47 @@ pub extern "system" fn CreateEllipticRgn(l: i32, t: i32, r: i32, b: i32) -> usiz
 pub extern "system" fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> usize {
     let region = draw::rounded(Rect::new(l, t, r, b).ordered(), w, h);
     state().add(Object::Region(region))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreatePolygonRgn(p: *const Point, n: i32, _: i32) -> usize {
+    // SAFETY: contrato da função.
+    let list = unsafe { draw::points(p, n) };
+    let list: Vec<_> = list.iter().map(|q| (sane(q.x), sane(q.y))).collect();
+    let top = list.iter().map(|q| q.1).min().unwrap_or(0);
+    let bottom = list.iter().map(|q| q.1).max().unwrap_or(0);
+    let region = Region::from_rows(draw::polygon_rows(&list, top, bottom));
+    state().add(Object::Region(region))
+}
+/// RGNDATA: cabeçalho de 32 bytes, com a quantidade em 8, e os retângulos.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ExtCreateRegion(_: *const u8, len: u32, data: *const u8) -> usize {
+    // SAFETY: contrato da função.
+    let rects = unsafe {
+        let n = data.add(8).cast::<u32>().read_unaligned().min(len.saturating_sub(32) / 16) as usize;
+        core::slice::from_raw_parts(data.add(32).cast::<Rect>(), n)
+    };
+    let region = rects.iter().fold(Region::default(), |all, r| all.join(&Region::new(Rect::new(r.l, r.t, r.r, r.b))));
+    state().add(Object::Region(region))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetRegionData(h: usize, cap: u32, out: *mut u8) -> u32 {
+    let s = state();
+    let Some(region) = s.region(h) else { return 0 };
+    let (n, b) = (region.rects().len(), region.bounds());
+    let need = 32 + n * 16;
+    if out.is_null() {
+        return need as u32;
+    }
+    if (cap as usize) < need {
+        return 0;
+    }
+    // SAFETY: contrato da função; coube.
+    unsafe {
+        out.cast::<[u32; 4]>().write_unaligned([32, 1, n as u32, n as u32 * 16]);
+        out.add(16).cast::<Rect>().write_unaligned(b);
+        out.add(32).cast::<Rect>().copy_from_nonoverlapping(region.rects().as_ptr(), n);
+    }
+    need as u32
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn SetRectRgn(h: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {

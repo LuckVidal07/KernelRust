@@ -254,6 +254,7 @@ pub mod wm {
     pub const VKEYTOITEM: u32 = 0x2e;
     pub const CHARTOITEM: u32 = 0x2f;
     pub const UNDO: u32 = 0x304;
+    pub const SYSTIMER: u32 = 0x118;
     pub const GETDLGCODE: u32 = 0x87;
     pub const NCLBUTTONDOWN: u32 = 0xa1;
     pub const NCRBUTTONUP: u32 = 0xa5;
