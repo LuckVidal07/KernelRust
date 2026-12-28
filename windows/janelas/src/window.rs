@@ -547,6 +547,8 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
     send::send(h, wm::WINDOWPOSCHANGING, 0, &raw mut p as isize);
     let flags = p.flags;
     let area = Rect::sized(p.x, p.y, p.w, p.h);
+    // Um tamanho novo também refaz a moldura, que pode ter mudado de estilo antes.
+    let reframe = flags & swp::FRAMECHANGED != 0 || (p.w, p.h) != (outer.w(), outer.h());
     let mut on_kernel = false;
     let before = {
         let mut s = state();
@@ -560,9 +562,9 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
             }
         }
         // Quem desenha a própria moldura continua sem a nossa.
-        let own = before.0 == before.1 && flags & swp::FRAMECHANGED == 0;
+        let own = before.0 == before.1 && !reframe;
         let f = if own { Rect::EMPTY } else { frame(x.style, x.ex) };
-        let changed = area != x.outer || flags & swp::FRAMECHANGED != 0;
+        let changed = area != x.outer || reframe;
         if changed {
             if parent != 0 {
                 s.uncover(h);
@@ -579,7 +581,7 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
         }
         before
     };
-    if flags & swp::FRAMECHANGED != 0 {
+    if reframe {
         frame_from_program(h);
     }
     {
@@ -588,7 +590,7 @@ pub extern "system" fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32
         let (outer, inner, id, f) = (x.outer, x.inner, x.kernel, x.flags());
         if id != 0 {
             on_kernel = true;
-            if flags & (swp::NOZORDER | swp::FRAMECHANGED) != swp::NOZORDER {
+            if reframe || flags & swp::NOZORDER == 0 {
                 kernel::change(id, k::SET_STYLE, [f, 0, 0, 0]);
             }
             if (outer, inner) != before {

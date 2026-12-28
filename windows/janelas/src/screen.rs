@@ -238,31 +238,37 @@ pub unsafe extern "system" fn ChangeDisplaySettingsA(m: *const u8, _: u32) -> i3
     unsafe { change(m, false) }
 }
 
+const NONCLIENT_METRICS: u32 = 0x29;
+const ICON_FONT: u32 = 0x1f;
+
+/// NONCLIENTMETRICS: medidas e cinco fontes. O tamanho vem no primeiro campo, e o de quem foi
+/// feito para versões antigas não tem o último.
+unsafe fn non_client(out: *mut u8, wide: bool) {
+    let font = text::Font::system().describe(wide);
+    let mut m = Vec::new();
+    let mut put = |numbers: &[i32], fonts: usize| {
+        m.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        (0..fonts).for_each(|_| m.extend(&font));
+    };
+    // Borda, barras de rolagem, título, título pequeno e menu.
+    put(&[1, 17, 17, 27, 27], 1);
+    put(&[20, 20], 1);
+    put(&[20, 20], 3);
+    put(&[0], 0);
+    // SAFETY: garantido por quem chama: uma estrutura com o tamanho que ela diz ter.
+    unsafe {
+        let room = (out.cast::<u32>().read() as usize).saturating_sub(4);
+        out.add(4).copy_from_nonoverlapping(m.as_ptr(), room.min(m.len()));
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoW(what: u32, size_given: u32, out: *mut u8, _: u32) -> i32 {
+pub unsafe extern "system" fn SystemParametersInfoW(what: u32, _: u32, out: *mut u8, _: u32) -> i32 {
     // SAFETY: contrato da função: a área serve ao valor pedido.
     unsafe {
         match what {
             0x30 => out.cast::<Rect>().write(size()), // SPI_GETWORKAREA
-            0x29 => {
-                // SPI_GETNONCLIENTMETRICS: medidas e cinco fontes.
-                let len = size_given.min(504) as usize;
-                let mut m = [0u8; 504];
-                let font = text::Font::system().describe(true);
-                let mut put = |at: usize, v: i32| m[at..at + 4].copy_from_slice(&v.to_le_bytes());
-                put(0, len as i32);
-                for (at, v) in
-                    [(4, 1), (8, 17), (12, 17), (16, 27), (20, 27), (116, 20), (120, 20), (216, 20), (220, 20)]
-                {
-                    put(at, v);
-                }
-                for at in [24, 124, 224, 316, 408] {
-                    m[at..at + 92].copy_from_slice(&font);
-                }
-                out.copy_from_nonoverlapping(m.as_ptr(), len);
-            }
-            0x1f => {
-                // SPI_GETICONTITLELOGFONT
+            NONCLIENT_METRICS => non_client(out, true),
+            ICON_FONT => {
                 let font = text::Font::system().describe(true);
                 out.copy_from_nonoverlapping(font.as_ptr(), font.len());
             }
@@ -282,15 +288,72 @@ pub unsafe extern "system" fn SystemParametersInfoW(what: u32, size_given: u32, 
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SystemParametersInfoA(what: u32, n: u32, out: *mut u8, flags: u32) -> i32 {
-    // As fontes têm outro formato na versão ANSI.
-    if matches!(what, 0x29 | 0x1f) {
-        return fail(NOT_SUPPORTED);
-    }
     // SAFETY: idem.
-    unsafe { SystemParametersInfoW(what, n, out, flags) }
+    unsafe {
+        match what {
+            // As fontes têm outro formato na versão ANSI.
+            NONCLIENT_METRICS => non_client(out, false),
+            ICON_FONT => {
+                let font = text::Font::system().describe(false);
+                out.copy_from_nonoverlapping(font.as_ptr(), font.len());
+            }
+            _ => return SystemParametersInfoW(what, n, out, flags),
+        }
+    }
+    1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SystemParametersInfoForDpi(what: u32, n: u32, out: *mut u8, flags: u32, _: u32) -> i32 {
     // SAFETY: idem.
     unsafe { SystemParametersInfoW(what, n, out, flags) }
+}
+
+// ---- shcore e dwmapi ----
+
+const E_INVALIDARG: u32 = 0x8007_0057;
+
+/// A tela não informa o tamanho físico: vale a densidade padrão.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetDpiForMonitor(_: usize, _: i32, x: *mut u32, y: *mut u32) -> u32 {
+    if x.is_null() || y.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: contrato da função.
+    unsafe {
+        x.write(96);
+        y.write(96);
+    }
+    0
+}
+unsafe fn give(out: *mut u32, value: u32) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: garantido por quem chama.
+    unsafe { out.write(value) };
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProcessDpiAwareness(_: usize, out: *mut u32) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { give(out, 2) }
+}
+/// Quem monta a tela é sempre o kernel.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DwmIsCompositionEnabled(out: *mut u32) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { give(out, 1) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DwmGetColorizationColor(color: *mut u32, blend: *mut u32) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { give(color, 0xff29_3042) | give(blend, 1) }
+}
+constant! {
+    SetProcessDpiAwareness(u32) -> u32 = 0;
+    DwmFlush() -> u32 = 0;
+    DwmSetWindowAttribute(usize, u32, usize, u32) -> u32 = 0;
+    DwmGetWindowAttribute(usize, u32, usize, u32) -> u32 = E_INVALIDARG;
+    DwmEnableBlurBehindWindow(usize, usize) -> u32 = 0;
+    DwmExtendFrameIntoClientArea(usize, usize) -> u32 = 0;
 }

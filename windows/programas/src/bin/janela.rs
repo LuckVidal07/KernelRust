@@ -82,6 +82,7 @@ unsafe extern "system" {
     fn AdjustWindowRect(r: *mut [i32; 4], style: u32, menu: i32) -> i32;
     fn SetWindowPos(h: usize, after: usize, x: i32, y: i32, w: i32, height: i32, flags: u32) -> i32;
     fn ShowWindow(h: usize, how: i32) -> i32;
+    fn SetWindowLongW(h: usize, index: i32, value: u32) -> i32;
     fn IsZoomed(h: usize) -> i32;
     fn GetFocus() -> usize;
     fn SetFocus(h: usize) -> usize;
@@ -129,6 +130,9 @@ unsafe extern "system" {
 }
 
 const OVERLAPPED: u32 = 0x00cf_0000;
+const STYLE: i32 = -16;
+const POPUP: u32 = 0x9000_0000; // visível
+const VISIBLE: u32 = 0x1000_0000;
 const CHILD: u32 = 0x5000_0000; // visível
 const TABSTOP: u32 = 0x1_0000;
 const RED: u32 = 0x00_00ff;
@@ -402,6 +406,16 @@ fn test() {
         GetWindowRect(h, &mut r);
         assert_eq!((IsZoomed(h), r), (0, [80, 90, 482, 419]));
 
+        // Tela cheia e de volta, como fazem os jogos: a moldura segue o estilo e o tamanho.
+        SetWindowLongW(h, STYLE, POPUP);
+        SetWindowPos(h, 0, 0, 0, 640, 480, 4);
+        GetClientRect(h, &mut client);
+        assert_eq!(client, [0, 0, 640, 480]);
+        SetWindowLongW(h, STYLE, VISIBLE | OVERLAPPED);
+        SetWindowPos(h, 0, 80, 90, 402, 329, 4);
+        GetClientRect(h, &mut client);
+        assert_eq!(client, [0, 0, 400, 300]);
+
         // Controles e textos nas duas codificações.
         let edit = CreateWindowExW(0, text("EDIT").as_ptr(), text("abc").as_ptr(), CHILD, 10, 100, 100, 24, h, 7, 0, 0);
         assert_eq!(GetDlgItem(h, 7), edit);
@@ -448,7 +462,7 @@ extern "system" fn mainCRTStartup() -> u32 {
     }
     let class = text("Demo");
     register(&class, demo, 16); // COLOR_BTNFACE + 1
-    let h = create(&class, "Janela de teste do Fusao", OVERLAPPED | 0x1000_0000, 120, 100, 620, 440);
+    let h = create(&class, "Janela de teste do Fusao", OVERLAPPED | VISIBLE, 120, 100, 620, 440);
     if h == 0 {
         println!("janela: não foi possível abrir a janela");
         return 1;

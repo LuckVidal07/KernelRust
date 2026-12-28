@@ -19,7 +19,25 @@ macro_rules! constant {
 }
 
 // Uma falha: a função existe, mas o recurso ainda não.
+/// `a * b / c`, arredondado, sem estourar no meio da conta.
+#[unsafe(no_mangle)]
+pub extern "system" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let (product, c) = (i64::from(a) * i64::from(b), i64::from(c));
+    let half = if (product < 0) == (c < 0) { c / 2 } else { -c / 2 };
+    i32::try_from((product + half) / c).unwrap_or(-1)
+}
+/// Na tomada e sem bateria.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetSystemPowerStatus(out: *mut [u8; 12]) -> i32 {
+    // SAFETY: contrato da função.
+    unsafe { out.write([1, 128, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255]) };
+    1
+}
 constant! {
+    EnumResourceNamesW(usize, usize, usize, isize) -> i32 = fail(1813);
     GetBinaryTypeW(usize, usize) -> i32 = fail(193);
     QueryDosDeviceW(usize, usize, u32) -> u32 = fail(error::NOT_SUPPORTED) as u32;
     FindNextVolumeW(u64, usize, u32) -> i32 = fail(18);
@@ -108,24 +126,7 @@ pub extern "system" fn VerSetConditionMask(mask: u64, field: u32, condition: u8)
 pub unsafe extern "system" fn VerifyVersionInfoW(info: *const u32, fields: u32, mask: u64) -> i32 {
     const MISMATCH: u32 = 1150;
     // SAFETY: contrato da função.
-    let wanted = |i: usize| unsafe { info.add(i).read() };
-    // Campo, valor pedido e valor real. Versão maior, menor e pacote de serviço (zero)
-    // formam um só número, comparado do mais ao menos importante.
-    let ordered = [(2, wanted(1), VERSION.0), (1, wanted(2), VERSION.1), (0x20, 0, 0), (0x10, 0, 0)];
-    let single = [(4, wanted(3), u32::from(VERSION.2)), (8, wanted(4), 2)];
-    let holds = |field: u32, order: core::cmp::Ordering| match mask >> (field.trailing_zeros() * 3) & 7 {
-        1 => order.is_eq(),
-        2 => order.is_gt(),
-        3 => order.is_ge(),
-        4 => order.is_lt(),
-        5 => order.is_le(),
-        _ => true,
-    };
-    let chosen = || ordered.iter().filter(|f| fields & f.0 != 0);
-    let version = chosen().map(|f| f.2.cmp(&f.1)).find(|o| o.is_ne()).unwrap_or(core::cmp::Ordering::Equal);
-    let ok = chosen().next().is_none_or(|f| holds(f.0, version))
-        && single.iter().filter(|f| fields & f.0 != 0).all(|f| holds(f.0, f.2.cmp(&f.1)));
-    if ok { TRUE } else { fail(MISMATCH) }
+    if unsafe { nt::RtlVerifyVersionInfo(info, fields, mask) } == 0 { TRUE } else { fail(MISMATCH) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn VerifyVersionInfoA(info: *const u32, fields: u32, mask: u64) -> i32 {

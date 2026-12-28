@@ -186,6 +186,28 @@ pub unsafe extern "system" fn CompareStringW(
     unsafe { compare(a, a_len, b, b_len, true, flags & 0x11 != 0) }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn CompareStringA(
+    locale: u32,
+    flags: u32,
+    a: *const u8,
+    a_len: i32,
+    b: *const u8,
+    b_len: i32,
+) -> i32 {
+    if a.is_null() || b.is_null() {
+        return fail(error::INVALID_PARAMETER);
+    }
+    // SAFETY: idem.
+    unsafe {
+        let wide = |p: *const u8, n: i32| {
+            let bytes = if n < 0 { apoio::cstr(p) } else { core::slice::from_raw_parts(p, n as usize) };
+            alloc::string::String::from_utf8_lossy(bytes).encode_utf16().collect::<alloc::vec::Vec<u16>>()
+        };
+        let (a, b) = (wide(a, a_len), wide(b, b_len));
+        CompareStringW(locale, flags, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32)
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn CompareStringEx(
     _: *const u16,
     flags: u32,

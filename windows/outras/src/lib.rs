@@ -1,11 +1,9 @@
 //! O pouco que existe de várias DLLs pequenas do Windows: `advapi32`, `bcrypt`,
-//! `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`,
-//! `shell32`, `userenv` e `version`. A `ntdll` traz esta quando um programa pede qualquer uma delas.
+//! `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`,
+//! `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version` e `winmm`. A `ntdll` traz esta quando um programa pede qualquer uma delas.
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
-
-mod sddl;
 
 use apoio::{memcpy, wstr};
 use core::ptr::null_mut;
@@ -44,6 +42,9 @@ macro_rules! constant {
         }
     )*};
 }
+
+mod devices;
+mod sddl;
 
 // ---- bytes aleatórios ----
 
@@ -224,6 +225,69 @@ pub unsafe extern "system" fn CoTaskMemFree(p: *mut u8) {
         unsafe { RtlFreeHeap(0, 0, p) };
     }
 }
+const VT_BSTR: u16 = 8;
+const VT_LPSTR: u16 = 30;
+const VT_LPWSTR: u16 = 31;
+/// Só os tipos que guardam texto têm o que devolver.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PropVariantClear(p: *mut [u64; 3]) -> u32 {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: contrato da função.
+    unsafe {
+        let value = &mut *p;
+        match value[0] as u16 {
+            VT_BSTR => SysFreeString(value[1] as *mut u16),
+            VT_LPSTR | VT_LPWSTR => CoTaskMemFree(value[1] as *mut u8),
+            _ => {}
+        }
+        *value = [0; 3];
+    }
+    0
+}
+/// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`. Não há nomes registrados para procurar.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CLSIDFromString(text: *const u16, out: *mut [u8; 16]) -> u32 {
+    const CO_E_CLASSSTRING: u32 = 0x8004_01f3;
+    // SAFETY: contrato da função.
+    unsafe {
+        out.write([0; 16]);
+        if text.is_null() {
+            return 0;
+        }
+        let Some(id) = parse_id(wstr(text)) else { return CO_E_CLASSSTRING };
+        out.write(id);
+    }
+    0
+}
+fn parse_id(text: &[u16]) -> Option<[u8; 16]> {
+    let inner = text.strip_prefix(&[u16::from(b'{')])?.strip_suffix(&[u16::from(b'}')])?;
+    if inner.len() != 36 {
+        return None;
+    }
+    let mut digits = [0u8; 32];
+    let mut n = 0;
+    for (i, &c) in inner.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            (c == u16::from(b'-')).then_some(())?;
+        } else {
+            digits[n] = char::from_u32(c.into())?.to_digit(16)? as u8;
+            n += 1;
+        }
+    }
+    let mut out = [0; 16];
+    for (i, &at) in TEXT_ORDER.iter().enumerate() {
+        out[at] = digits[2 * i] << 4 | digits[2 * i + 1];
+    }
+    Some(out)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn IIDFromString(text: *const u16, out: *mut [u8; 16]) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { CLSIDFromString(text, out) }
+}
+
 /// BSTR: o tamanho em bytes fica nos quatro bytes antes do texto.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SysAllocStringLen(src: *const u16, len: u32) -> *mut u16 {
@@ -329,6 +393,14 @@ constant! {
     GetFileVersionInfoSizeW(usize, usize) -> u32 = fail(1813) as u32;
     GetFileVersionInfoW(usize, u32, u32, usize) -> i32 = fail(1813);
     VerQueryValueW(usize, usize, usize, usize) -> i32 = 0;
+    GetFileVersionInfoSizeA(usize, usize) -> u32 = fail(1813) as u32;
+    GetFileVersionInfoA(usize, u32, u32, usize) -> i32 = fail(1813);
+    VerQueryValueA(usize, usize, usize, usize) -> i32 = 0;
+    // Ninguém arrasta arquivos até uma janela.
+    DragAcceptFiles(usize, i32) -> () = ();
+    DragFinish(usize) -> () = ();
+    DragQueryFileW(usize, u32, usize, u32) -> u32 = 0;
+    DragQueryPoint(usize, usize) -> i32 = 0;
 }
 
 // ---- energia ----

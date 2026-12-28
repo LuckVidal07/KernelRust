@@ -224,6 +224,31 @@ pub unsafe extern "system" fn RtlGetVersion(info: *mut u32) -> u32 {
     status::SUCCESS
 }
 
+/// Compara a versão com a pedida, campo por campo, como diz `mask`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlVerifyVersionInfo(info: *const u32, fields: u32, mask: u64) -> u32 {
+    const MISMATCH: u32 = 0xc000_0059;
+    // SAFETY: contrato da função.
+    let wanted = |i: usize| unsafe { info.add(i).read() };
+    // Campo, valor pedido e valor real. Versão maior, menor e pacote de serviço (zero)
+    // formam um só número, comparado do mais ao menos importante.
+    let ordered = [(2, wanted(1), VERSION.0), (1, wanted(2), VERSION.1), (0x20, 0, 0), (0x10, 0, 0)];
+    let single = [(4, wanted(3), u32::from(VERSION.2)), (8, wanted(4), 2)];
+    let holds = |field: u32, order: core::cmp::Ordering| match mask >> (field.trailing_zeros() * 3) & 7 {
+        1 => order.is_eq(),
+        2 => order.is_gt(),
+        3 => order.is_ge(),
+        4 => order.is_lt(),
+        5 => order.is_le(),
+        _ => true,
+    };
+    let chosen = || ordered.iter().filter(|f| fields & f.0 != 0);
+    let version = chosen().map(|f| f.2.cmp(&f.1)).find(|o| o.is_ne()).unwrap_or(core::cmp::Ordering::Equal);
+    let ok = chosen().next().is_none_or(|f| holds(f.0, version))
+        && single.iter().filter(|f| fields & f.0 != 0).all(|f| holds(f.0, f.2.cmp(&f.1)));
+    if ok { status::SUCCESS } else { MISMATCH }
+}
+
 /// Só a informação básica: código de saída, PEB, processadores, prioridade e número.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn NtQueryInformationProcess(

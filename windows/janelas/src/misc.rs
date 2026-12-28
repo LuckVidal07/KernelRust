@@ -378,6 +378,24 @@ pub unsafe extern "system" fn GetRawInputDeviceInfoW(h: usize, what: u32, out: *
         }
     }
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetRawInputDeviceInfoA(h: usize, what: u32, out: *mut u8, size: *mut u32) -> u32 {
+    const NAME: u32 = 0x2000_0007;
+    // SAFETY: contrato da função; os nomes são curtos e só têm ASCII.
+    unsafe {
+        if what != NAME || out.is_null() {
+            return GetRawInputDeviceInfoW(h, what, out, size);
+        }
+        let mut wide = [0u16; 32];
+        let mut room = wide.len() as u32;
+        let n = GetRawInputDeviceInfoW(h, what, wide.as_mut_ptr().cast(), &mut room);
+        if core::mem::replace(&mut *size, n) < n {
+            return u32::MAX;
+        }
+        (0..n as usize).for_each(|i| out.add(i).write(wide[i] as u8));
+        n
+    }
+}
 constant! {
     GetRawInputBuffer(usize, usize, u32) -> u32 = 0;
     GetRegisteredRawInputDevices(usize, usize, u32) -> u32 = 0;

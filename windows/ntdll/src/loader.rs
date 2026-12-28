@@ -144,21 +144,24 @@ fn system_name(file: &[u8]) -> Option<Name> {
     Name::new(&[file])
 }
 /// Nomes atendidos pela `outras.dll`, que reúne o pouco que existe de cada uma.
-const OTHERS: [&[u8]; 11] = [
+const OTHERS: [&[u8]; 14] = [
     b"advapi32.dll",
     b"bcrypt.dll",
     b"bcryptprimitives.dll",
     b"combase.dll",
+    b"imm32.dll",
     b"ole32.dll",
     b"oleaut32.dll",
     b"powrprof.dll",
     b"rpcrt4.dll",
+    b"setupapi.dll",
     b"shell32.dll",
     b"userenv.dll",
     b"version.dll",
+    b"winmm.dll",
 ];
 /// Nomes atendidos pela `janelas.dll`.
-const WINDOWS: [&[u8]; 3] = [b"gdi32.dll", b"msimg32.dll", b"user32.dll"];
+const WINDOWS: [&[u8]; 5] = [b"dwmapi.dll", b"gdi32.dll", b"msimg32.dll", b"shcore.dll", b"user32.dll"];
 
 /// Um módulo já carregado. Sem pasta, serve o de mesmo nome, venha de onde vier.
 fn find(name: &[u8]) -> Option<usize> {
