@@ -101,6 +101,11 @@ const LIBRARY_TESTS: &[Test] = &[
     ("programas dinâmicos devolvem toda a memória", library_leaks),
 ];
 
+/// Só na máquina virtual, que grava o que toca: num PC de verdade as notas incomodariam.
+const SOUND_TESTS: &[Test] =
+    &[("som de programas Windows, por todos os caminhos", || run_program("som.exe teste") == Some(0))];
+const SILENT_TESTS: &[Test] = &[("programa vê um computador sem som", || run_program("som.exe nenhum") == Some(0))];
+
 /// Só com a biblioteca de controles do Wine no disco.
 const CONTROL_TESTS: &[Test] = &[
     ("controles da comctl32 do Wine", || run_program("controles.exe teste comctl32") == Some(0)),
@@ -130,6 +135,11 @@ fn run_all(complete: bool) -> bool {
     let screen_tests = if gpu::present() { SCREEN_TESTS } else { &[] };
     let vulkan_tests = if gpu::has_vulkan() { VULKAN_TESTS } else { &[] };
     let network_tests = if complete && net::linked() { NETWORK_TESTS } else { &[] };
+    let sound_tests = match crate::sound::present() {
+        true if complete => SOUND_TESTS,
+        true => &[],
+        false => SILENT_TESTS,
+    };
     let tests = || {
         TESTS
             .iter()
@@ -139,6 +149,7 @@ fn run_all(complete: bool) -> bool {
             .chain(screen_tests)
             .chain(vulkan_tests)
             .chain(network_tests)
+            .chain(sound_tests)
     };
     let mut passed = 0;
     for (name, test) in tests() {

@@ -144,7 +144,7 @@ impl Card {
     }
 
     fn start(f: pci::Function, gigabit: bool) -> Option<Self> {
-        wake(f);
+        f.power_on();
         let bar = (0..6).find_map(|i| f.memory_bar(i))?;
         // SAFETY: liga o acesso à memória e desliga as interrupções da placa. Todos os
         // endereços que ela recebe vêm daqui.
@@ -261,31 +261,5 @@ impl Card {
         self.sent.advance();
         self.set8(if self.gigabit { POLL } else { POLL_8139 }, 1 << 6);
         true
-    }
-}
-
-/// Tira a placa do modo de economia em que o firmware pode tê-la deixado.
-fn wake(f: pci::Function) {
-    const CAPABILITIES: u32 = 1 << 20;
-    const POWER: u32 = 1;
-    if f.read(4) & CAPABILITIES == 0 {
-        return;
-    }
-    let mut at = f.read(0x34) & 0xfc;
-    for _ in 0..48 {
-        if at == 0 {
-            return;
-        }
-        let v = f.read(at);
-        if v & 0xff == POWER {
-            let state = f.read(at + 4);
-            if state & 3 != 0 {
-                // SAFETY: estado D0, o de funcionamento normal. O bit 15 se apaga com 1.
-                unsafe { f.write(at + 4, state & !(3 | 1 << 15)) };
-                crate::sync::wait(3, || false);
-            }
-            return;
-        }
-        at = v >> 8 & 0xfc;
     }
 }

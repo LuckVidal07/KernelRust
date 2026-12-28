@@ -267,6 +267,7 @@ impl NtProcess {
             Call::SetTimer => self.set_timer(a, sys),
             Call::Video => crate::video::call(a, sys),
             Call::Window => crate::window::call(a, sys),
+            Call::Sound => crate::sound::call(a, sys),
             Call::ResetEvent => self.change_event(a, false, sys),
             Call::CreateMutant => self.create_mutex(a, sys),
             Call::ReleaseMutant => self.release_mutex(a, sys),

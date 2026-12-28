@@ -2,6 +2,7 @@
 //! `rodar` ou `testar`, a máquina virtual oferece Vulkan (só em Linux).
 
 mod bibliotecas;
+mod gravacao;
 
 use std::env;
 use std::error::Error;
@@ -61,6 +62,9 @@ const VULKAN: &[&str] = &[
     "memory-backend=ram",
 ];
 
+/// Uma placa de som como a das placas-mãe. O que ela toca vai para um arquivo.
+const SOUND: [&str; 6] = ["-display", "none", "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=som"];
+
 /// Nome, processador, MiB de memória, núcleos, onde está o disco, opções do QEMU e do kernel.
 type Config = (&'static str, &'static str, &'static str, &'static str, Bus, &'static [&'static str], &'static str);
 
@@ -74,7 +78,7 @@ fn main() -> Res<()> {
         ["rodar", "vulkan"] => run(VULKAN),
         ["testar"] => test(&[
             ("basica", "qemu64", "128", "1", Bus::Sata, &["-display", "none"], ""),
-            ("completa", "max", "512", "4", Bus::Sata, &["-display", "none"], ""),
+            ("completa", "max", "512", "4", Bus::Sata, &SOUND, "exigir-som"),
             ("6gib", "max", "6144", "2", Bus::Nvme, &["-display", "none"], ""),
             (
                 "placa",
@@ -582,6 +586,10 @@ fn test(configs: &[Config]) -> Res<()> {
         } else {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
         }
+        let recording = PathBuf::from(format!("target/teste-{name}.wav"));
+        if options.contains("exigir-som") {
+            machine.arg("-audiodev").arg(format!("wav,id=som,out.frequency=48000,path={}", recording.display()));
+        }
         let child = machine
             .args(["-cpu", cpu, "-m", mem, "-smp", cores, "-no-reboot"])
             .args(*video)
@@ -590,11 +598,11 @@ fn test(configs: &[Config]) -> Res<()> {
             .arg(format!("file:{}", log.display()))
             .stdin(Stdio::null())
             .spawn()?;
-        running.push((name, log, child, disk, before, foreign, foreign_before));
+        running.push((name, options, log, child, disk, before, foreign, foreign_before));
     }
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut failed = false;
-    for (name, log, mut child, disk, before, foreign, foreign_before) in running {
+    for (name, options, log, mut child, disk, before, foreign, foreign_before) in running {
         let code = loop {
             if let Some(status) = child.try_wait()? {
                 break status.code();
@@ -617,6 +625,13 @@ fn test(configs: &[Config]) -> Res<()> {
         } else {
             Err("autoteste falhou".into())
         };
+        let result = result.and_then(|()| {
+            if options.contains("exigir-som") {
+                gravacao::check(&PathBuf::from(format!("target/teste-{name}.wav")))
+            } else {
+                Ok(())
+            }
+        });
         if result.is_ok() {
             println!("ok      {name}");
         } else {

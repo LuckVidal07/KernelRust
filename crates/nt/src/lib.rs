@@ -15,6 +15,7 @@ mod pipes;
 mod processes;
 mod sections;
 mod sockets;
+mod sound;
 mod syscall;
 #[cfg(test)]
 mod tests;

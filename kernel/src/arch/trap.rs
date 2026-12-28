@@ -374,6 +374,7 @@ fn handle_inside(f: &mut Frame) {
                     input::poll_ps2();
                     input::poll_serial();
                     usb::poll();
+                    crate::sound::refill();
                     crate::gpu::refresh();
                 }
                 1 | 12 => input::poll_ps2(),

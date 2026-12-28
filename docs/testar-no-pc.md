@@ -69,6 +69,7 @@ O registro traz os modelos das peças e dos dispositivos USB, e o que os program
 | O console aparece, mas o teclado não responde | Tente outra porta USB e, se tiver, um teclado com fio |
 | `rede` diz que não há placa, ou fica sem endereço | O driver nunca rodou nesta placa: grave o `registro` e mande o arquivo |
 | Para logo depois da linha "Relógio" | Um dos núcleos parou o sistema ao ser ligado: mande uma foto |
+| `som.exe teste` não faz barulho | Confira o volume na barra e se a caixa ou o fone está na saída verde da placa-mãe: o som não sai pelo monitor. Se continuar, mande o `registro` |
 | "nenhum disco de dados" | O driver não leu o pendrive: tente outra porta |
 
 Para usar o pendrive normalmente de novo, apague as partições dele no Gerenciamento de Disco
@@ -81,6 +82,10 @@ do Windows ou formate-o com o próprio Rufus.
 - A placa de vídeo só mostra a imagem que o firmware preparou, sem aceleração.
 - A rede funciona só por cabo e com placas Realtek, como a da B550M AORUS ELITE. O driver dela foi
   escrito pela documentação e testado só com a placa parecida que a máquina virtual oferece.
-- Não há Wi-Fi nem som. Janelas funcionam (`janela.exe`, `controles.exe`), sem aceleração.
-- Teclados e mouses funcionam no modo simples do USB. Teclas de mídia não funcionam, e o mouse
+- O som sai só pela placa-mãe (caixa ou fone na saída verde), nunca pelo monitor, e só em programas
+  Windows: digite `som.exe teste`. O driver segue a especificação comum a essas placas, mas só foi
+  testado em máquinas virtuais. Comece com o volume baixo.
+- Não há Wi-Fi. Janelas funcionam (`janela.exe`, `controles.exe`), sem aceleração.
+- Teclados e mouses funcionam no modo simples do USB. As teclas de volume de muitos teclados
+  usam outro modo e podem não funcionar, e o mouse
   é reconhecido e usado nas janelas, mas não no console.

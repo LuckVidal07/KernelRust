@@ -5,7 +5,7 @@
 
 use crate::arch::timer;
 use crate::disk::Shared;
-use crate::{device, println, process, sandbox, shell, tty, windows};
+use crate::{device, println, process, sandbox, shell, sound, tty, windows};
 use ::sandbox::{Access, app_of, inside, same_path};
 use abi::Life;
 use abi::window::WindowError;
@@ -93,6 +93,8 @@ struct State {
     running: Vec<(Arc<Life>, String)>,
     /// Sandboxes dos programas abertos por aqui: só elas geram perguntas.
     apps: Vec<String>,
+    /// Quando gravar o volume escolhido. Espera a pessoa terminar de mexer.
+    keep_volume: Option<u64>,
 }
 
 static STATE: crate::sync::Lock<State> = crate::sync::Lock::new(State {
@@ -104,6 +106,7 @@ static STATE: crate::sync::Lock<State> = crate::sync::Lock::new(State {
     refused: Vec::new(),
     running: Vec::new(),
     apps: Vec::new(),
+    keep_volume: None,
 });
 /// A barra está na tela.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -170,6 +173,10 @@ pub fn update() {
     for request in requests.unwrap_or_default() {
         serve(request);
     }
+    let _ = windows::with(|d| {
+        d.set_sound(sound::present().then(sound::volume));
+        Ok(())
+    });
     while let Some((line, folder)) = {
         let order = STATE.lock().orders.pop_front();
         order
@@ -178,6 +185,7 @@ pub fn update() {
     }
     finished();
     notices();
+    keep_volume();
     INSIDE.store(false, Ordering::Relaxed);
 }
 
@@ -202,6 +210,10 @@ fn serve(request: Request) {
         }
         Request::Run(line) => open(&line, "/"),
         Request::Files => open(FILES, "/"),
+        Request::Volume(volume, muted) => {
+            sound::set_volume(volume, muted);
+            STATE.lock().keep_volume = Some(timer::ticks() + timer::HZ);
+        }
         Request::Answer(yes) => {
             let asked = STATE.lock().asking.take();
             let Some((app, wish)) = asked else { return };
@@ -213,6 +225,13 @@ fn serve(request: Request) {
                 tell(format!("Permitido. Vale a partir da próxima vez que {} for aberto.", short(&app)));
             }
         }
+    }
+}
+
+fn keep_volume() {
+    let due = STATE.lock().keep_volume.take_if(|t| timer::ticks() >= *t).is_some();
+    if due {
+        device::save_volume();
     }
 }
 

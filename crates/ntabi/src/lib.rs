@@ -99,10 +99,12 @@ pub enum Call {
     Window,
     /// Memória do computador: total e livre, em bytes.
     Ram,
+    /// Som: operação de `sound` e até três argumentos.
+    Sound,
 }
 
 impl Call {
-    pub const ALL: [Self; 77] = [
+    pub const ALL: [Self; 78] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -180,6 +182,7 @@ impl Call {
         Self::Video,
         Self::Window,
         Self::Ram,
+        Self::Sound,
     ];
 }
 
@@ -487,6 +490,29 @@ pub mod video {
 
 /// Janelas, em `Call::Window`. Todos os valores nas estruturas têm 32 bits; endereços e os
 /// valores dos recados ocupam dois, primeiro a metade baixa.
+/// Operações de `Call::Sound`.
+pub mod sound {
+    /// Lugar para quantas amostras, e onde gravar o número da fila (32 bits).
+    pub const OPEN: u32 = 0;
+    pub const CLOSE: u32 = 1;
+    /// Fila (metade baixa) e quantas amostras (metade alta), o endereço delas e onde gravar
+    /// quantas couberam (32 bits). Cada amostra são dois números de 16 bits, a 48 kHz.
+    pub const WRITE: u32 = 2;
+    /// Fila e onde gravar dois números de 64 bits: amostras à espera e já tocadas.
+    pub const STATE: u32 = 3;
+    /// Fila, o que fazer e um valor.
+    pub const CONTROL: u32 = 4;
+
+    pub const PLAY: u64 = 0;
+    pub const PAUSE: u64 = 1;
+    pub const CLEAR: u64 = 2;
+    /// Esquerdo na metade baixa e direito na alta, até 256.
+    pub const VOLUME: u64 = 3;
+
+    /// Maior escrita de uma vez.
+    pub const MAX_WRITE: u32 = 4800;
+}
+
 pub mod window {
     /// Onde gravar: largura, altura, x, y, botões, teclas de combinação, janela com o teclado e
     /// altura sem a barra de tarefas.
