@@ -69,6 +69,14 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
             0
         }
         wm::NCACTIVATE | wm::MOUSEACTIVATE => 1,
+        // Um controle pergunta se o programa quer os avisos dele em ANSI (1) ou em UTF-16 (2).
+        wm::NOTIFYFORMAT if l == 3 => {
+            if state().windows.get(&h).is_some_and(|w| w.ansi) {
+                1
+            } else {
+                2
+            }
+        }
         wm::CLOSE => {
             window::DestroyWindow(h);
             0

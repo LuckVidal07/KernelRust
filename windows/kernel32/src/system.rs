@@ -51,6 +51,12 @@ constant! {
     GlobalMemoryStatusEx(usize) -> i32 = fail(error::NOT_SUPPORTED);
     K32GetProcessMemoryInfo(u64, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
     FindFirstVolumeW(usize, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
+    // Os arquivos só têm o conteúdo principal.
+    FindFirstStreamW(usize, u32, usize, u32) -> u64 = { fail(38); u64::MAX };
+    FindNextStreamW(u64, usize) -> i32 = fail(38);
+    GetProcessIoCounters(u64, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    Wow64DisableWow64FsRedirection(usize) -> i32 = fail(1);
+    Wow64RevertWow64FsRedirection(usize) -> i32 = fail(1);
     CreateThreadpoolWork(usize, usize, usize) -> usize = fail(error::NOT_SUPPORTED) as usize;
 }
 // Respostas fixas, verdadeiras neste sistema.
@@ -59,6 +65,10 @@ constant! {
     GetMaximumProcessorCount(u16) -> u32 = 1;
     GetActiveProcessorGroupCount() -> u16 = 1;
     GetLargePageMinimum() -> usize = 0;
+    // Os textos de 8 bits são sempre UTF-8.
+    SetFileApisToOEM() -> () = ();
+    SetFileApisToANSI() -> () = ();
+    SetThreadLocale(u32) -> i32 = TRUE;
     GetVersion() -> u32 = VERSION.0 | VERSION.1 << 8 | u32::from(VERSION.2) << 16;
     SetProcessAffinityMask(u64, usize) -> i32 = TRUE;
     GetPriorityClass(u64) -> u32 = 0x20;
@@ -761,6 +771,30 @@ pub unsafe extern "system" fn ResolveDelayLoadedAPI(
             }
         }
     }
+}
+const SELF: u64 = u64::MAX;
+/// Só a memória do próprio programa pode ser lida ou escrita por aqui.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ReadProcessMemory(p: u64, from: usize, to: usize, len: usize, done: *mut usize) -> i32 {
+    if p != SELF || IsBadReadPtr(from, len) != 0 {
+        return fail(if p == SELF { 299 } else { error::ACCESS_DENIED });
+    }
+    // SAFETY: a origem foi conferida, e o destino é contrato da função.
+    unsafe {
+        core::ptr::copy(from as *const u8, to as *mut u8, len);
+        if !done.is_null() {
+            done.write(len);
+        }
+    }
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WriteProcessMemory(p: u64, to: usize, from: usize, len: usize, done: *mut usize) -> i32 {
+    if p != SELF || IsBadWritePtr(to, len) != 0 {
+        return fail(if p == SELF { 299 } else { error::ACCESS_DENIED });
+    }
+    // SAFETY: idem, ao contrário.
+    unsafe { ReadProcessMemory(p, from, to, len, done) }
 }
 /// O que substitui uma função que não existe: a exceção que o Windows usa.
 #[unsafe(no_mangle)]

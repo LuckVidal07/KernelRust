@@ -155,6 +155,26 @@ pub unsafe extern "system" fn SystemTimeToFileTime(m: *const Moment, out: *mut u
     }
     TRUE
 }
+/// Data e hora em 32 bits, com dois segundos de precisão, como nos arquivos `.zip`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FileTimeToDosDateTime(t: *const u64, date: *mut u16, time: *mut u16) -> i32 {
+    // SAFETY: idem.
+    unsafe {
+        let m = split(t.read_unaligned() & (u64::MAX >> 1));
+        if !(1980..=2107).contains(&m[0]) {
+            return fail(error::INVALID_PARAMETER);
+        }
+        date.write_unaligned((m[0] - 1980) << 9 | m[1] << 5 | m[3]);
+        time.write_unaligned(m[4] << 11 | m[5] << 5 | m[6] / 2);
+    }
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DosDateTimeToFileTime(date: u16, time: u16, out: *mut u64) -> i32 {
+    let m = [1980 + (date >> 9), date >> 5 & 15, 0, date & 31, time >> 11, time >> 5 & 63, (time & 31) * 2, 0];
+    // SAFETY: idem.
+    unsafe { SystemTimeToFileTime(&m, out) }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FileTimeToLocalFileTime(t: *const u64, out: *mut u64) -> i32 {
     // SAFETY: idem.

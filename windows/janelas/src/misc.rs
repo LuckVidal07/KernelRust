@@ -1062,11 +1062,6 @@ pub unsafe extern "system" fn DrawEdge(dc: usize, r: *mut Rect, edge: u32, flags
     }
     1
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn DrawFrameControl(dc: usize, r: *mut Rect, _kind: u32, _state: u32) -> i32 {
-    // SAFETY: idem.
-    unsafe { DrawEdge(dc, r, 5, 0x80f) }
-}
 constant! {
     DrawCaption(Hwnd, usize, usize, u32) -> i32 = 0;
     DrawAnimatedRects(Hwnd, i32, usize, usize) -> i32 = 1;
@@ -1149,6 +1144,30 @@ pub unsafe extern "system" fn CharNextA(p: *const u8) -> *const u8 {
         }
         q
     }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharPrevA(start: *const u8, p: *const u8) -> *const u8 {
+    let mut q = p;
+    // SAFETY: idem.
+    unsafe {
+        while q > start {
+            q = q.sub(1);
+            if q.read() & 0xc0 != 0x80 {
+                break;
+            }
+        }
+    }
+    q
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharNextExA(_page: u16, p: *const u8, _: u32) -> *const u8 {
+    // SAFETY: idem.
+    unsafe { CharNextA(p) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CharPrevExA(_page: u16, start: *const u8, p: *const u8, _: u32) -> *const u8 {
+    // SAFETY: idem.
+    unsafe { CharPrevA(start, p) }
 }
 fn class(c: u16, f: fn(char) -> bool) -> i32 {
     char::from_u32(c.into()).is_some_and(f).into()

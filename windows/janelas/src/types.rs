@@ -246,13 +246,13 @@ pub mod wm {
     pub const NCCALCSIZE: u32 = 0x83;
     pub const NCHITTEST: u32 = 0x84;
     pub const NCPAINT: u32 = 0x85;
+    pub const NOTIFYFORMAT: u32 = 0x55;
     pub const NCACTIVATE: u32 = 0x86;
     pub const DRAWITEM: u32 = 0x2b;
     pub const MEASUREITEM: u32 = 0x2c;
     pub const DELETEITEM: u32 = 0x2d;
     pub const COMPAREITEM: u32 = 0x39;
     pub const VKEYTOITEM: u32 = 0x2e;
-    pub const CHARTOITEM: u32 = 0x2f;
     pub const UNDO: u32 = 0x304;
     pub const SYSTIMER: u32 = 0x118;
     pub const GETDLGCODE: u32 = 0x87;

@@ -210,6 +210,7 @@ mod error {
     pub const INVALID_FUNCTION: u32 = 1;
     pub const FILE_NOT_FOUND: u32 = 2;
     pub const PATH_NOT_FOUND: u32 = 3;
+    pub const ACCESS_DENIED: u32 = 5;
     pub const INVALID_HANDLE: u32 = 6;
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const SHARING_VIOLATION: u32 = 32;

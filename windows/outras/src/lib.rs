@@ -129,6 +129,7 @@ constant! {
     RegDeleteTreeW(usize, usize) -> u32 = FILE_NOT_FOUND;
     RegDeleteValueW(usize, usize) -> u32 = FILE_NOT_FOUND;
     RegFlushKey(usize) -> u32 = 0;
+    RegQueryValueW(usize, usize, usize, usize) -> u32 = FILE_NOT_FOUND;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RegOpenKeyExW(_: usize, _: *const u16, _: u32, _: u32, out: *mut usize) -> u32 {
@@ -186,6 +187,11 @@ constant! {
     RegisterEventSourceW(usize, usize) -> usize = fail(NOT_SUPPORTED) as usize;
     DeregisterEventSource(usize) -> i32 = 1;
     ReportEventW(usize, u16, u16, u32, usize, u16, u32, usize, usize) -> i32 = fail(NOT_SUPPORTED);
+    ImpersonateLoggedOnUser(u64) -> i32 = fail(ACCESS_DENIED);
+    RevertToSelf() -> i32 = 1;
+    // Os arquivos não têm listas de permissões.
+    GetFileSecurityW(usize, u32, usize, u32, usize) -> i32 = fail(NOT_SUPPORTED);
+    SetFileSecurityW(usize, u32, usize) -> i32 = fail(NOT_SUPPORTED);
     CredReadW(usize, u32, u32, usize) -> i32 = fail(1168);
     CredWriteW(usize, u32) -> i32 = fail(NOT_SUPPORTED);
     CredDeleteW(usize, u32, u32) -> i32 = fail(1168);
@@ -355,6 +361,61 @@ pub unsafe extern "system" fn SysStringLen(p: *const u16) -> u32 {
     if p.is_null() { 0 } else { unsafe { p.cast::<u32>().sub(1).read() / 2 } }
 }
 
+/// Como `SysAllocStringLen`, com o tamanho em bytes, que pode ser ímpar.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SysAllocStringByteLen(src: *const u8, len: u32) -> *mut u16 {
+    // SAFETY: idem; cabe um caractere a mais, e o tamanho certo é escrito depois.
+    unsafe {
+        let p = SysAllocStringLen(null_mut(), len.div_ceil(2));
+        if !p.is_null() {
+            p.cast::<u32>().sub(1).write(len);
+            if !src.is_null() {
+                memcpy(p.cast(), src, len as usize);
+            }
+        }
+        p
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SysStringByteLen(p: *const u16) -> u32 {
+    // SAFETY: idem.
+    if p.is_null() { 0 } else { unsafe { p.cast::<u32>().sub(1).read() } }
+}
+/// Um VARIANT começa como um PROPVARIANT, e os textos dele são todos BSTR.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VariantClear(p: *mut [u64; 3]) -> u32 {
+    // SAFETY: idem.
+    unsafe {
+        if (*p)[0] as u16 == VT_BSTR {
+            SysFreeString((*p)[1] as *mut u16);
+        }
+        // O resto fica como estava, como no Windows.
+        (*p)[0] &= !0xffff;
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VariantCopy(to: *mut [u64; 3], from: *const [u64; 3]) -> u32 {
+    const OUT_OF_MEMORY: u32 = 0x8007_000e;
+    if to.cast_const() == from {
+        return 0;
+    }
+    // SAFETY: idem.
+    unsafe {
+        let mut value = from.read();
+        if value[0] as u16 == VT_BSTR && value[1] != 0 {
+            let text = value[1] as *const u16;
+            value[1] = SysAllocStringByteLen(text.cast(), SysStringByteLen(text)).addr() as u64;
+            if value[1] == 0 {
+                return OUT_OF_MEMORY;
+            }
+        }
+        VariantClear(to);
+        to.write(value);
+    }
+    0
+}
+
 // ---- pastas e linha de comando ----
 
 /// Uma função da `janelas.dll`, que só é carregada quando for mesmo preciso.
@@ -458,6 +519,9 @@ pub unsafe extern "system" fn CommandLineToArgvW(line: *const u16, count: *mut i
 constant! {
     SHGetFolderPathW(usize, i32, u64, u32, usize) -> u32 = E_FAIL;
     ShellExecuteW(usize, usize, usize, usize, usize, i32) -> usize = 31;
+    // Não há área de notificação.
+    Shell_NotifyIconW(u32, usize) -> i32 = 0;
+    Shell_NotifyIconA(u32, usize) -> i32 = 0;
     GetFileVersionInfoSizeW(usize, usize) -> u32 = fail(1813) as u32;
     GetFileVersionInfoW(usize, u32, u32, usize) -> i32 = fail(1813);
     VerQueryValueW(usize, usize, usize, usize) -> i32 = 0;

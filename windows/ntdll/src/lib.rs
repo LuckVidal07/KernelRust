@@ -8,6 +8,7 @@
 mod exceptions;
 mod heap;
 mod loader;
+mod text;
 mod threads;
 mod unwind;
 

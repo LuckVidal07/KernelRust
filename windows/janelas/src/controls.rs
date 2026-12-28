@@ -120,6 +120,107 @@ fn outline(dc: usize, r: &Rect, rgb: u32) {
     gdi::DeleteObject(b);
 }
 
+/// A marca redonda das opções que se excluem.
+fn circle(dc: usize, mark: &Rect, checked: bool) {
+    let (pen, white) = (gdi::CreatePen(0, 1, 0x0033_3333), gdi::GetSysColorBrush(5));
+    let old = (gdi::SelectObject(dc, pen), gdi::SelectObject(dc, white));
+    draw::Ellipse(dc, mark.l, mark.t, mark.r, mark.b);
+    if checked {
+        gdi::SelectObject(dc, gdi::GetStockObject(4));
+        let i = mark.shrink(mark.w() / 4);
+        draw::Ellipse(dc, i.l, i.t, i.r, i.b);
+    }
+    gdi::SelectObject(dc, old.0);
+    gdi::SelectObject(dc, old.1);
+    gdi::DeleteObject(pen);
+}
+
+/// Desenha uma peça de controle, para quem monta os seus próprios.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DrawFrameControl(dc: usize, r: *mut Rect, kind: u32, state: u32) -> i32 {
+    const CAPTION: u32 = 1;
+    const MENU: u32 = 2;
+    const SCROLL: u32 = 3;
+    const BUTTON: u32 = 4;
+    const PUSH: u32 = 0x10;
+    let (off, pressed, checked) = (state & 0x100 != 0, state & 0x200 != 0, state & 0x400 != 0);
+    let ink = if off { 0xa0_a0a0 } else { 0x33_3333 };
+    // SAFETY: contrato da função.
+    let all = unsafe { r.read() }.tame();
+    // As marcas são quadradas e ficam no meio.
+    let side = all.w().min(all.h());
+    let square = Rect::sized((all.l + all.r - side) / 2, (all.t + all.b - side) / 2, side, side);
+    let middle = ((all.l + all.r) / 2, (all.t + all.b) / 2);
+    let push = || {
+        color(dc, &all, if pressed || checked { 0xcc_e4f7 } else { 0xe1_e1e1 });
+        outline(dc, &all, if off { 0xcc_cccc } else { 0xad_adad });
+    };
+    match (kind, state & 0x1f) {
+        (SCROLL, 8 | 16) => {
+            // O canto que muda o tamanho da janela.
+            for i in 0..3 {
+                for j in 0..=i {
+                    color(dc, &Rect::sized(all.r - 4 - 4 * j, all.b - 12 + 4 * i, 2, 2), 0xa0_a0a0);
+                }
+            }
+        }
+        (SCROLL, what) => {
+            push();
+            // Aqui a ordem é cima, baixo, esquerda e direita.
+            scroll::triangle(dc, &all, [1, 3, 0, 2].get(what as usize).copied().unwrap_or(3), ink);
+        }
+        (CAPTION, what) => {
+            push();
+            let (x, y) = middle;
+            match what {
+                0 => (-4..=4).for_each(|i| {
+                    color(dc, &Rect::sized(x + i, y + i, 1, 1), ink);
+                    color(dc, &Rect::sized(x + i, y - i, 1, 1), ink);
+                }),
+                1 => color(dc, &Rect::sized(x - 4, y + 3, 9, 1), ink),
+                2 => outline(dc, &Rect::sized(x - 4, y - 4, 9, 9), ink),
+                3 => {
+                    outline(dc, &Rect::sized(x - 2, y - 4, 7, 7), ink);
+                    outline(dc, &Rect::sized(x - 4, y - 2, 7, 7), ink);
+                }
+                _ => write(dc, &[u16::from(b'?')], all, 0x25),
+            }
+        }
+        // Preto sobre branco: é usada como máscara.
+        (MENU, what) => {
+            color(dc, &all, 0xff_ffff);
+            match what {
+                1 => _ = tick(dc, square.l + (side - 13) / 2, square.t + (side - 13) / 2, 0),
+                2 => {
+                    let old = gdi::SelectObject(dc, gdi::GetStockObject(4));
+                    let i = square.shrink(side / 3);
+                    draw::Ellipse(dc, i.l, i.t, i.r, i.b);
+                    gdi::SelectObject(dc, old);
+                }
+                _ => scroll::triangle(dc, &all, 2, 0),
+            }
+        }
+        (BUTTON, what) if what & PUSH != 0 => push(),
+        (BUTTON, 1 | 2 | 4) => circle(dc, &square, checked),
+        (BUTTON, what) => {
+            color(dc, &square, if pressed { 0xcc_e4f7 } else { 0xff_ffff });
+            outline(dc, &square, ink);
+            if checked && what & 8 != 0 {
+                color(dc, &square.shrink(side / 4), ink);
+            } else if checked {
+                tick(dc, square.l + (side - 13) / 2, square.t + (side - 13) / 2, 0);
+            }
+        }
+        _ => return 0,
+    }
+    // DFCS_ADJUSTRECT
+    if state & 0x2000 != 0 {
+        // SAFETY: idem.
+        unsafe { r.write(all.shrink(2)) };
+    }
+    1
+}
+
 /// Mensagens comuns aos controles.
 pub fn common(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
     match m {
@@ -297,17 +398,7 @@ fn draw_button(h: Hwnd) {
         let mark = Rect::sized(r.l, r.t + (r.h() - side) / 2, side, side);
         let round = matches!(kind, bs::RADIO | bs::AUTO_RADIO);
         if round {
-            let (pen, white) = (gdi::CreatePen(0, 1, 0x0033_3333), gdi::GetSysColorBrush(5));
-            let old = (gdi::SelectObject(dc, pen), gdi::SelectObject(dc, white));
-            draw::Ellipse(dc, mark.l, mark.t, mark.r, mark.b);
-            if b.checked != 0 {
-                gdi::SelectObject(dc, gdi::GetStockObject(4));
-                let i = mark.shrink(3);
-                draw::Ellipse(dc, i.l, i.t, i.r, i.b);
-            }
-            gdi::SelectObject(dc, old.0);
-            gdi::SelectObject(dc, old.1);
-            gdi::DeleteObject(pen);
+            circle(dc, &mark, b.checked != 0);
         } else {
             color(dc, &mark, if b.pressed { 0xcc_e4f7 } else { 0xff_ffff });
             outline(dc, &mark, 0x33_3333);

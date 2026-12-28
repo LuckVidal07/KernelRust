@@ -131,7 +131,8 @@ impl State {
         }
     }
 
-    /// Primeira janela da thread com algo a redesenhar, de trás para a frente.
+    /// Primeira janela da thread com algo a redesenhar. Entre irmãs, a da frente vem antes, como
+    /// no Windows: as que ficam sobre uma aba criada primeiro contam com isso.
     pub fn next_paint(&self, thread: u32) -> Option<Hwnd> {
         self.tops.iter().find_map(|&t| self.unpainted(t, thread))
     }
@@ -143,7 +144,7 @@ impl State {
         if w.thread == thread && !w.invalid.is_empty() {
             return Some(h);
         }
-        w.children.iter().rev().find_map(|&c| self.unpainted(c, thread))
+        w.children.iter().find_map(|&c| self.unpainted(c, thread))
     }
 
     fn new_dc(&mut self, h: Hwnd, whole: bool) -> usize {
@@ -243,6 +244,17 @@ pub unsafe extern "system" fn BeginPaint(h: Hwnd, out: *mut Paint) -> usize {
         let (erase, border) = (core::mem::take(&mut w.erase), core::mem::take(&mut w.border_dirty));
         let border = border && (w.canvas != w.inner);
         let own = w.own_dc;
+        // As filhas são desenhadas depois, até as que já se desenharam por conta própria.
+        if w.style & ws::CLIPCHILDREN == 0 && !w.children.is_empty() && !area.is_empty() {
+            for c in w.children.clone() {
+                let Some(inside) = s.windows.get(&c).map(|x| area.meet(&x.outer).shift(-x.inner.l, -x.inner.t)) else {
+                    continue;
+                };
+                if !inside.is_empty() {
+                    s.invalidate(c, Some(inside), true, true);
+                }
+            }
+        }
         let dc = if own != 0 { own } else { s.new_dc(h, false) };
         if let Some(d) = s.dc(dc) {
             d.paint = Some(area);
