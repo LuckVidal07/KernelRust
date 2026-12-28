@@ -324,8 +324,12 @@ impl Table {
     }
 
     /// `ioctl(FIONREAD)`: quanto dá para ler sem esperar.
-    pub fn available(&self, fd: u64) -> Result<u32, Errno> {
-        let ends = self.open(fd)?.ends().ok_or(Notty)?;
+    pub fn available(&self, fd: u64, sys: &mut dyn Services) -> Result<u32, Errno> {
+        let open = self.open(fd)?;
+        if let Kind::Socket(s) = &open.kind {
+            return Ok(sys.net().status(s.id).waiting as u32);
+        }
+        let ends = open.ends().ok_or(Notty)?;
         Ok(ends.input.map_or(0, |c| c.available().0 as u32))
     }
 
@@ -414,9 +418,10 @@ impl Table {
     pub fn fstat(&mut self, fd: u64, out: u64, sys: &mut dyn Services) -> Res {
         let st = match self.open(fd)?.kind {
             Kind::File(id) | Kind::Directory(id) => stat(&sys.files().info(id)?),
-            Kind::Pipe(_) => {
+            Kind::Pipe(_) | Kind::Socket(_) => {
                 let mut st = console_stat();
-                let socket = self.open(fd)?.at.with(|p| p.path == SOCKET);
+                let o = self.open(fd)?;
+                let socket = matches!(o.kind, Kind::Socket(_)) || o.at.with(|p| p.path == SOCKET);
                 let mode: u32 = if socket { 0o140_600 } else { 0o10600 }; // soquete ou cano
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[40..48].fill(0);
@@ -559,7 +564,7 @@ impl Table {
         }
         if let (
             At::Offset(_),
-            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_),
+            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_) | Kind::Socket(_),
         ) = (at, &o.kind)
         {
             return Err(Spipe);
@@ -571,7 +576,8 @@ impl Table {
             Kind::Directory(_) => Err(Isdir),
             Kind::Null => Ok(0),
             Kind::Counter(_) => self.read_counter(o, addr, len, sys),
-            Kind::Watch(_) => Err(Inval),
+            // Os soquetes são lidos em `sockets`.
+            Kind::Watch(_) | Kind::Socket(_) => Err(Inval),
             Kind::File(id) => {
                 let mut pos = match at {
                     At::Current => o.at.with(|p| p.offset),
@@ -648,7 +654,7 @@ impl Table {
         }
         if let (
             At::Offset(_),
-            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_),
+            Kind::Console | Kind::Null | Kind::Zero | Kind::Random | Kind::Pipe(_) | Kind::Counter(_) | Kind::Socket(_),
         ) = (at, &o.kind)
         {
             return Err(Spipe);
@@ -656,7 +662,7 @@ impl Table {
         match o.kind {
             Kind::Pipe(_) => return Self::write_pipe(o, addr, len, before, sys),
             Kind::Counter(_) => return Self::write_counter(o, addr, len, sys),
-            Kind::Watch(_) => return Err(Inval),
+            Kind::Watch(_) | Kind::Socket(_) => return Err(Inval),
             _ => {}
         }
         let mut pos = match at {
@@ -731,7 +737,9 @@ impl Table {
     pub fn seek(&mut self, fd: u64, offset: u64, whence: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
         let base = match (&o.kind, whence) {
-            (Kind::Console | Kind::Pipe(_) | Kind::Counter(_) | Kind::Watch(_), _) => return Err(Spipe),
+            (Kind::Console | Kind::Pipe(_) | Kind::Counter(_) | Kind::Watch(_) | Kind::Socket(_), _) => {
+                return Err(Spipe);
+            }
             (Kind::File(_) | Kind::Directory(_), 0) => 0,
             (Kind::File(_) | Kind::Directory(_), 1) => o.at.with(|p| p.offset),
             (Kind::File(id), 2) => sys.files().info(*id)?.size,

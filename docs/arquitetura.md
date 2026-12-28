@@ -132,6 +132,33 @@ mudaram. Com um hospedeiro que ofereça Vulkan, cada programa com permissão de 
 pode ter um contexto próprio nele. Ver
 [graficos.md](graficos.md).
 
+## Rede
+
+- O TCP/IP é o da biblioteca `smoltcp`; `crates/net` faz dela soquetes com o comportamento que
+  os programas esperam, e roda fora do kernel nos testes, com perda e atraso de pacotes e com
+  sequências aleatórias de chamadas.
+- `kernel/src/realtek.rs` atende RTL8168/8111 e RTL8139C+, sem interrupções: a placa é
+  consultada a cada tique, depois das chamadas de rede e sem parar enquanto há conversa.
+- O endereço vem por DHCP. Os nomes são resolvidos pelo servidor que ele indicar; o kernel
+  escreve `/etc/resolv.conf` para os programas Linux, que perguntam sozinhos.
+- Cada sandbox tem a própria interface interna (127.0.0.1 e ::1). Só com `usar rede` um
+  programa passa à interface comum, que inclui o cabo. Assim, um programa sem permissão não
+  alcança nem os servidores locais dos outros.
+- No Windows, a nossa `ws2_32` pede tudo por `NtDeviceIoControlFile`, com códigos próprios. Só
+  o de espera (`AFD_POLL`) é o do Windows, porque programas em Rust e Node.js o usam direto.
+- Portas escolhidas pelo sistema avançam aos poucos, para não repetir logo uma que o outro
+  lado ainda guarda.
+
+Limites:
+
+- Só placas Realtek por cabo. A RTL8168 nunca foi testada: as máquinas virtuais não a têm.
+- Não há `AF_UNIX` com nome, soquetes crus, `netlink`, `SO_REUSEPORT` nem tempos de
+  `SO_KEEPALIVE`.
+- No Windows, faltam `TransmitFile`, `WSARecvMsg`, `WSASendMsg`, `WSAEnumProtocols` e `AcceptEx`
+  com dados iniciais. Endereço não vira nome (`getnameinfo` devolve o número).
+- `crypt32` só entrega a lista de autoridades. Conferir uma cadeia de certificados por ela
+  falha sempre, e não há `schannel`: servem os programas que trazem a própria biblioteca TLS.
+
 ## Camadas de compatibilidade
 
 As duas ficam lado a lado sobre serviços neutros do kernel. Cada processo recebe
@@ -222,7 +249,6 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
   área anônima com `MAP_SHARED` deixa de ser comum depois do `fork`. Não há `/dev/shm`: por
   isso `sem_open` e o `multiprocessing` do Python falham.
 - As travas de `fcntl` são soltas no `execve`, e `F_SETLKW` não detecta impasses.
-- Dos soquetes, só existe `socketpair`. Os de rede são recusados.
 - `memfd_create`, `inotify`, `signalfd`, `timer_create`, `mremap`, `statx`, `io_uring` e
   `clone3` respondem que não existem; os programas testados usam a alternativa.
 - Compiladores JIT, como o do Node.js, param por causa da recusa a páginas graváveis e
@@ -243,12 +269,10 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - Memória compartilhada com nome entre programas não existe: `OpenFileMapping` falha.
 - `SetWaitableTimer` com rotina de conclusão é recusada.
 - Os descritores do C acima de 2 não passam ao programa iniciado; os handles passam.
-- `asyncio` do Python não inicia, porque depende de rede.
 - O `cmd.exe` não tem `start` com janela, associações de arquivos nem `more`.
 - Um arquivo mapeado na memória é uma cópia: as alterações voltam ao disco em
   `FlushViewOfFile` ou `UnmapViewOfFile`, e outro programa não as vê antes disso.
 - `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
-- `ws2_32` converte endereços, mas toda conexão responde que a rede está fora do ar.
 - Não há registro: toda consulta responde que a chave não existe.
 - Só há a localidade "C", com UTF-8, e o fuso UTC.
 - `*` e `?` na linha de comando chegam ao programa sem expansão.
@@ -283,12 +307,12 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - As bibliotecas do Linux são as do Ubuntu 26.04, a versão de suporte longo mais nova. Um
   programa feito para uma glibc mais nova que a 2.43 não abre.
 - As dependências externas em Rust são `uefi` (carregador), `spleen-font` (fonte
-  da tela), `libm` (contas da biblioteca C) e, só na geração do disco, `fatfs`, `gpt`, `tar`,
+  da tela), `libm` (contas da biblioteca C), `smoltcp` (TCP/IP) e, só na geração do disco, `fatfs`, `gpt`, `tar`,
   `ruzstd` e `sha2`.
 
 ## Limites atuais
 
-Um só núcleo, sem rede e sem discos NVMe e IDE. Discos USB só com setores de 512 bytes.
+Um só núcleo, sem discos NVMe e IDE. Discos USB só com setores de 512 bytes.
 O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
 Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de uma placa
@@ -303,8 +327,7 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 2. `iostream` e `locale` da `msvcp140`.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
 4. Discos NVMe e vários núcleos.
-5. Rede, com uma permissão própria na sandbox.
-6. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
+5. Vulkan e DirectX 12 para programas, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
    firmware assinado pelo fabricante.
-7. Programas de 32 bits.
+6. Programas de 32 bits.

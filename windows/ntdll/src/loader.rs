@@ -142,11 +142,12 @@ fn system_name(file: &[u8]) -> Option<Name> {
     Name::new(&[file])
 }
 /// Nomes atendidos pela `outras.dll`, que reúne o pouco que existe de cada uma.
-const OTHERS: [&[u8]; 12] = [
+const OTHERS: [&[u8]; 13] = [
     b"advapi32.dll",
     b"bcrypt.dll",
     b"bcryptprimitives.dll",
     b"combase.dll",
+    b"crypt32.dll",
     b"ole32.dll",
     b"oleaut32.dll",
     b"powrprof.dll",

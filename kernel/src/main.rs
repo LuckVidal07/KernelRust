@@ -11,8 +11,10 @@ mod device;
 mod disk;
 mod gpu;
 mod mm;
+mod net;
 mod panic;
 mod process;
+mod realtek;
 mod sandbox;
 mod selftest;
 mod shell;
@@ -57,6 +59,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     usb::init();
     for name in usb::describe() {
         println!("USB        {name}");
+    }
+    if let Some(card) = net::init() {
+        println!("Rede       {card}");
     }
     match (disk::init(info), fs::Files::space(&mut disk::Shared)) {
         (Some(model), Ok((total, free))) => {

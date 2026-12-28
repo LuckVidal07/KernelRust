@@ -3,7 +3,7 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.11.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
+**Situação (0.12.0):** o kernel inicia por UEFI, de um disco SATA ou de um pendrive, passa no
 próprio autoteste em máquinas virtuais e executa programas de console de 64 bits, de Linux e de Windows,
 isolados e ao mesmo tempo. Programas dos dois sistemas podem usar várias threads e
 leem e gravam os mesmos arquivos. Um programa pode iniciar outro, também
@@ -11,8 +11,8 @@ do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sa
 estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
-deles, como bash, git, make, Python 3.14, perl e sqlite. Ainda **não** há janelas, rede nem
-programas de 32 bits.
+deles, como bash, git, make, Python 3.14, perl e sqlite. Há rede com placas Realtek, que cada
+programa só usa com permissão. Ainda **não** há janelas nem programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -25,7 +25,8 @@ Windows foi usado ou consultado.
     powershell -ExecutionPolicy Bypass -File iniciar-vm.ps1
 
 **VirtualBox:** crie uma máquina "Other/Unknown (64-bit)", marque **Enable EFI**
-e use `dist/fusao.vhd` como disco existente.
+e use `dist/fusao.vhd` como disco existente. Lá não há rede: ela só oferece placas de outras
+marcas.
 
 No console, digite `ajuda`. Para começar:
 
@@ -59,6 +60,22 @@ grava, o outro lê, e continua lá depois de reiniciar.
 
 O kernel grava apenas na partição "Fusao dados" do disco de onde iniciou e nunca formata nada.
 Iniciado por USB, não acessa os discos internos.
+
+## Rede
+
+Com uma placa de rede Realtek (RTL8111/8168 ou RTL8139C+), por cabo, o endereço vem sozinho do roteador:
+
+    rede                     # placa, cabo, endereços e servidores de nomes
+    ping 1.1.1.1
+
+Nenhum programa sai para a rede sem permissão. Sem ela, ele só conversa consigo mesmo e com os
+programas que iniciar:
+
+    permitir /usr/bin/curl usar rede
+    bloquear /usr/bin/curl rede
+
+Foram testados curl, git, Node.js e Python do Ubuntu, e Python e uv do Windows, com HTTPS. O disco
+traz a lista de autoridades de certificados da Mozilla, usada pelos dois sistemas.
 
 ## Testar em um PC de verdade
 
@@ -106,7 +123,8 @@ instalar nada da Microsoft. Se um programa chamar uma função que ainda não ex
 sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
-clang-format) nem o que depende de rede. O cmake e o ninja já compilam projetos em C com
+clang-format) nem os que confiam ao Windows a
+conferência de certificados. O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
 Copie-os para a partição "Fusao dados", junto com as DLLs que trouxerem, e chame-os
@@ -177,6 +195,7 @@ teste, por um defeito dele já corrigido.
 | `crates/acpi` | Leitura das tabelas ACPI |
 | `crates/usb` | Descritores, teclado, mouse e discos USB, testáveis fora do kernel |
 | `crates/fs` | FAT32, partições e cache de disco |
+| `crates/net` | TCP/IP e soquetes, sobre a smoltcp |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |

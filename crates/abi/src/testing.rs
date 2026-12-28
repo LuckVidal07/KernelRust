@@ -32,6 +32,7 @@ pub struct Fake {
     /// Permissão de vídeo, e os comandos enviados desde que a placa foi aberta.
     pub may_use_video: bool,
     pub video: Option<Vec<Vec<u8>>>,
+    pub network: crate::net::Offline,
 }
 
 impl Default for Fake {
@@ -58,6 +59,7 @@ impl Default for Fake {
             notified: 0,
             may_use_video: false,
             video: None,
+            network: crate::net::Offline,
         }
     }
 }
@@ -152,6 +154,9 @@ impl Fake {
 impl Common for Fake {
     fn files(&mut self) -> &mut dyn Files {
         &mut self.volume
+    }
+    fn net(&mut self) -> &mut dyn crate::net::Network {
+        &mut self.network
     }
     fn wake(&mut self, thread: u32) {
         self.woken.push(thread);

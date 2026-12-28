@@ -203,7 +203,9 @@ fn rules_round_trip() {
     assert!(!r.allow("/x", Access::Read, "/a\nler\t/x\t/b"));
     assert!(!r.allow("py", Access::Read, "/b"));
     assert!(r.allow_video("/py") && !r.allow_video("x\ty"));
+    assert!(r.allow_network("/py") && !r.allow_network("py"));
     assert_eq!(Rules::parse(&r.text()), r);
+    assert!(r.network("/PY") && !r.network("/x") && r.block_network("/py") && !r.network("/py"));
     assert!(r.video("/PY") && !r.video("/x") && r.block_video("/py") && !r.video("/py"));
     assert_eq!(r.of("/PY").count(), 1);
     assert_eq!(r.paths[0].access, Access::Write);

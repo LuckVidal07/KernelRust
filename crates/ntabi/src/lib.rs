@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod args;
+pub mod net;
 
 /// Convenção: número em RAX; argumentos em R10, RDX, R8, R9 e depois na pilha, a
 /// partir de RSP+0x28 no momento de `syscall`.
@@ -81,12 +82,16 @@ pub enum Call {
     ConsoleMode,
     CreateTimer,
     SetTimer,
+    /// Próprias do Fusao: criar um soquete e as demais operações de rede, com os argumentos
+    /// de `NtDeviceIoControlFile`.
+    OpenSocket,
+    Network,
     /// Placa de vídeo: operação de `video` e até três argumentos.
     Video,
 }
 
 impl Call {
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 69] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -153,6 +158,8 @@ impl Call {
         Self::ConsoleMode,
         Self::CreateTimer,
         Self::SetTimer,
+        Self::OpenSocket,
+        Self::Network,
         Self::Video,
     ];
 }
@@ -206,6 +213,8 @@ pub mod status {
     pub const DISK_FULL: u32 = 0xc000_007f;
     pub const INSTANCE_NOT_AVAILABLE: u32 = 0xc000_00ab;
     pub const PIPE_NOT_AVAILABLE: u32 = 0xc000_00ac;
+    pub const DEVICE_NOT_READY: u32 = 0xc000_00a3;
+    pub const INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
     pub const INVALID_PIPE_STATE: u32 = 0xc000_00ad;
     pub const PIPE_BUSY: u32 = 0xc000_00ae;
     pub const PIPE_DISCONNECTED: u32 = 0xc000_00b0;
@@ -230,6 +239,19 @@ pub mod status {
     pub const DLL_NOT_FOUND: u32 = 0xc000_0135;
     pub const ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
     pub const IO_DEVICE_ERROR: u32 = 0xc000_0185;
+    pub const LOCAL_DISCONNECT: u32 = 0xc000_013b;
+    pub const INVALID_ADDRESS: u32 = 0xc000_0141;
+    pub const INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
+    pub const INVALID_ADDRESS_COMPONENT: u32 = 0xc000_0207;
+    pub const ADDRESS_ALREADY_EXISTS: u32 = 0xc000_020a;
+    pub const CONNECTION_RESET: u32 = 0xc000_020d;
+    pub const NOT_FOUND: u32 = 0xc000_0225;
+    pub const CONNECTION_REFUSED: u32 = 0xc000_0236;
+    pub const ADDRESS_ALREADY_ASSOCIATED: u32 = 0xc000_0238;
+    pub const ADDRESS_NOT_ASSOCIATED: u32 = 0xc000_0239;
+    pub const CONNECTION_INVALID: u32 = 0xc000_023a;
+    pub const CONNECTION_ACTIVE: u32 = 0xc000_023b;
+    pub const NETWORK_UNREACHABLE: u32 = 0xc000_023c;
     pub const STACK_BUFFER_OVERRUN: u32 = 0xc000_0409;
     pub const FILE_TOO_LARGE: u32 = 0xc000_0904;
 }

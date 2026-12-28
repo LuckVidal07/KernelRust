@@ -1,9 +1,10 @@
 //! Comandos sobre o computador: o que há nele, a disposição do teclado, o registro para
 //! diagnóstico e como desligar.
 
-use crate::arch::{cpu, input, pci, power, serial};
+use crate::arch::{cpu, input, pci, power, serial, timer};
 use crate::disk::{self, Shared};
-use crate::{mm, println, usb};
+use crate::{mm, net, println, usb};
+use abi::net::NetError;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,6 +20,8 @@ const LAYOUTS: [(&str, Layout); 3] =
 pub fn command(name: &str, rest: &str) -> bool {
     match name {
         "hardware" => hardware().iter().for_each(|l| println!("{l}")),
+        "rede" => net::describe().iter().for_each(|l| println!("{l}")),
+        "ping" => ping(rest),
         "teclado" => layout(rest),
         "registro" => match save_log() {
             true => println!("Gravado em {LOG_FILE}"),
@@ -42,6 +45,21 @@ fn write(path: &str, data: &[u8]) -> bool {
     // A pasta pode já existir.
     let _ = Shared.create_dir("/sistema");
     disk::write_file(path, data).and_then(|()| Shared.sync()).is_ok()
+}
+
+fn ping(name: &str) {
+    if name.is_empty() {
+        return println!("uso: ping COMPUTADOR, como em: ping example.com");
+    }
+    let result = net::resolve(name).and_then(|ip| net::ping(ip).map(|t| (ip, t)));
+    match result {
+        Ok((ip, 0)) => println!("{ip} respondeu em menos de {} ms", 1000 / timer::HZ),
+        Ok((ip, ticks)) => println!("{ip} respondeu em cerca de {} ms", ticks * 1000 / timer::HZ),
+        Err(NetError::NoName) => println!("ping: ninguém conhece o nome {name}"),
+        Err(NetError::Unreachable) => println!("ping: sem rede; veja o comando rede"),
+        Err(NetError::TimedOut) => println!("ping: {name} não respondeu"),
+        Err(e) => println!("ping: {e:?}"),
+    }
 }
 
 fn layout(rest: &str) {
