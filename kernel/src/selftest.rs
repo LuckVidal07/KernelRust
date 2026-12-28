@@ -43,6 +43,7 @@ const VULKAN_TESTS: &[Test] = &[
     ("programa Windows desenha com o Vulkan", || run_video("video.exe desenhar") == Some(0)),
     ("programa sem permissão vê um computador sem Vulkan", || run_program("triangulo.exe negado") == Some(0)),
     ("vulkan-1.dll: desenho, contas e esperas", || run_video("triangulo.exe") == Some(0)),
+    ("Vulkan desenha em uma janela, que muda de tamanho", vulkan_window),
     ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
     ("um programa não alcança o vídeo de outro", video_isolation),
     ("programa que trava o próprio Vulkan não trava os outros", video_stuck),
@@ -323,6 +324,17 @@ fn until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+fn press(keys: &[(u16, bool)]) {
+    keys.iter().for_each(|&(code, down)| input::key(code, down));
+}
+const ALT_F4: [(u16, bool); 4] = [(0x38, true), (0x3e, true), (0x3e, false), (0x38, false)];
+
+/// Fecha a janela com Alt+F4 e confere que o programa terminou bem e o console voltou.
+fn close_window(life: &Life) -> bool {
+    press(&ALT_F4);
+    finish(life) == Some(0) && until(|| windows::count() == 0 && !windows::active())
+}
+
 /// Abre a janela de demonstração e a usa como uma pessoa usaria.
 fn window() -> bool {
     const FACE: u32 = 0xf0_f0f0;
@@ -343,11 +355,7 @@ fn window() -> bool {
     windows::point(X + 200, 164, 1);
     windows::point(X + 200, 164, 0);
     let moved = color(X + 130, Y + 50).is_some_and(|c| c != FACE) && color(X + 130, Y + 70) == Some(FACE);
-    // Alt+F4 fecha, e o console volta.
-    for (code, down) in [(0x38, true), (0x3e, true), (0x3e, false), (0x38, false)] {
-        input::key(code, down);
-    }
-    let closed = finish(&life) == Some(0) && until(|| windows::count() == 0 && !windows::active());
+    let closed = close_window(&life);
     if !(shown && drawn && moved && closed) {
         crate::log!("janela: {shown} {drawn} {moved} {closed}");
     }
@@ -472,6 +480,31 @@ fn video_stuck() -> bool {
     ready && others && stopped && all.len() == CLIENTS && Client::open().err() == Some(Error::Limit)
 }
 
+/// O triângulo girando em uma janela, antes e depois de ela ocupar a tela.
+fn vulkan_window() -> bool {
+    const MAXIMIZE: (i32, i32) = (788, 134);
+    // As três cores se misturam por igual no meio; os cantos ficam pretos.
+    let drawn = |middle: (i32, i32), corner: (i32, i32)| {
+        let gray = |c: u32| (0..3).all(|i| (0x50..0x5b).contains(&(c >> (8 * i) & 0xff)));
+        until(|| {
+            windows::pixel(middle.0, middle.1).is_some_and(gray)
+                && windows::pixel(corner.0, corner.1).is_some_and(|c| c & 0xff_ffff == 0)
+        })
+    };
+    let Some(life) = spawn_video("triangulo.exe janela") else { return false };
+    let small = drawn((521, 389), (205, 155));
+    windows::point(MAXIMIZE.0, MAXIMIZE.1, 0);
+    windows::point(MAXIMIZE.0, MAXIMIZE.1, 1);
+    windows::point(MAXIMIZE.0, MAXIMIZE.1, 0);
+    let (w, h) = console::screen_size().map_or((0, 0), |(w, h)| (w as i32, h as i32));
+    let large = drawn((w / 2, (h + 28) / 2), (5, h - 5));
+    let closed = close_window(&life);
+    if !(small && large && closed) {
+        crate::log!("janela com Vulkan: {small} {large} {closed}");
+    }
+    small && large && closed && gpu::usage() == (0, 0)
+}
+
 fn vulkan_leaks() -> bool {
     let free = || {
         let ok = vulkan::check_triangle() == Ok(true)
@@ -554,10 +587,18 @@ fn sandbox() -> bool {
     while Shared.stat(&flag).is_err() && timer::ticks() < limit {
         process::idle();
     }
+    let started = timer::ticks();
+    let passes = |line| {
+        let code = run_program(line);
+        if code != Some(0) {
+            crate::log!("{line}: {code:?} depois de {} tiques", timer::ticks() - started);
+        }
+        code == Some(0)
+    };
     let ok = ready
         && Shared.remove_file(&flag, true).is_ok()
-        && run_program("fuga") == Some(0)
-        && run_program("fuga.exe") == Some(0)
+        && passes("fuga")
+        && passes("fuga.exe")
         // Com o disco inteiro liberado, ele lê o arquivo, mas não chega às permissões nem ao sistema.
         && {
             let mut all = Rules::default();

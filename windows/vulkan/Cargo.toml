@@ -13,6 +13,8 @@ test = false
 doc = false
 
 [dependencies]
+# Só as definições das estruturas e das constantes.
+ash = { version = "0.38", default-features = false }
 apoio = { path = "../apoio" }
 ntabi = { path = "../../crates/ntabi" }
 venus = { path = "../../crates/venus" }

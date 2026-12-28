@@ -50,6 +50,9 @@ pub enum Shape {
 pub enum Elem {
     /// Valor com este tamanho em bytes.
     Word(u8),
+    /// `VkImageLayout`, em que o da apresentação vira outro: as imagens de uma janela são comuns
+    /// para o hospedeiro, que nem sempre conhece janelas.
+    Layout,
     /// Ponteiro para um objeto cujo primeiro campo é o identificador.
     Object,
     /// O próprio identificador.
@@ -128,6 +131,10 @@ pub trait Names {
     fn known(&self, id: u64) -> bool;
 }
 
+/// `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`.
+const PRESENT_SRC: u32 = 1_000_001_002;
+const GENERAL: u32 = 1;
+
 /// Posição do ponteiro para extensões.
 const NEXT: usize = 8;
 /// Limite para listas de extensões, contra uma que aponte para si mesma.
@@ -174,6 +181,7 @@ unsafe fn count(base: *const u8, c: Count) -> usize {
 fn size(e: Elem) -> usize {
     match e {
         Elem::Word(n) => n.into(),
+        Elem::Layout => 4,
         Elem::Object | Elem::Id | Elem::New => 8,
         Elem::Struct(i) | Elem::Partial(i) => STRUCTS[usize::from(i)].size.into(),
         Elem::Blank => 0,
@@ -277,6 +285,10 @@ impl<N: Names> Encoder<'_, N> {
             match e {
                 Elem::Word(8) | Elem::Id => {
                     self.out.u64(get(p, 0));
+                }
+                Elem::Layout => {
+                    let layout: u32 = get(p, 0);
+                    self.out.u32(if layout == PRESENT_SRC { GENERAL } else { layout });
                 }
                 Elem::Word(n) => {
                     self.out.u32(number(p, 0, n) as u32);
@@ -479,7 +491,7 @@ unsafe fn read_one(r: &mut Reader, p: *mut u8, e: Elem) -> Result<(), Malformed>
     unsafe {
         match e {
             Elem::Word(8) => p.cast::<u64>().write_unaligned(r.u64()?),
-            Elem::Word(4) => p.cast::<u32>().write_unaligned(r.u32()?),
+            Elem::Word(4) | Elem::Layout => p.cast::<u32>().write_unaligned(r.u32()?),
             Elem::Word(2) => p.cast::<u16>().write_unaligned(r.u32()? as u16),
             Elem::Word(_) => p.write(r.u32()? as u8),
             // Quem envia já sabe os identificadores.

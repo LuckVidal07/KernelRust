@@ -18,6 +18,7 @@ mod instance;
 mod kernel;
 mod memory;
 mod pipeline;
+mod present;
 mod private;
 mod record;
 mod wait;
@@ -39,6 +40,9 @@ mod result {
     pub const EXTENSION_NOT_PRESENT: i32 = -7;
     pub const INCOMPATIBLE_DRIVER: i32 = -9;
     pub const TOO_MANY_OBJECTS: i32 = -10;
+    pub const FEATURE_NOT_PRESENT: i32 = -8;
+    pub const SURFACE_LOST: i32 = -1_000_000_000;
+    pub const OUT_OF_DATE: i32 = -1_000_001_004;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -50,6 +54,7 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(out: *mut u64) -> i32;
     fn QueryPerformanceFrequency(out: *mut u64) -> i32;
     fn SwitchToThread() -> i32;
+    fn Sleep(ms: u32);
 }
 
 struct ProcessHeap;

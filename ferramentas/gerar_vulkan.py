@@ -87,6 +87,8 @@ def elemento(tipo, sufixo):
         return f"Elem::Partial({numero(tipo)})"
     if sufixo == "_temp":
         return f"Elem::Struct({numero(tipo)})"
+    if tipo == "VkImageLayout":
+        return "Elem::Layout"
     if tipo in LARGURA:
         return f"Elem::Word({LARGURA[tipo]})"
     if tipo.startswith("Vk") and ("vn_decode_uint64_t" in corpo.get("vn_decode_" + tipo, "")):

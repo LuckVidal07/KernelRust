@@ -687,6 +687,7 @@ name = "vulkan"
 version = "0.11.0"
 dependencies = [
  "apoio",
+ "ash",
  "ntabi",
  "venus",
 ]

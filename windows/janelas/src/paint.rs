@@ -433,7 +433,8 @@ constant! {
     PrintWindow(Hwnd, usize, u32) -> i32 = 0;
 }
 
-/// Mostra uma imagem do Vulkan no conteúdo de uma janela, sem passar pela cópia daqui. Usada
+/// Mostra uma imagem do Vulkan no conteúdo de uma janela, sem passar pela cópia daqui. O passo
+/// entre linhas é em pontos, e a imagem tem de cobrir tudo o que ele alcança. Usada
 /// pela `vulkan-1.dll`. Zero se a janela não existe mais ou está escondida.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FusaoPresent(h: Hwnd, w: i32, height: i32, pixels: *const u8, stride: i32) -> i32 {
