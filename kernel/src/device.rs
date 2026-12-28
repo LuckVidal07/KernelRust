@@ -28,12 +28,12 @@ pub fn command(name: &str, rest: &str) -> bool {
             false => println!("registro: não foi possível gravar no disco"),
         },
         "desligar" => {
-            let _ = Shared.sync();
+            disk::close();
             power::off();
             println!("Este computador não aceitou desligar pelo sistema. Já é seguro usar o botão.");
         }
         "reiniciar" => {
-            let _ = Shared.sync();
+            disk::close();
             power::restart()
         }
         _ => return false,

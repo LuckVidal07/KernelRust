@@ -50,8 +50,8 @@ const VULKAN: &[&str] = &[
     "memory-backend=ram",
 ];
 
-/// Nome, processador, MiB de memória, opções do QEMU e do kernel.
-type Config = (&'static str, &'static str, &'static str, &'static [&'static str], &'static str);
+/// Nome, processador, MiB de memória, onde está o disco, opções do QEMU e do kernel.
+type Config = (&'static str, &'static str, &'static str, Bus, &'static [&'static str], &'static str);
 
 fn main() -> Res<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -62,13 +62,20 @@ fn main() -> Res<()> {
         ["rodar"] => run(SCREEN),
         ["rodar", "vulkan"] => run(VULKAN),
         ["testar"] => test(&[
-            ("basica", "qemu64", "128", &["-display", "none"], ""),
-            ("completa", "max", "512", &["-display", "none"], ""),
-            ("6gib", "max", "6144", &["-display", "none"], ""),
-            ("placa", "max", "512", &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"], "exigir-placa"),
-            ("pendrive", "max", "512", &["-display", "none"], ""),
+            ("basica", "qemu64", "128", Bus::Sata, &["-display", "none"], ""),
+            ("completa", "max", "512", Bus::Sata, &["-display", "none"], ""),
+            ("6gib", "max", "6144", Bus::Nvme, &["-display", "none"], ""),
+            (
+                "placa",
+                "max",
+                "512",
+                Bus::Sata,
+                &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"],
+                "exigir-placa",
+            ),
+            ("pendrive", "max", "512", Bus::Usb, &["-display", "none"], ""),
         ]),
-        ["testar", "vulkan"] => test(&[("vulkan", "max", "512", VULKAN, "exigir-placa exigir-vulkan")]),
+        ["testar", "vulkan"] => test(&[("vulkan", "max", "512", Bus::Sata, VULKAN, "exigir-placa exigir-vulkan")]),
         _ => Err("uso: cargo xtask <imagem|rodar [vulkan]|testar [vulkan]>".into()),
     }
 }
@@ -428,7 +435,7 @@ const MODERN: [&str; 16] = [
     "-device",
     "usb-hub,bus=usb.0,port=1",
     "-device",
-    "usb-storage,bus=usb.0,port=1.1,drive=pendrive,bootindex=0",
+    "usb-storage,bus=usb.0,port=1.1,drive=sistema,bootindex=0",
     "-device",
     "usb-kbd,bus=usb.0,port=1.2",
     "-device",
@@ -437,10 +444,18 @@ const MODERN: [&str; 16] = [
     "ide-hd,drive=interno,bus=ide.1",
 ];
 
+/// Onde a máquina virtual tem o disco do sistema.
+#[derive(Clone, Copy, PartialEq)]
+enum Bus {
+    Sata,
+    Nvme,
+    Usb,
+}
+
 /// Rede do próprio QEMU, com uma placa que o kernel conhece.
 const NETWORK: [&str; 4] = ["-netdev", "user,id=rede", "-device", "rtl8139,netdev=rede"];
 
-fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
+fn qemu(disk: &Path, variables: Option<&Path>, bus: Bus) -> Res<Command> {
     let exe = find(
         "QEMU",
         "QEMU",
@@ -466,11 +481,13 @@ fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", firmware.display()))
         .arg("-drive")
-        .arg(if modern {
-            format!("if=none,id=pendrive,format=raw,file={}", disk.display())
-        } else {
-            format!("format=raw,index=1,media=disk,file={}", disk.display())
+        .arg(match bus {
+            Bus::Sata => format!("format=raw,index=1,media=disk,file={}", disk.display()),
+            Bus::Usb | Bus::Nvme => format!("if=none,id=sistema,format=raw,file={}", disk.display()),
         });
+    if let Bus::Nvme = bus {
+        c.args(["-device", "nvme,drive=sistema,serial=fusao,bootindex=0"]);
+    }
     if let Some(v) = variables {
         c.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", v.display()));
     }
@@ -479,7 +496,7 @@ fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
 
 fn run(video: &[&str]) -> Res<()> {
     image()?;
-    qemu(Path::new("dist/fusao.img"), None, false)?
+    qemu(Path::new("dist/fusao.img"), None, Bus::Sata)?
         .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
         .args(video)
         .args(NETWORK)
@@ -492,31 +509,38 @@ fn run(video: &[&str]) -> Res<()> {
 fn test(configs: &[Config]) -> Res<()> {
     let programs = build()?;
     let mut running = vec![];
-    for (name, cpu, mem, video, options) in configs {
+    for (name, cpu, mem, bus, video, options) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
         let log = PathBuf::from(format!("target/teste-{name}.log"));
         write_disk(&disk, &programs, &format!("selftest-exit {options}"))?;
         let before = files::read(&disk)?;
         let vars = PathBuf::from(format!("target/teste-{name}.vars"));
         files::copy(firmware_variables()?, &vars)?;
-        let foreign = PathBuf::from(format!("target/teste-{name}-alheio.img"));
-        let modern = *name == "pendrive";
+        // Um disco SATA e um NVMe que não são do sistema.
+        let foreign = ["sata", "nvme"].map(|k| PathBuf::from(format!("target/teste-{name}-{k}.img")));
+        let modern = *bus == Bus::Usb;
         if modern {
             // Quem inicia por pendrive não pode ter nem um Fusao instalado alterado.
-            write_disk(&foreign, &programs, "")?;
+            write_disk(&foreign[0], &programs, "")?;
+            files::copy(&foreign[0], &foreign[1])?;
         } else {
-            write_foreign(&foreign)?;
+            write_foreign(&foreign[0])?;
+            write_foreign(&foreign[1])?;
         }
-        let foreign_before = files::read(&foreign)?;
-        let mut machine = qemu(&disk, Some(&vars), modern)?;
+        let foreign_before = [files::read(&foreign[0])?, files::read(&foreign[1])?];
+        let mut machine = qemu(&disk, Some(&vars), *bus)?;
+        machine
+            .arg("-drive")
+            .arg(format!("if=none,id=alheio,format=raw,file={}", foreign[1].display()))
+            .args(["-device", "nvme,drive=alheio,serial=alheio"]);
         if modern {
             machine
                 .arg("-drive")
-                .arg(format!("if=none,id=interno,format=raw,file={}", foreign.display()))
+                .arg(format!("if=none,id=interno,format=raw,file={}", foreign[0].display()))
                 .args(MODERN)
                 .args(NETWORK);
         } else {
-            machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()));
+            machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
         }
         let child = machine
             .args(["-cpu", cpu, "-m", mem, "-no-reboot"])
@@ -544,7 +568,7 @@ fn test(configs: &[Config]) -> Res<()> {
         };
         let result = if code == Some(EXIT_OK) {
             check_disk(&disk, &before).and_then(|()| {
-                if files::read(&foreign)? == foreign_before {
+                if [files::read(&foreign[0])?, files::read(&foreign[1])?] == foreign_before {
                     Ok(())
                 } else {
                     Err("o kernel escreveu em um disco alheio".into())

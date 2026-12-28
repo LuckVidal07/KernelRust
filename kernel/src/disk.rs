@@ -5,7 +5,7 @@
 
 use crate::arch::timer;
 use crate::sync::{Mutex, wait};
-use crate::{ahci, println, process, usb};
+use crate::{ahci, nvme, println, process, usb};
 use abi::LaunchError;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -30,6 +30,7 @@ pub fn init(info: &BootInfo) -> Option<String> {
     let mut found = Vec::new();
     if !info.boot_usb {
         found.extend(ahci::disks().into_iter().filter_map(|d| system_disk(d.model.clone(), Box::new(d), info)));
+        found.extend(nvme::disks().into_iter().filter_map(|d| system_disk(d.model.clone(), Box::new(d), info)));
         return mount(found);
     }
     // O pendrive pode levar alguns segundos para voltar depois que o controlador reinicia.
@@ -73,6 +74,15 @@ fn mount(mut found: Vec<Found>) -> Option<String> {
             None
         }
     }
+}
+
+/// Grava o que falta e larga o disco, antes de desligar a máquina. Depois disso, não há volume.
+pub fn close() {
+    let mut v = VOLUME.lock();
+    if let Some(v) = v.as_mut() {
+        let _ = v.sync();
+    }
+    *v = None;
 }
 
 /// Acesso ao volume, com uma operação de cada vez. Os programas do disco de boot aparecem
