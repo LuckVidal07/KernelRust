@@ -74,6 +74,7 @@ fn main() -> Res<()> {
             ("completa", "max", "512", &["-display", "none"], ""),
             ("6gib", "max", "6144", &["-display", "none"], ""),
             ("placa", "max", "512", &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"], "exigir-placa"),
+            ("pendrive", "max", "512", &["-display", "none"], ""),
         ]),
         ["testar", "vulkan"] => test(&[("vulkan", "max", "512", VULKAN, "exigir-placa exigir-vulkan")]),
         _ => Err("uso: cargo xtask <imagem|rodar [vulkan]|testar [vulkan]>".into()),
@@ -423,7 +424,28 @@ fn firmware_variables() -> Res<PathBuf> {
     )
 }
 
-fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
+/// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
+/// teclado atrás de um hub, com 16 núcleos presentes.
+const MODERN: [&str; 16] = [
+    "-smp",
+    "16",
+    "-machine",
+    "i8042=off,pit=off,pic=off,hpet=off",
+    "-device",
+    "qemu-xhci,id=usb",
+    "-device",
+    "usb-hub,bus=usb.0,port=1",
+    "-device",
+    "usb-storage,bus=usb.0,port=1.1,drive=pendrive,bootindex=0",
+    "-device",
+    "usb-kbd,bus=usb.0,port=1.2",
+    "-device",
+    "usb-mouse,bus=usb.0,port=2",
+    "-device",
+    "ide-hd,drive=interno,bus=ide.1",
+];
+
+fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
     let exe = find(
         "QEMU",
         "QEMU",
@@ -449,7 +471,11 @@ fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", firmware.display()))
         .arg("-drive")
-        .arg(format!("format=raw,index=1,media=disk,file={}", disk.display()));
+        .arg(if modern {
+            format!("if=none,id=pendrive,format=raw,file={}", disk.display())
+        } else {
+            format!("format=raw,index=1,media=disk,file={}", disk.display())
+        });
     if let Some(v) = variables {
         c.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", v.display()));
     }
@@ -458,7 +484,7 @@ fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
 
 fn run(video: &[&str]) -> Res<()> {
     image()?;
-    qemu(Path::new("dist/fusao.img"), None)?
+    qemu(Path::new("dist/fusao.img"), None, false)?
         .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
         .args(video)
         .status()?;
@@ -478,11 +504,21 @@ fn test(configs: &[Config]) -> Res<()> {
         let vars = PathBuf::from(format!("target/teste-{name}.vars"));
         files::copy(firmware_variables()?, &vars)?;
         let foreign = PathBuf::from(format!("target/teste-{name}-alheio.img"));
-        write_foreign(&foreign)?;
+        let modern = *name == "pendrive";
+        if modern {
+            // Quem inicia por pendrive não pode ter nem um Fusao instalado alterado.
+            write_disk(&foreign, &programs, "")?;
+        } else {
+            write_foreign(&foreign)?;
+        }
         let foreign_before = files::read(&foreign)?;
-        let child = qemu(&disk, Some(&vars))?
-            .arg("-drive")
-            .arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()))
+        let mut machine = qemu(&disk, Some(&vars), modern)?;
+        if modern {
+            machine.arg("-drive").arg(format!("if=none,id=interno,format=raw,file={}", foreign.display())).args(MODERN);
+        } else {
+            machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()));
+        }
+        let child = machine
             .args(["-cpu", cpu, "-m", mem, "-no-reboot"])
             .args(*video)
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])

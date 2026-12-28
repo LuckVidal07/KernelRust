@@ -1,10 +1,11 @@
 //! Tudo que é específico de x86_64 e do PC.
 
+mod apic;
 pub mod cpu;
 mod gdt;
 pub mod input;
 pub mod pci;
-mod pic;
+pub mod power;
 pub mod serial;
 pub mod timer;
 pub mod trap;
@@ -13,13 +14,17 @@ pub fn init_cpu() {
     gdt::init();
     trap::init();
     cpu::enable_protections();
+    cpu::set_memory_types();
 }
 
-pub fn start_interrupts() {
-    pic::init();
-    timer::init();
+/// Devolve o relógio usado para acertar o do sistema.
+pub fn start_interrupts(rsdp: u64) -> &'static str {
+    power::init(rsdp);
+    apic::init();
+    let reference = timer::init();
     input::init();
     cpu::enable_interrupts();
+    reference
 }
 
 /// Encerra o QEMU pelo dispositivo `isa-debug-exit`, usado só nos testes.

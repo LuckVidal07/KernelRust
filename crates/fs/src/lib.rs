@@ -55,6 +55,21 @@ pub trait Device {
     fn flush(&mut self) -> Result<(), FsError>;
 }
 
+impl<D: Device + ?Sized> Device for alloc::boxed::Box<D> {
+    fn sectors(&self) -> u64 {
+        (**self).sectors()
+    }
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        (**self).read(sector, buf)
+    }
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), FsError> {
+        (**self).write(sector, data)
+    }
+    fn flush(&mut self) -> Result<(), FsError> {
+        (**self).flush()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId(pub u32);
 

@@ -7,6 +7,7 @@ extern crate alloc;
 mod ahci;
 mod arch;
 mod console;
+mod device;
 mod disk;
 mod gpu;
 mod mm;
@@ -17,6 +18,7 @@ mod selftest;
 mod shell;
 mod sync;
 mod tty;
+mod usb;
 mod virtio;
 mod vulkan;
 
@@ -46,23 +48,30 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
         0 => println!("Vídeo      indisponível, usando só a porta serial"),
         _ => println!("Vídeo      {}x{} (firmware UEFI)", info.framebuffer.width, info.framebuffer.height),
     }
-    println!("ACPI       {}", if info.rsdp != 0 { "tabela encontrada" } else { "ausente" });
 
     process::init(info);
     println!("Programas  {} no disco", process::commands().count());
 
-    arch::start_interrupts();
-    println!("Relógio    {} Hz, interrupções ligadas", arch::timer::HZ);
-    match (disk::init(), fs::Files::space(&mut disk::Shared)) {
+    let reference = arch::start_interrupts(info.rsdp);
+    println!("Relógio    {} Hz, acertado por: {reference}", arch::timer::HZ);
+    usb::init();
+    for name in usb::describe() {
+        println!("USB        {name}");
+    }
+    match (disk::init(info), fs::Files::space(&mut disk::Shared)) {
         (Some(model), Ok((total, free))) => {
             println!("Disco      {model}: {} MiB livres de {} MiB", free >> 20, total >> 20)
         }
-        _ => println!("Disco      nenhum com partição do Fusao; arquivos indisponíveis"),
+        _ => println!("Disco      partição de dados não encontrada; arquivos indisponíveis"),
     }
     if let Some((w, h)) = gpu::init() {
         let vulkan = if gpu::has_vulkan() { "com Vulkan" } else { "sem Vulkan" };
         println!("Placa      virtio-gpu, {w}x{h}, {vulkan}");
     }
+    device::load_layout();
+    // Antes dos testes, para restar alguma pista se um deles parar a máquina.
+    device::log_hardware();
+    device::save_log();
     println!();
 
     let option = |name| info.cmdline().split_whitespace().any(|w| w == name);
@@ -77,6 +86,7 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
             && fs::Files::sync(&mut disk::Shared).is_ok();
         arch::qemu_exit(ok);
     }
+    device::save_log();
     println!();
     shell::run()
 }

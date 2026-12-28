@@ -1,8 +1,8 @@
 //! Exceções e interrupções.
 
 use super::gdt::{self, TablePointer};
-use super::{cpu, input, pic, timer};
-use crate::{println, process};
+use super::{apic, cpu, input, timer};
+use crate::{println, process, usb};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -323,20 +323,21 @@ extern "sysv64" fn handle(f: &mut Frame) {
         },
         0..32 => fatal(f),
         v @ 32..48 => {
-            let irq = (v - 32) as u8;
-            if pic::is_spurious(irq) {
-                return;
-            }
+            let irq = v as u8 - apic::FIRST;
             match irq {
                 0 => {
                     timer::tick();
+                    // Também aqui, para o caso de as interrupções deles não chegarem.
+                    input::poll_ps2();
+                    input::poll_serial();
+                    usb::poll();
                     crate::gpu::refresh();
                 }
-                1 => input::keyboard_irq(),
-                4 => input::serial_irq(),
+                1 | 12 => input::poll_ps2(),
+                4 => input::poll_serial(),
                 _ => {}
             }
-            pic::acknowledge(irq);
+            apic::end();
             if f.user_mode() {
                 if irq == 0 {
                     process::yield_now();
@@ -344,8 +345,13 @@ extern "sysv64" fn handle(f: &mut Frame) {
                 process::settle(f);
             }
         }
-        // Vetor espúrio do APIC local (0xff): não pede confirmação.
-        _ => {}
+        // De ninguém: algo que o firmware deixou ligado. Sem confirmação, o APIC deixaria
+        // de entregar o relógio. O vetor espúrio é a exceção.
+        v => {
+            if v != u64::from(apic::SPURIOUS_VECTOR) {
+                apic::end();
+            }
+        }
     }
 }
 
