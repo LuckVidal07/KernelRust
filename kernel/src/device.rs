@@ -3,7 +3,7 @@
 
 use crate::arch::{cores, cpu, input, pci, power, serial, timer};
 use crate::disk::{self, Shared};
-use crate::{mm, net, println, usb};
+use crate::{mm, net, println, sound, usb};
 use abi::net::NetError;
 use alloc::format;
 use alloc::string::String;
@@ -12,6 +12,7 @@ use base::keyboard::Layout;
 use fs::Files;
 
 const LAYOUT_FILE: &str = "/sistema/teclado.txt";
+const VOLUME_FILE: &str = "/sistema/volume.txt";
 const LOG_FILE: &str = "/sistema/registro.txt";
 const LAYOUTS: [(&str, Layout); 3] =
     [("internacional", Layout::International), ("americano", Layout::American), ("abnt2", Layout::Abnt2)];
@@ -23,6 +24,7 @@ pub fn command(name: &str, rest: &str) -> bool {
         "rede" => net::describe().iter().for_each(|l| println!("{l}")),
         "ping" => ping(rest),
         "teclado" => layout(rest),
+        "volume" => volume(rest),
         "registro" => match save_log() {
             true => println!("Gravado em {LOG_FILE}"),
             false => println!("registro: não foi possível gravar no disco"),
@@ -45,6 +47,24 @@ fn write(path: &str, data: &[u8]) -> bool {
     // A pasta pode já existir.
     let _ = Shared.create_dir("/sistema");
     disk::write_file(path, data).and_then(|()| Shared.sync()).is_ok()
+}
+
+fn volume(what: &str) {
+    if !sound::present() {
+        return println!("volume: não há placa de som com saída analógica neste computador");
+    }
+    let (now, muted) = sound::volume();
+    match (what, what.parse()) {
+        ("", _) => {}
+        ("mudo", _) => sound::set_volume(now, !muted),
+        (_, Ok(v @ 0..=100)) => sound::set_volume(v, false),
+        _ => return println!("uso: volume 50, ou volume mudo"),
+    }
+    let (now, muted) = sound::volume();
+    println!("Volume {now} de 100{}", if muted { ", mudo" } else { "" });
+    if !what.is_empty() && !save_volume() {
+        println!("volume: vale só até desligar, porque não foi possível gravar a escolha");
+    }
 }
 
 fn ping(name: &str) {
@@ -83,6 +103,21 @@ pub fn load_layout() {
     let saved = disk::read_file(&mut Shared, LAYOUT_FILE, 64).unwrap_or_default();
     let chosen = LAYOUTS.iter().find(|l| l.0.as_bytes() == saved.trim_ascii());
     input::set_layout(chosen.map_or(Layout::International, |l| l.1));
+}
+
+/// O volume que ficou da última vez.
+pub fn load_volume() {
+    let saved = disk::read_file(&mut Shared, VOLUME_FILE, 64).unwrap_or_default();
+    let text = core::str::from_utf8(&saved).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    if let Some(volume) = words.next().and_then(|w| w.parse().ok()) {
+        sound::set_volume(volume, words.next() == Some("mudo"));
+    }
+}
+
+pub fn save_volume() -> bool {
+    let (volume, muted) = sound::volume();
+    write(VOLUME_FILE, format!("{volume}{}\n", if muted { " mudo" } else { "" }).as_bytes())
 }
 
 /// Grava o que já foi mostrado desde o início, para ser lido em outro computador.

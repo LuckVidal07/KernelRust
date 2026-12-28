@@ -27,7 +27,8 @@ DirectX 12 para Vulkan continua existindo.
 | 4 | **Pronta.** Janelas, mouse, `user32`, `gdi32` e `VK_KHR_swapchain` | `cargo xtask testar`: `janela.exe`, com cliques e teclas; `cargo xtask testar vulkan`: `triangulo.exe janela` |
 | 5 | **Pronta.** O que os programas comuns pedem: fontes, menus, listas, ícones, abrir e salvar arquivo, `comctl32` | `cargo xtask testar`: `controles.exe` |
 | 6 | **Começou.** `d3d12.dll` e `dxgi.dll` do Wine sobre a nossa `vulkan-1.dll`. Desenha fora da tela e em janela; falta exercitar o resto da interface | `cargo xtask testar vulkan`: `directx.exe` e `directx.exe janela` |
-| 7 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
+| 7 | **Pronta.** Área de trabalho: barra de tarefas, menu, gerenciador de arquivos e perguntas de permissão | `cargo xtask testar`: o teste usa a barra, o menu e o gerenciador pelo teclado e pelo mouse |
+| 8 | **Em parte.** Jogos: o som está pronto; falta controle e o que cada um pedir | um jogo gratuito simples de cada vez |
 | 8 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
 Programas Linux que usam Vulkan carregam bibliotecas dinâmicas, que o Fusao ainda não
@@ -63,7 +64,7 @@ funcione no Fusao ainda precisa ser provado.
 | [Registro do Vulkan](https://github.com/KhronosGroup/Vulkan-Docs) (Khronos) | Apache 2.0 ou MIT | nomes alternativos das funções, na `vulkan-1.dll` |
 | [ash](https://github.com/ash-rs/ash) | MIT ou Apache 2.0 | no programa de teste `triangulo.exe` e, só as definições de estruturas, na `vulkan-1.dll` |
 | [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL 2.1 | não usado; candidato a substituir as DLLs do Wine nos jogos, como arquivo separado |
-| [Wine](https://www.winehq.org) e vkd3d | LGPL 2.1 ou posterior | DirectX 12, `dxgi` e controles, em DLLs separadas e sem alteração; ver [terceiros.md](terceiros.md) |
+| [Wine](https://www.winehq.org) e vkd3d | LGPL 2.1 ou posterior | DirectX 12, `dxgi` e controles, em DLLs separadas; duas são compiladas à parte; ver [terceiros.md](terceiros.md) |
 | [DXVK](https://github.com/doitsujin/dxvk) | zlib | não usado; candidato para o DirectX 8 a 11 |
 
 Nada da Microsoft é usado nem distribuído. Parte dos jogos traz DLLs da própria Microsoft
@@ -99,7 +100,7 @@ enviar comandos, mapear memória da placa e devolvê-la. A `vulkan-1.dll` é con
 - **Lugar próprio na fila:** um contexto que trava não para a tela nem os outros programas. O
   envio que não termina em 20 segundos inutiliza o contexto, e encerrar o programa interrompe
   a espera.
-- **Limites:** 4 programas ao mesmo tempo; para cada um, 128 áreas, metade da janela de
+- **Limites:** 4 programas ao mesmo tempo; para cada um, 1024 áreas, metade da janela de
   memória da placa (que é de até 1 GiB) e 64 KiB por envio.
 
 O kernel não interpreta os comandos do Vulkan: confere tamanhos e destino, e a proteção
@@ -143,7 +144,7 @@ O que falta ou limita:
   hospedeiro, e as seguintes devolvem `VK_ERROR_DEVICE_LOST`.
 - Esperar pela placa ocupa o processador, porque o programa pergunta sem parar se ela terminou.
 - A memória que a placa e o programa enxergam ao mesmo tempo é pouca: metade da janela da
-  máquina virtual, ou 128 MiB com as opções do `cargo xtask`. Jogos vão exigir mais.
+  máquina virtual, ou 512 MiB com as opções do `cargo xtask`. Jogos grandes vão exigir mais.
 
 Além do `triangulo.exe`, a [wgpu](https://github.com/gfx-rs/wgpu) 31.0.1, biblioteca gráfica usada
 pelo Firefox, funcionou sem alteração. Um programa pequeno feito com ela desenhou 100 quadros com
@@ -179,7 +180,8 @@ caixas de mensagem.
 
 O que falta ou limita:
 
-- Não há OpenGL nem Direct3D. O SDL e outros desenham então pelo processador.
+- Não há OpenGL. A `opengl32.dll` existe, porque os programas contam com ela, mas nunca cria um
+  contexto.
 - O ponteiro desenhado pelo programa vira a seta comum; o invisível fica invisível.
 - Prender o ponteiro na janela (`ClipCursor`) é aceito, sem efeito.
 - Um monitor, na resolução em que o computador iniciou. Não há janelas transparentes nem com
@@ -211,7 +213,7 @@ O que falta ou limita:
 
 - Não há objetos COM. As janelas de abrir arquivo novas (`IFileOpenDialog`), arrastar e soltar e
   boa parte dos programas grandes dependem deles.
-- Não há temas (`uxtheme`), texto rico (`riched20`), impressoras, GDI+ nem DirectWrite.
+- Não há temas: a `uxtheme` responde que estão desligados. Também não há texto rico (`riched20`), impressoras, GDI+ nem DirectWrite.
 - Fontes trazidas pelos programas são ignoradas, e só há letras latinas, gregas e cirílicas.
 
 ## Como a etapa 6 funciona
@@ -221,18 +223,31 @@ O plano era o vkd3d-proton. As DLLs do Wine vieram antes porque já estavam no p
 Vulkan. O vkd3d-proton é o que o Proton usa nos jogos e continua sendo a troca provável quando os
 jogos chegarem: as duas opções são arquivos comuns do disco.
 
-- `d3d12.dll`, `dxgi.dll` e `wined3d.dll` ficam em `C:\Windows\System32`, sem alteração. Procuram
-  a `vulkan-1.dll`, que é a nossa, e o registro diz ao Wine que use o Vulkan (`base.rs`).
+- `d3d12.dll`, `dxgi.dll` e `wined3d.dll` ficam em `C:\Windows\System32`. As duas últimas são
+  compiladas com o vkd3d 2.1, porque o do Wine 10 recusa os sombreadores dos jogos atuais
+  ([terceiros](../terceiros/LEIAME.md)). Procuram a `vulkan-1.dll`, que é a nossa, e o registro diz ao Wine que use o Vulkan (`base.rs`).
 - As `D3DKMT*` da `gdi32` (`windows/janelas/src/adapter.rs`) só dizem que existe uma placa.
 - A permissão é a mesma do Vulkan: sem ela, o DirectX responde que não há placa.
 - `directx.exe` desenha um triângulo, confere as cores e o mostra em uma janela. Os sombreadores
   dele, em `windows/programas/sombreadores`, foram compilados no próprio Fusao pela
   `d3dcompiler_47.dll` do Wine.
 
+Programas de terceiros testados à mão em DirectX 12, na máquina virtual sem placa de vídeo:
+
+- O jogo da cobrinha que vem de exemplo no motor [ggez](https://ggez.rs) 0.10, jogado com as setas.
+  O motor, a [wgpu](https://github.com/gfx-rs/wgpu) 29 e o compilador de sombreadores DXC 1.10 não
+  foram alterados. No jogo, uma linha escolhe o DirectX 12.
+- O jogo de asteroides do mesmo motor, com os efeitos sonoros. Os dois foram compilados sem apoio a
+  controles: com ele, o motor pede a `Windows.Gaming.Input`, que ainda não existe, e não abre.
+- Um programa pequeno com a `SDL3.dll` 3.4.8 oficial do conda-forge, pelo desenhista `direct3d12`,
+  com texturas, transparência e texto: 50 quadros por segundo.
+
 O que falta ou limita:
 
-- Só o básico foi exercitado: um triângulo, uma cópia e uma janela. Nenhum jogo foi testado.
-- Sombreadores no formato novo (DXIL), que jogos recentes usam, não foram testados.
+- Nenhum jogo comercial foi testado. Os sombreadores vão até o modelo 6.0; os jogos que exigem
+  o 6.6, malhas (*mesh shaders*) ou traçado de raios não abrem.
+- O `d3dcompiler_47.dll` do Wine não compila tudo que o da Microsoft compila. Jogos prontos quase
+  sempre trazem os sombreadores já compilados.
 - O DirectX 11 e os anteriores não vão no disco.
 - Fora da máquina virtual não há driver de Vulkan, e por isso o DirectX 12 também não abre.
 

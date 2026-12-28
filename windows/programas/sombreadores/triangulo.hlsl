@@ -1,5 +1,6 @@
 // Os arquivos .dxbc saem deste texto, pela D3DCompile da d3dcompiler_47.dll do Wine 10,
-// com as entradas `vs` (vs_5_0) e `ps` (ps_5_0).
+// com as entradas `vs` (vs_5_0) e `ps` (ps_5_0). Os .dxil, o formato dos jogos atuais, saem do
+// DXC 1.10: dxc -T vs_6_0 -E vs -Qstrip_debug -Qstrip_reflect -Fo triangulo.vs.dxil (e `ps`).
 struct V {
     float4 p : SV_Position;
     float3 c : COLOR;

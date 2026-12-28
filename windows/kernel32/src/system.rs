@@ -44,11 +44,17 @@ constant! {
     FindVolumeClose(u64) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstChangeNotificationW(usize, i32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     WriteConsoleInputW(u64, usize, u32, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateHardLinkA(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateSymbolicLinkA(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     CreateHardLinkW(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     CreateSymbolicLinkW(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     ReadDirectoryChangesW(u64, usize, u32, i32, u32, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     GetLogicalProcessorInformationEx(u32, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     K32GetProcessMemoryInfo(u64, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
+    CreateToolhelp32Snapshot(u32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
+    Module32FirstW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    Module32NextW(u64, usize) -> i32 = fail(error::INVALID_HANDLE);
+    AttachConsole(u32) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstVolumeW(usize, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     // Os arquivos só têm o conteúdo principal.
     FindFirstStreamW(usize, u32, usize, u32) -> u64 = { fail(38); u64::MAX };

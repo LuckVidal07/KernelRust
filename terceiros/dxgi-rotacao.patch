@@ -1,0 +1,54 @@
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -751,16 +751,21 @@
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_SetRotation(IDXGISwapChain4 *iface, DXGI_MODE_ROTATION rotation)
+ {
+-    FIXME("iface %p, rotation %#x stub!\n", iface, rotation);
++    /* Fusao: the screen is never rotated. */
++    TRACE("iface %p, rotation %#x.\n", iface, rotation);
+ 
+-    return E_NOTIMPL;
++    return rotation == DXGI_MODE_ROTATION_IDENTITY ? S_OK : DXGI_ERROR_INVALID_CALL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetRotation(IDXGISwapChain4 *iface, DXGI_MODE_ROTATION *rotation)
+ {
+-    FIXME("iface %p, rotation %p stub!\n", iface, rotation);
++    /* Fusao: the screen is never rotated. */
++    TRACE("iface %p, rotation %p.\n", iface, rotation);
+ 
+-    return E_NOTIMPL;
++    if (!rotation)
++        return E_INVALIDARG;
++    *rotation = DXGI_MODE_ROTATION_IDENTITY;
++    return S_OK;
+ }
+ 
+ /* IDXGISwapChain2 methods */
+@@ -2840,16 +2845,21 @@
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_SetRotation(IDXGISwapChain4 *iface, DXGI_MODE_ROTATION rotation)
+ {
+-    FIXME("iface %p, rotation %#x stub!\n", iface, rotation);
++    /* Fusao: the screen is never rotated. */
++    TRACE("iface %p, rotation %#x.\n", iface, rotation);
+ 
+-    return E_NOTIMPL;
++    return rotation == DXGI_MODE_ROTATION_IDENTITY ? S_OK : DXGI_ERROR_INVALID_CALL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_swapchain_GetRotation(IDXGISwapChain4 *iface, DXGI_MODE_ROTATION *rotation)
+ {
+-    FIXME("iface %p, rotation %p stub!\n", iface, rotation);
++    /* Fusao: the screen is never rotated. */
++    TRACE("iface %p, rotation %p.\n", iface, rotation);
+ 
+-    return E_NOTIMPL;
++    if (!rotation)
++        return E_INVALIDARG;
++    *rotation = DXGI_MODE_ROTATION_IDENTITY;
++    return S_OK;
+ }
+ 
+ /* IDXGISwapChain2 methods */

@@ -257,7 +257,7 @@ fn limites() -> Res<bool> {
             Err(e) => break e,
         }
     };
-    ok &= exigir(fim == Erro::Kernel(status::QUOTA_EXCEEDED) && quantas == 128, "limite de áreas");
+    ok &= exigir(fim == Erro::Kernel(status::QUOTA_EXCEEDED) && quantas == 1024, "limite de áreas");
     Ok(ok)
 }
 

@@ -335,3 +335,164 @@ fn passive_windows_never_take_the_keyboard() {
     assert_eq!(d.focus, Some(main));
     assert!(d.window(menu).is_some());
 }
+
+fn with_bar() -> Desktop {
+    let mut d = Desktop::new(1280, 800);
+    d.start_bar();
+    d
+}
+fn entries() -> Vec<Entry> {
+    let e = |title: &str, heading| Entry { title: title.into(), heading };
+    vec![
+        e("Programas", true),
+        e("Calculadora", false),
+        e("Relógio", false),
+        e("Computador", true),
+        e("Desligar", false),
+    ]
+}
+fn tap(d: &mut Desktop, code: u16, ch: Option<char>) {
+    d.key(code, true, ch);
+    d.key(code, false, None);
+}
+const WIN: u16 = 0xe05b;
+const DOWN: u16 = 0xe050;
+const ENTER: u16 = 0x1c;
+
+#[test]
+fn bar_lists_windows_and_leaves_room() {
+    let mut d = with_bar();
+    let a = window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    let b = window(&mut d, OTHER, Rect::new(200, 150, 200, 100));
+    d.focus = Some(a);
+    d.change(1, a, Change::Show(Show::Maximized, true)).unwrap();
+    assert_eq!(area(&d, a).bottom() + BORDER, 800 - BAR);
+    let at = |d: &Desktop, id| d.slots().iter().find(|s| s.0 == Spot::Window(id)).unwrap().1;
+    // O botão da que está em uso a minimiza; o de outra a traz para a frente.
+    let (ra, rb) = (at(&d, a), at(&d, b));
+    click(&mut d, rb.x + 5, rb.y + 5);
+    assert_eq!(d.focus, Some(b));
+    click(&mut d, rb.x + 5, rb.y + 5);
+    assert_eq!((d.window(b).unwrap().show, d.focus), (Show::Minimized, None));
+    click(&mut d, ra.x + 5, ra.y + 5);
+    assert_eq!(d.focus, Some(a));
+    // Nada do que acontece na barra chega aos programas.
+    assert!(events(&mut d, 10).iter().chain(&events(&mut d, 20)).all(|e| !matches!(e, Event::Mouse { .. })));
+    let console = d.slots()[1].1;
+    click(&mut d, console.x + 5, console.y + 5);
+    assert!(d.windows.iter().all(|w| w.show == Show::Minimized) && d.focus.is_none());
+}
+
+#[test]
+fn full_screen_window_hides_the_bar() {
+    let mut d = with_bar();
+    let o = Options { area: d.screen, show: Show::Normal, activate: true, ..Options::default() };
+    let game = d.create(ME, o).unwrap();
+    go(&mut d, 40, 790, 0);
+    assert_eq!(d.hover, Some((game, Part::Client)));
+    let mut screen = vec![0; 1280 * 800];
+    paint(&mut d, game, 0x12_3456);
+    d.compose(&mut screen, |_| {});
+    assert_eq!(screen[799 * 1280], 0x12_3456);
+    // Sem o teclado, ela não esconde mais a barra.
+    d.set_focus(None);
+    go(&mut d, 41, 790, 0);
+    assert_eq!(d.hover, Some((0, Part::System(Spot::Start))));
+}
+
+#[test]
+fn menu_filters_and_answers_to_the_keyboard() {
+    let mut d = with_bar();
+    let w = window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    tap(&mut d, WIN, None);
+    assert_eq!(d.take_requests(), [Request::Menu]);
+    d.open_menu(entries());
+    tap(&mut d, DOWN, None);
+    tap(&mut d, DOWN, None); // pula o título do grupo
+    tap(&mut d, ENTER, Some('\n'));
+    assert_eq!((d.take_requests(), d.menu_open()), (vec![Request::Choose(4)], false));
+    // Sem acento e em qualquer posição.
+    d.open_menu(entries());
+    tap(&mut d, 0x26, Some('L'));
+    tap(&mut d, 0x18, Some('o'));
+    tap(&mut d, ENTER, Some('\n'));
+    assert_eq!(d.take_requests(), [Request::Choose(2)]);
+    // O que não é item é uma linha a executar.
+    d.open_menu(entries());
+    "ola.exe x".chars().for_each(|c| tap(&mut d, 0, Some(c)));
+    tap(&mut d, ENTER, Some('\n'));
+    assert_eq!(d.take_requests(), [Request::Run("ola.exe x".into())]);
+    // Nada disso foi visto pela janela, que continua com o teclado.
+    assert_eq!((events(&mut d, 10).len(), d.focus), (0, Some(w)));
+    // Win com outra tecla não abre o menu.
+    d.key(WIN, true, None);
+    tap(&mut d, 0x20, Some('d'));
+    d.key(WIN, false, None);
+    assert!(d.take_requests().is_empty() && d.focus.is_none());
+}
+
+#[test]
+fn notice_waits_before_taking_clicks() {
+    let mut d = with_bar();
+    d.open_notice("Um programa quer algo", Some("Permitir".into()), "Agora não".into());
+    let area = d.notice_area().unwrap();
+    let yes = d.choices(&area).find(|c| c.0).unwrap().1;
+    click(&mut d, yes.x + 5, yes.y + 5);
+    assert!(d.notice_open() && d.take_requests().is_empty());
+    d.ready_notice();
+    click(&mut d, yes.x + 5, yes.y + 5);
+    assert_eq!((d.take_requests(), d.notice_open()), (vec![Request::Answer(true)], false));
+}
+
+#[test]
+fn only_a_program_just_opened_takes_the_keyboard() {
+    let mut d = with_bar();
+    let a = window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    window(&mut d, OTHER, Rect::new(200, 150, 200, 100));
+    assert_eq!(d.focus, Some(a));
+    d.expect(OTHER.process);
+    let b = window(&mut d, OTHER, Rect::new(200, 150, 200, 100));
+    assert_eq!(d.focus, Some(b));
+    // Quem voltou a digitar não perde o teclado.
+    d.expect(ME.process);
+    tap(&mut d, 0x1e, Some('a'));
+    window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    assert_eq!(d.focus, Some(b));
+}
+
+#[test]
+fn long_text_breaks_into_lines() {
+    let lines = bar::wrap("um caminho /muito/comprido/mesmo\nfim", 12);
+    assert_eq!(lines, ["um caminho", "/muito/compr", "ido/mesmo", "fim"]);
+}
+
+#[test]
+fn volume_is_changed_from_the_bar() {
+    let mut d = with_bar();
+    assert!(d.slots().iter().all(|s| s.0 != Spot::Volume), "sem som, a régua não aparece");
+    d.set_sound(Some((50, false)));
+    let place = |d: &Desktop, spot| d.slots().into_iter().find(|s| s.0 == spot).unwrap().1;
+    let (speaker, ruler) = (place(&d, Spot::Speaker), place(&d, Spot::Volume));
+    assert!(ruler.right() <= 1280 - 156 && speaker.right() <= ruler.x);
+    // Arrasta a régua até depois do fim: não passa de 100, e nada clicado no caminho.
+    go(&mut d, ruler.x, ruler.y + 10, 0);
+    go(&mut d, ruler.x, ruler.y + 10, LEFT);
+    go(&mut d, ruler.right() + 90, ruler.y - 200, LEFT);
+    go(&mut d, ruler.right() + 90, ruler.y - 200, 0);
+    assert_eq!(d.take_requests(), [Request::Volume(0, false), Request::Volume(100, false)]);
+    go(&mut d, ruler.x, ruler.y - 200, 0);
+    assert!(d.take_requests().is_empty(), "solta, não segue mais o ponteiro");
+    click(&mut d, speaker.x + 5, speaker.y + 5);
+    assert_eq!(d.take_requests(), [Request::Volume(100, true)]);
+    d.mouse(0, 0, -1, 0);
+    d.mouse(0, 0, 1, 0);
+    assert_eq!(d.take_requests(), [Request::Volume(95, true), Request::Volume(100, false)]);
+    // As teclas de volume valem com qualquer janela em uso, que não as vê.
+    window(&mut d, ME, Rect::new(100, 100, 200, 100));
+    events(&mut d, ME.thread);
+    for code in [0xe020, 0xe02e, 0xe030] {
+        tap(&mut d, code, None);
+    }
+    assert_eq!(d.take_requests(), [Request::Volume(100, true), Request::Volume(95, true), Request::Volume(100, false)]);
+    assert!(events(&mut d, ME.thread).is_empty());
+}
