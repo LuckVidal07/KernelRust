@@ -1,6 +1,6 @@
 //! Bibliotecas dos programas Linux dinâmicos, a glibc e as mais usadas, o interpretador de
-//! roteiros que muitos chamam por `/bin/sh`, as fontes e, do Wine, a biblioteca de controles que
-//! muitos programas de Windows usam. São tirados sem alteração dos pacotes do
+//! roteiros que muitos chamam por `/bin/sh`, as fontes e, do Wine, as bibliotecas de controles
+//! e de DirectX 12. São tirados sem alteração dos pacotes do
 //! Ubuntu 26.04. Não ficam no repositório: são baixados uma vez, conferidos e guardados em
 //! `target`. O disco leva a licença de cada um e `docs/terceiros.md`, que diz onde está o
 //! código-fonte. Ao trocar uma versão aqui, atualize também aquele texto.
@@ -68,14 +68,39 @@ const PACKAGES: [(&str, &str); 10] = [
     ),
 ];
 
-/// A biblioteca de controles do Wine (barras de ferramentas, abas, árvores), que muitos
-/// programas de Windows usam. O pacote tem o Wine inteiro: só estes dois arquivos são guardados.
+/// As bibliotecas do Wine para programas de Windows: controles (barras de ferramentas, abas,
+/// árvores) e DirectX 12. O pacote tem o Wine inteiro: só os arquivos da lista são guardados.
 const WINE: (&str, &str) = (
     "../universe/w/wine/libwine_10.0~repack-12ubuntu1_amd64.deb",
     "5fa58f821aac76ecb538051c98e67adbdf05e570d8a0985e79803592b8c720de",
 );
 /// Caminho no pacote, caminho no disco e SHA-256.
-const FROM_WINE: [(&str, &str, &str); 2] = [
+const FROM_WINE: [(&str, &str, &str); 7] = [
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3d12.dll",
+        "/windows/system32/d3d12.dll",
+        "2e8252be4a285eb4c2a642a5882e836ad3212adca6ea64d41f8b15490a7b163e",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3d12core.dll",
+        "/windows/system32/d3d12core.dll",
+        "15af394674762ae6541c1f1ee600a447dd64e61213e3bc18280a12e9f6694044",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3dcompiler_47.dll",
+        "/windows/system32/d3dcompiler_47.dll",
+        "0cab780991c10376084ecfee3eb8e2cee38e0d7433957601d99eb2d1a6b1660f",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/dxgi.dll",
+        "/windows/system32/dxgi.dll",
+        "3da40b8f4f73054a9e6244d0d8182b9f37b06176cf8ff06aac5913072c26e201",
+    ),
+    (
+        "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/wined3d.dll",
+        "/windows/system32/wined3d.dll",
+        "293560b96e38023eddf685cd46fae92c7e28a8f4b218067ed1dc85c3aba59ae5",
+    ),
     (
         "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/comctl32.dll",
         "/windows/system32/comctl32.dll",
@@ -102,7 +127,7 @@ pub fn wine() -> Res<Vec<(String, Vec<u8>)>> {
         return Ok(files);
     }
     fs::create_dir_all(CACHE)?;
-    println!("Baixando a biblioteca de controles do Wine: 200 MB, só desta vez");
+    println!("Baixando as bibliotecas do Wine: 200 MB, só desta vez");
     let deb = download(WINE.0, WINE.1)?;
     let packed = data(&deb).ok_or("pacote em formato inesperado")?;
     let mut tar = tar::Archive::new(ruzstd::decoding::StreamingDecoder::new(packed).map_err(|e| e.to_string())?);

@@ -47,6 +47,9 @@ const VULKAN_TESTS: &[Test] = &[
     ("programa sem permissão vê um computador sem Vulkan", || run_program("triangulo.exe negado") == Some(0)),
     ("vulkan-1.dll: desenho, contas e esperas", || run_video("triangulo.exe") == Some(0)),
     ("Vulkan desenha em uma janela, que muda de tamanho", vulkan_window),
+    ("DirectX 12: desenho conferido ponto a ponto", || directx("directx.exe")),
+    ("DirectX 12 é negado a programa sem permissão", || run_program("directx.exe") == Some(1)),
+    ("DirectX 12 em uma janela", || directx("directx.exe janela 30")),
     ("limites e pedidos inválidos de vídeo", || run_video("video.exe limites") == Some(0)),
     ("um programa não alcança o vídeo de outro", video_isolation),
     ("programa que trava o próprio Vulkan não trava os outros", video_stuck),
@@ -267,10 +270,20 @@ fn run_video(line: &str) -> Option<i32> {
     spawn_video(line).and_then(|life| finish(&life))
 }
 
+/// As bibliotecas do DirectX vêm do Wine, e o disco pode ter sido feito sem elas.
+fn directx(line: &str) -> bool {
+    if Shared.stat("/windows/system32/d3d12.dll").is_err() {
+        println!("         sem as bibliotecas do DirectX no disco");
+        return true;
+    }
+    run_video(line) == Some(0)
+}
+
 fn spawn_video(line: &str) -> Option<Arc<Life>> {
     let mut rules = Rules::default();
     rules.allow_video("/windows/system32/video.exe");
     rules.allow_video("/windows/system32/triangulo.exe");
+    rules.allow_video("/windows/system32/directx.exe");
     process::spawn(line, "/", &rules).ok()
 }
 
@@ -540,6 +553,7 @@ fn vulkan_leaks() -> bool {
             && run_video("video.exe desenhar") == Some(0)
             && run_video("video.exe limites") == Some(0)
             && run_video("triangulo.exe") == Some(0)
+            && directx("directx.exe")
             && gpu::usage() == (0, 0);
         (ok, mm::stats().free_frames, mm::stats().heap_free)
     };

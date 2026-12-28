@@ -103,7 +103,7 @@ fn build() -> Res<Contents> {
         vec![]
     });
     let wine = bibliotecas::wine().unwrap_or_else(|e| {
-        println!("AVISO: o disco vai sem a comctl32.dll, e muitos programas de janela não vão abrir: {e}");
+        println!("AVISO: o disco vai sem as bibliotecas do Wine: muitos programas de janela e os de DirectX 12 não vão abrir: {e}");
         vec![]
     });
     for (package, target) in [("loader", UEFI), ("kernel", BARE), ("programas", LINUX)] {

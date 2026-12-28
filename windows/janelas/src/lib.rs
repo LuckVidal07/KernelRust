@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod adapter;
 mod bitmap;
 mod class;
 mod common;

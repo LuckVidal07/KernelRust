@@ -90,10 +90,12 @@ pub enum Call {
     Video,
     /// Janelas: operação de `window` e até três argumentos.
     Window,
+    /// Memória do computador: total e livre, em bytes.
+    Ram,
 }
 
 impl Call {
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 71] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -164,6 +166,7 @@ impl Call {
         Self::Network,
         Self::Video,
         Self::Window,
+        Self::Ram,
     ];
 }
 

@@ -4,7 +4,7 @@ Objetivo: jogos de Windows e de Linux de 64 bits rodando no Fusao com aceleraç�
 
 ## Caminho escolhido
 
-    jogo DirectX 12 → d3d12.dll (vkd3d-proton) ─┐
+    jogo DirectX 12 → d3d12.dll (Wine) ─────────┐
     jogo Vulkan ────────────────────────────────┴→ vulkan-1.dll → kernel → virtio-gpu → Vulkan do hospedeiro
 
 - **Um só driver por baixo.** O DirectX 12 é traduzido para Vulkan, como o Proton faz no
@@ -26,7 +26,7 @@ DirectX 12 para Vulkan continua existindo.
 | 3 | **Pronta**, sem janelas. `vulkan-1.dll` própria sobre o Venus, até o Vulkan 1.4 | `cargo xtask testar vulkan`: `triangulo.exe` desenha e faz contas só pela interface normal do Vulkan |
 | 4 | **Pronta.** Janelas, mouse, `user32`, `gdi32` e `VK_KHR_swapchain` | `cargo xtask testar`: `janela.exe`, com cliques e teclas; `cargo xtask testar vulkan`: `triangulo.exe janela` |
 | 5 | **Pronta.** O que os programas comuns pedem: fontes, menus, listas, ícones, abrir e salvar arquivo, `comctl32` | `cargo xtask testar`: `controles.exe` |
-| 6 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
+| 6 | **Começou.** `d3d12.dll` e `dxgi.dll` do Wine sobre a nossa `vulkan-1.dll`. Desenha fora da tela e em janela; falta exercitar o resto da interface | `cargo xtask testar vulkan`: `directx.exe` e `directx.exe janela` |
 | 7 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
 | 8 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
@@ -37,9 +37,9 @@ do kernel (`abi::Video`) é o mesmo para os dois; falta só a chamada na camada 
 ## O que dá para testar sem placa de vídeo
 
 Dá para testar se o resultado está certo. O `lavapipe` executa Vulkan 1.4 no processador e
-declara o que o vkd3d-proton exige (Vulkan 1.3, um milhão de descritores,
-`VK_EXT_robustness2` e `VK_KHR_push_descriptor`). O Venus transporta essas extensões. Que os
-dois funcionem juntos no Fusao ainda precisa ser provado, na etapa 5.
+declara também o que o vkd3d-proton exige (Vulkan 1.3, um milhão de descritores,
+`VK_EXT_robustness2` e `VK_KHR_push_descriptor`), e o Venus transporta essas extensões. Que ele
+funcione no Fusao ainda precisa ser provado.
 
 **Não** dá para testar sem placa:
 
@@ -62,11 +62,12 @@ dois funcionem juntos no Fusao ainda precisa ser provado, na etapa 5.
 | Protocolo Venus (Mesa, virglrenderer) | MIT | base de `crates/venus`; a tabela de comandos é gerada a partir dele, com o aviso em `crates/venus/LICENCA-VENUS.txt` |
 | [Registro do Vulkan](https://github.com/KhronosGroup/Vulkan-Docs) (Khronos) | Apache 2.0 ou MIT | nomes alternativos das funções, na `vulkan-1.dll` |
 | [ash](https://github.com/ash-rs/ash) | MIT ou Apache 2.0 | no programa de teste `triangulo.exe` e, só as definições de estruturas, na `vulkan-1.dll` |
-| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL 2.1 | etapa 5, como DLL separada e substituível, com o código-fonte oferecido |
-| [DXVK](https://github.com/doitsujin/dxvk) | zlib | etapa 5, só a `dxgi.dll`; depois pode trazer o DirectX 8 a 11 |
+| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL 2.1 | não usado; candidato a substituir as DLLs do Wine nos jogos, como arquivo separado |
+| [Wine](https://www.winehq.org) e vkd3d | LGPL 2.1 ou posterior | DirectX 12, `dxgi` e controles, em DLLs separadas e sem alteração; ver [terceiros.md](terceiros.md) |
+| [DXVK](https://github.com/doitsujin/dxvk) | zlib | não usado; candidato para o DirectX 8 a 11 |
 
 Nada da Microsoft é usado nem distribuído. Parte dos jogos traz DLLs da própria Microsoft
-(como a `D3D12Core.dll`); elas não entram no Fusao, e o vkd3d-proton ocupa o lugar delas.
+(como a `D3D12Core.dll`); elas não entram no Fusao, e as do Wine ocupam o lugar delas.
 
 ## Como a etapa 1 funciona
 
@@ -212,6 +213,28 @@ O que falta ou limita:
   boa parte dos programas grandes dependem deles.
 - Não há temas (`uxtheme`), texto rico (`riched20`), impressoras, GDI+ nem DirectWrite.
 - Fontes trazidas pelos programas são ignoradas, e só há letras latinas, gregas e cirílicas.
+
+## Como a etapa 6 funciona
+
+O plano era o vkd3d-proton. As DLLs do Wine vieram antes porque já estavam no pacote de onde sai a
+`comctl32`, e só precisavam de poucas funções que faltavam. Elas também traduzem o DirectX 12 para
+Vulkan. O vkd3d-proton é o que o Proton usa nos jogos e continua sendo a troca provável quando os
+jogos chegarem: as duas opções são arquivos comuns do disco.
+
+- `d3d12.dll`, `dxgi.dll` e `wined3d.dll` ficam em `C:\Windows\System32`, sem alteração. Procuram
+  a `vulkan-1.dll`, que é a nossa, e o registro diz ao Wine que use o Vulkan (`base.rs`).
+- As `D3DKMT*` da `gdi32` (`windows/janelas/src/adapter.rs`) só dizem que existe uma placa.
+- A permissão é a mesma do Vulkan: sem ela, o DirectX responde que não há placa.
+- `directx.exe` desenha um triângulo, confere as cores e o mostra em uma janela. Os sombreadores
+  dele, em `windows/programas/sombreadores`, foram compilados no próprio Fusao pela
+  `d3dcompiler_47.dll` do Wine.
+
+O que falta ou limita:
+
+- Só o básico foi exercitado: um triângulo, uma cópia e uma janela. Nenhum jogo foi testado.
+- Sombreadores no formato novo (DXIL), que jogos recentes usam, não foram testados.
+- O DirectX 11 e os anteriores não vão no disco.
+- Fora da máquina virtual não há driver de Vulkan, e por isso o DirectX 12 também não abre.
 
 Os sombreadores em `crates/venus/shaders` são compilados com
 `glslangValidator -V --target-env vulkan1.0 triangulo.vert -o triangulo.vert.spv` (e o mesmo

@@ -72,6 +72,7 @@ mod nt {
         pub fn NtDelayExecution(alertable: u8, interval: *const i64) -> u32;
         pub fn NtYieldExecution() -> u32;
         pub fn NtQuerySystemTime(out: *mut u64) -> u32;
+        pub fn FusaoRam(out: *mut [u64; 2]) -> u32;
         pub fn RtlVerifyVersionInfo(info: *const u32, fields: u32, mask: u64) -> u32;
         pub fn NtQueryPerformanceCounter(counter: *mut u64, frequency: *mut u64) -> u32;
         pub fn NtClose(h: u64) -> u32;

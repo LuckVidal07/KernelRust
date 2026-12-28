@@ -299,6 +299,11 @@ impl NtProcess {
                 let t = system_time(sys);
                 sys.memory().write(r.r10, &t.to_le_bytes()).map_err(code)
             }
+            Call::Ram => {
+                let (total, free) = sys.ram();
+                sys.memory().write(r.r10, &total.to_le_bytes()).map_err(code)?;
+                sys.memory().write(r.r10 + 8, &free.to_le_bytes()).map_err(code)
+            }
             Call::QueryPerformanceCounter => {
                 let t = sys.uptime_ns() / 100;
                 sys.memory().write(r.r10, &t.to_le_bytes()).map_err(code)?;

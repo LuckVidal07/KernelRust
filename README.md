@@ -134,7 +134,7 @@ sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
 clang-format), os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
-DirectX ou objetos COM, como muitos dos programas grandes com janelas.
+DirectX até o 11 ou objetos COM, como muitos dos programas grandes com janelas.
 O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
@@ -172,9 +172,9 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
 
 Na primeira vez, `xtask` baixa as bibliotecas do Linux do servidor do Ubuntu e confere o
 SHA-256 de cada pacote. Sem internet, o disco é gerado sem elas, e só os programas dinâmicos do
-Linux deixam de abrir. Baixa também a biblioteca de controles do Wine, que vem em um pacote de
-200 MB; só ela é guardada. Elas não ficam neste repositório; versões, licenças e código-fonte
-estão em [docs/terceiros.md](docs/terceiros.md).
+Linux deixam de abrir. Baixa também as bibliotecas de controles e de DirectX 12 do Wine,
+que vêm em um pacote de 200 MB; só elas são guardadas. As bibliotecas não ficam neste
+repositório; versões, licenças e código-fonte estão em [docs/terceiros.md](docs/terceiros.md).
 
 ### Com Vulkan
 
@@ -187,6 +187,8 @@ normal do Vulkan:
 
     permitir triangulo.exe usar video
     triangulo.exe janela
+    permitir directx.exe usar video
+    directx.exe janela               # o mesmo, em DirectX 12
 
 Sem `janela`, ele só confere o desenho e mostra o nome da placa. **Jogos em DirectX ainda não
 rodam**: falta a `d3d12.dll`, a próxima etapa de [docs/graficos.md](docs/graficos.md). **Em um PC de

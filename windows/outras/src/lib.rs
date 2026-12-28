@@ -171,6 +171,16 @@ constant! {
     CredDeleteW(usize, u32, u32) -> i32 = fail(1168);
 }
 
+/// Um número que não se repete enquanto o programa roda.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn AllocateLocallyUniqueId(out: *mut u64) -> i32 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0x1000);
+    // SAFETY: contrato da função; o LUID só pede alinhamento de 4 bytes.
+    unsafe { out.write_unaligned(NEXT.fetch_add(1, Ordering::Relaxed)) };
+    1
+}
+
 /// Copia com terminador; `cap` entra com o espaço e sai com o tamanho, contando o zero.
 unsafe fn sized(text: &[u16], out: *mut u16, cap: *mut u32) -> i32 {
     let need = text.len() as u32 + 1;

@@ -46,6 +46,7 @@ calls! {
     NtDelayExecution = DelayExecution(alertable: u8, interval: *const i64);
     NtYieldExecution = YieldExecution();
     NtQuerySystemTime = QuerySystemTime(out: *mut u64);
+    FusaoRam = Ram(out: *mut [u64; 2]);
     NtQueryPerformanceCounter = QueryPerformanceCounter(counter: *mut u64, frequency: *mut u64);
     NtClose = Close(h: u64);
     NtCreateFile = CreateFile(out: *mut u64, access: u32, object: *const [usize; 6], iosb: *mut [u64; 2], size: *const u64, attributes: u32, share: u32, disposition: u32, options: u32, ea: usize, ea_len: u32);
