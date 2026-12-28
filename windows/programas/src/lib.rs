@@ -54,6 +54,13 @@ unsafe extern "system" {
     pub fn FindFirstFileW(p: *const u16, out: *mut u8) -> usize;
     pub fn FindNextFileW(h: usize, out: *mut u8) -> i32;
     pub fn FindClose(h: usize) -> i32;
+    pub fn GetSystemInfo(out: *mut u64);
+    pub fn GetCurrentThread() -> usize;
+    pub fn GetCurrentProcess() -> usize;
+    pub fn GetCurrentProcessorNumber() -> u32;
+    pub fn SetThreadAffinityMask(thread: usize, mask: usize) -> usize;
+    pub fn GetProcessAffinityMask(process: usize, mask: *mut usize, system: *mut usize) -> i32;
+    pub fn FlushProcessWriteBuffers();
     pub fn CreateThread(
         security: usize,
         stack: usize,

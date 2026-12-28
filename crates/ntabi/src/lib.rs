@@ -68,6 +68,8 @@ pub enum Call {
     PipeControl,
     WaitPipe,
     CancelIo,
+    Affinity,
+    Barrier,
     WaitIo,
     CreatePort,
     PostPort,
@@ -91,7 +93,7 @@ pub enum Call {
 }
 
 impl Call {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 71] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -144,6 +146,8 @@ impl Call {
         Self::PipeControl,
         Self::WaitPipe,
         Self::CancelIo,
+        Self::Affinity,
+        Self::Barrier,
         Self::WaitIo,
         Self::CreatePort,
         Self::PostPort,

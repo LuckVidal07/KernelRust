@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base",
  "fs",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "acpi"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "android_system_properties"
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "apoio"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ntabi",
 ]
@@ -38,7 +38,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "bit_field"
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "cmd"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "core-foundation-sys"
@@ -223,7 +223,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fs"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base",
 ]
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "abi",
  "acpi",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "kernel32"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -379,7 +379,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linux"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "abi",
  "base",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "loader"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base",
  "uefi",
@@ -407,7 +407,7 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "msvcrt"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
  "libm",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "abi",
  "smoltcp",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "nt"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "abi",
  "base",
@@ -433,11 +433,11 @@ dependencies = [
 
 [[package]]
 name = "ntabi"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "ntdll"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
  "base",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "outras"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
 ]
@@ -477,15 +477,15 @@ dependencies = [
 
 [[package]]
 name = "programas"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "programas-dinamicos"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "programas-windows"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
  "cmd",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "fs",
 ]
@@ -738,7 +738,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usb"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "uuid"
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "venus"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "version_check"
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "ws2_32"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apoio",
  "ntabi",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "fatfs",
  "fs",
