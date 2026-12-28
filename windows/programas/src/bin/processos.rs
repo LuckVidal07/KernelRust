@@ -225,7 +225,11 @@ fn interpretador() -> bool {
 
 fn de_linux() -> bool {
     rodar(r"C:\bin\processos eco", b"de um sistema para o outro") == Some((0, b"de um sistema para o outro".to_vec()))
-        && rodar(r"C:\bin\processos sair 12", b"").is_some_and(|r| r.0 == 12)
+        && iniciar(r"C:\bin\processos sair 12", 0).is_some_and(|mut f| {
+            // Como fazem quase todos os programas, sem esperar o filho acabar.
+            fechar(core::mem::take(&mut f.thread));
+            f.terminar(b"").0 == 12
+        })
 }
 
 fn eco() -> u32 {
