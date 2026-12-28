@@ -1,74 +1,9 @@
-//! Aparelhos que o Fusao não tem: som (`winmm`), entrada de texto por composição (`imm32`) e
-//! a lista de dispositivos (`setupapi`). Os programas perguntam por eles e seguem sem.
+//! Aparelhos que o Fusao não tem: entrada de texto por composição (`imm32`) e a lista de
+//! dispositivos (`setupapi`). Os programas perguntam por eles e seguem sem.
 
 use super::fail;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn GetTickCount() -> u32;
-}
-
-const NO_DRIVER: u32 = 6; // MMSYSERR_NODRIVER
-const BAD_DEVICE: u32 = 2; // MMSYSERR_BADDEVICEID
 const INVALID_HANDLE: u32 = 6;
-
-#[unsafe(no_mangle)]
-pub extern "system" fn timeGetTime() -> u32 {
-    // SAFETY: chamada simples.
-    unsafe { GetTickCount() }
-}
-/// O relógio do sistema anda de 10 em 10 ms, e pedir mais não muda isso.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn timeGetDevCaps(out: *mut [u32; 2], size: u32) -> u32 {
-    if out.is_null() || size < 8 {
-        return 97; // TIMERR_NOCANDO
-    }
-    // SAFETY: contrato da função.
-    unsafe { out.write([1, 1_000_000]) };
-    0
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn waveOutGetErrorTextW(_: u32, out: *mut u16, cap: u32) -> u32 {
-    let text = "Não há placa de som.";
-    // SAFETY: contrato da função: há lugar para `cap` caracteres.
-    unsafe {
-        if cap > 0 {
-            let mut n = 0;
-            for c in text.encode_utf16().take(cap as usize - 1) {
-                out.add(n).write(c);
-                n += 1;
-            }
-            out.add(n).write(0);
-        }
-    }
-    0
-}
-
-constant! {
-    timeBeginPeriod(u32) -> u32 = 0;
-    timeEndPeriod(u32) -> u32 = 0;
-    PlaySoundW(usize, usize, u32) -> i32 = 0;
-    PlaySoundA(usize, usize, u32) -> i32 = 0;
-
-    waveOutGetNumDevs() -> u32 = 0;
-    waveOutGetDevCapsW(usize, usize, u32) -> u32 = BAD_DEVICE;
-    waveOutOpen(usize, u32, usize, usize, usize, u32) -> u32 = NO_DRIVER;
-    waveOutClose(usize) -> u32 = INVALID_HANDLE;
-    waveOutReset(usize) -> u32 = INVALID_HANDLE;
-    waveOutPrepareHeader(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    waveOutUnprepareHeader(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    waveOutWrite(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    waveInGetNumDevs() -> u32 = 0;
-    waveInGetDevCapsW(usize, usize, u32) -> u32 = BAD_DEVICE;
-    waveInOpen(usize, u32, usize, usize, usize, u32) -> u32 = NO_DRIVER;
-    waveInClose(usize) -> u32 = INVALID_HANDLE;
-    waveInReset(usize) -> u32 = INVALID_HANDLE;
-    waveInStart(usize) -> u32 = INVALID_HANDLE;
-    waveInPrepareHeader(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    waveInUnprepareHeader(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    waveInAddBuffer(usize, usize, u32) -> u32 = INVALID_HANDLE;
-    joyGetNumDevs() -> u32 = 0;
-}
 
 // Os acentos vêm prontos do kernel, e nenhuma janela tem um contexto de composição.
 constant! {

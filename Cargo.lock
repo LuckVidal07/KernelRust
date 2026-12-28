@@ -399,6 +399,7 @@ dependencies = [
  "net",
  "nt",
  "sandbox",
+ "som",
  "spleen-font",
  "usb",
  "venus",
@@ -501,11 +502,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ondas"
+version = "0.14.0"
+
+[[package]]
 name = "outras"
 version = "0.14.0"
 dependencies = [
  "apoio",
  "ntabi",
+ "ondas",
  "registro",
 ]
 
@@ -649,6 +655,13 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
+]
+
+[[package]]
+name = "som"
+version = "0.14.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]

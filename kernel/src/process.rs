@@ -15,10 +15,11 @@ use crate::mm::space::{self, AddressSpace, PageFault};
 use crate::mm::stack::KernelStack;
 use crate::sandbox::{self, Sandbox};
 use crate::sync::{Lock, Mutex};
-use crate::{area, console, disk, log, mm, net, tty, windows};
+use crate::{area, console, disk, log, mm, net, sound, tty, windows};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::net::Network;
+use abi::sound::{Control, Frame, Queue, Sound, SoundError};
 use abi::window::{Change, Desk, Event, Info, Options, Rect, WindowError, Windows};
 use abi::{
     Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
@@ -462,8 +463,9 @@ fn end_process() {
         .lock()
         .process
         .finish(&mut Ending(sandbox::view(process.sandbox.as_ref()), net::View::new(process.sandbox.as_ref())));
-    let mut s = SCHEDULER.lock();
     let pid = process.life.pid;
+    sound::end_process(pid);
+    let mut s = SCHEDULER.lock();
     let Some(i) = s.processes.iter().position(|r| r.life.pid == pid) else { return };
     let code = s.processes.remove(i).code.unwrap_or(-1);
     for r in s.processes.iter().filter(|r| r.life.parent.load(Ordering::Relaxed) == pid) {
@@ -1243,7 +1245,28 @@ impl Windows for Sys<'_> {
     }
 }
 
+impl Sound for Sys<'_> {
+    fn open(&mut self, size: usize) -> Result<u32, SoundError> {
+        sound::View(process().life.pid).open(size)
+    }
+    fn close(&mut self, queue: u32) -> Result<(), SoundError> {
+        sound::View(process().life.pid).close(queue)
+    }
+    fn write(&mut self, queue: u32, frames: &[Frame]) -> Result<usize, SoundError> {
+        sound::View(process().life.pid).write(queue, frames)
+    }
+    fn state(&mut self, queue: u32) -> Result<Queue, SoundError> {
+        sound::View(process().life.pid).state(queue)
+    }
+    fn control(&mut self, queue: u32, control: Control) -> Result<(), SoundError> {
+        sound::View(process().life.pid).control(queue, control)
+    }
+}
+
 impl Services for Sys<'_> {
+    fn sound(&mut self) -> &mut dyn Sound {
+        self
+    }
     fn windows(&mut self) -> &mut dyn Windows {
         self
     }

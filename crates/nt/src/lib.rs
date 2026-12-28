@@ -14,6 +14,7 @@ pub mod pe;
 mod pipes;
 mod processes;
 mod sockets;
+mod sound;
 mod syscall;
 #[cfg(test)]
 mod tests;

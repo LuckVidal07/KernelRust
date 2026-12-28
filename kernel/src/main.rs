@@ -12,6 +12,7 @@ mod device;
 mod disk;
 mod dma;
 mod gpu;
+mod hda;
 mod mm;
 mod net;
 mod nvme;
@@ -21,6 +22,7 @@ mod realtek;
 mod sandbox;
 mod selftest;
 mod shell;
+mod sound;
 mod sync;
 mod tty;
 mod usb;
@@ -75,6 +77,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     if let Some(card) = net::init() {
         println!("Rede       {card}");
     }
+    if sound::init() {
+        println!("Som        HD Audio, 48 kHz");
+    }
     match (disk::init(info), fs::Files::space(&mut disk::Shared)) {
         (Some(model), Ok((total, free))) => {
             println!("Disco      {model}: {} MiB livres de {} MiB", free >> 20, total >> 20)
@@ -95,7 +100,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     let option = |name| info.cmdline().split_whitespace().any(|w| w == name);
     let exit = option("selftest-exit");
     // Sem isto, um teste que devia usar a placa passaria mesmo sem encontrá-la.
-    let expected = (!option("exigir-placa") || gpu::present()) && (!option("exigir-vulkan") || gpu::has_vulkan());
+    let expected = (!option("exigir-placa") || gpu::present())
+        && (!option("exigir-vulkan") || gpu::has_vulkan())
+        && (!option("exigir-som") || sound::present());
     // Já passou neste computador: não precisa atrasar o início toda vez.
     let known = format!("{} em {}\n", env!("CARGO_PKG_VERSION"), arch::cpu::brand());
     let tested = |data: &[u8]| data == known.as_bytes();

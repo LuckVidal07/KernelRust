@@ -21,6 +21,7 @@ venus = { path = "../crates/venus" }
 acpi = { path = "../crates/acpi" }
 usb = { path = "../crates/usb" }
 net = { path = "../crates/net" }
+som = { path = "../crates/som" }
 sandbox = { path = "../crates/sandbox" }
 base = { path = "../crates/base" }
 spleen-font = { version = "0.2", features = ["s12x24"] }

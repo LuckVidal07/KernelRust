@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod io;
 mod life;
 pub mod net;
+pub mod sound;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod transfer;
@@ -171,6 +172,7 @@ pub trait Services: Host + Common {
     /// Placa de vídeo, para quem tiver permissão.
     fn video(&mut self) -> &mut dyn Video;
     fn windows(&mut self) -> &mut dyn window::Windows;
+    fn sound(&mut self) -> &mut dyn sound::Sound;
     fn pid(&self) -> u32;
     /// O processo atual.
     fn life(&self) -> Arc<Life>;

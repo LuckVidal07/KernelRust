@@ -110,6 +110,7 @@ calls! {
     FusaoSetDispatcher = SetDispatcher(function: usize);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
+    FusaoSound = Sound(op: u32, a: u64, b: u64, c: u64);
     FusaoConsoleSize = ConsoleSize(out: *mut u32);
 }
 

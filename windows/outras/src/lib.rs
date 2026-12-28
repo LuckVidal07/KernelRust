@@ -1,6 +1,6 @@
 //! O pouco que existe de várias DLLs pequenas do Windows: `advapi32`, `bcrypt`,
 //! `bcryptprimitives`, `combase`, `crypt32`, `imm32`, `ole32`, `oleaut32`, `powrprof`,
-//! `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version` e `winmm`. A `ntdll` traz esta quando
+//! `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm` e `avrt`. A `ntdll` traz esta quando
 //! um programa pede qualquer uma delas.
 #![no_std]
 #![allow(non_snake_case)]
@@ -74,6 +74,9 @@ mod devices;
 mod registry;
 mod sddl;
 mod shell;
+mod sound;
+mod wasapi;
+mod wave;
 
 // ---- bytes aleatórios ----
 
@@ -302,6 +305,7 @@ pub unsafe extern "system" fn CoTaskMemFree(p: *mut u8) {
 const VT_BSTR: u16 = 8;
 const VT_LPSTR: u16 = 30;
 const VT_LPWSTR: u16 = 31;
+const VT_BLOB: u16 = 65;
 /// Só os tipos que guardam texto têm o que devolver.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn PropVariantClear(p: *mut [u64; 3]) -> u32 {
@@ -314,6 +318,7 @@ pub unsafe extern "system" fn PropVariantClear(p: *mut [u64; 3]) -> u32 {
         match value[0] as u16 {
             VT_BSTR => SysFreeString(value[1] as *mut u16),
             VT_LPSTR | VT_LPWSTR => CoTaskMemFree(value[1] as *mut u8),
+            VT_BLOB => CoTaskMemFree(value[2] as *mut u8),
             _ => {}
         }
         *value = [0; 3];
@@ -326,6 +331,17 @@ pub unsafe extern "system" fn PropVariantCopy(to: *mut [u64; 3], from: *const [u
     // SAFETY: contrato da função; os textos terminam em zero, menos o BSTR, que tem o tamanho antes.
     unsafe {
         let mut value = from.read();
+        if value[0] as u16 == VT_BLOB {
+            let len = value[1] as u32 as usize;
+            let new = CoTaskMemAlloc(len);
+            if new.is_null() {
+                return OUT_OF_MEMORY;
+            }
+            new.copy_from_nonoverlapping(value[2] as *const u8, len);
+            value[2] = new.addr() as u64;
+            to.write(value);
+            return 0;
+        }
         let old = value[1] as *const u8;
         if !old.is_null() {
             let copy = match value[0] as u16 {
