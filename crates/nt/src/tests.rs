@@ -220,6 +220,30 @@ fn creates_and_waits_for_processes() {
     assert!(Arc::strong_count(&s.life()) <= 2);
 }
 
+/// Quem cria um programa costuma fechar logo o handle da thread. Se o filho é de Linux, ou
+/// termina antes da primeira chamada, nenhuma camada vem retirar o objeto dela depois.
+#[test]
+fn forgets_threads_nobody_registered() {
+    let (mut p, mut s) = setup();
+    s.map(0x60_0000, PAGE, Prot::RW).unwrap();
+    let id = s.volume.open("/x.exe", abi::fs::OpenOptions { create: true, ..Default::default() }).unwrap();
+    s.volume.close(id);
+    let words = [wide(&mut s, 0x800, r"C:\x.exe"), wide(&mut s, 0x840, "x.exe"), [0; 2], wide(&mut s, 0x8c0, r"C:\")];
+    for (i, v) in words.concat().iter().enumerate() {
+        s.write(0x60_0000 + i as u64 * 8, &v.to_le_bytes()).unwrap();
+    }
+    for i in 0..3 {
+        assert_eq!(go(&mut p, &mut s, Call::CreateProcess, &[AREA, 0x60_0000]), 0);
+        let (process, thread) = (val(&mut s, 0), val(&mut s, 8));
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[thread]), 0);
+        s.children[i].end(0);
+        assert_eq!(go(&mut p, &mut s, Call::Close, &[process]), 0);
+    }
+    p.finish(&mut s);
+    assert_eq!(p.world.with(|w| w.objects().count()), 0);
+    assert!(s.children.iter().all(|life| Arc::strong_count(life) == 1));
+}
+
 #[test]
 fn names_are_shared_between_processes() {
     let (mut p, mut s) = setup();
