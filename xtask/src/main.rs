@@ -387,8 +387,12 @@ fn firmware_variables() -> Res<PathBuf> {
 }
 
 /// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
-/// teclado atrás de um hub, com 16 núcleos presentes.
-const MODERN: [&str; 16] = [
+/// teclado atrás de um hub, com 16 núcleos e placa de rede.
+const MODERN: [&str; 20] = [
+    "-netdev",
+    "user,id=rede",
+    "-device",
+    "rtl8139,netdev=rede",
     "-smp",
     "16",
     "-machine",

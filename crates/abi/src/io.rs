@@ -2,6 +2,7 @@
 //! mesmos, e por isso um programa Linux pode escrever para um de Windows e vice-versa.
 
 use crate::Common;
+use crate::net::SocketId;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -221,6 +222,22 @@ pub struct Watch {
     pub seen: Option<(u32, u64)>,
 }
 
+/// Um soquete de internet.
+pub struct Socket {
+    pub id: SocketId,
+    /// TCP; senão, UDP.
+    pub stream: bool,
+    pub v6: bool,
+    /// Prazo de uma leitura e de uma escrita, em nanossegundos. Zero espera para sempre.
+    pub timeouts: Locked<[u64; 2]>,
+}
+
+impl Socket {
+    pub fn new(id: SocketId, stream: bool, v6: bool) -> Self {
+        Self { id, stream, v6, timeouts: Locked::default() }
+    }
+}
+
 pub enum Kind {
     Console,
     Null,
@@ -234,6 +251,7 @@ pub enum Kind {
     Watch(Locked<Vec<Watch>>),
     /// Um cano com nome pode trocar de par ao atender outro programa.
     Pipe(Locked<Ends>),
+    Socket(Socket),
 }
 
 /// Parte que muda de um arquivo aberto.
@@ -317,6 +335,7 @@ pub fn close(open: Arc<Open>, sys: &mut dyn Common) {
             ends.with(core::mem::take).close();
             sys.notify();
         }
+        Kind::Socket(s) => sys.net().close(s.id),
         _ => {}
     }
 }

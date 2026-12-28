@@ -339,6 +339,8 @@ extern "sysv64" fn handle(f: &mut Frame) {
             apic::end();
             if f.user_mode() {
                 if irq == 0 {
+                    // O kernel não estava no meio de nada.
+                    crate::net::poll();
                     process::yield_now();
                 }
                 process::settle(f);

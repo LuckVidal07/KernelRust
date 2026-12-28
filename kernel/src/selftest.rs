@@ -2,7 +2,7 @@
 
 use crate::arch::{cpu, timer, trap};
 use crate::disk::{self, Shared};
-use crate::{console, mm, print, println, process};
+use crate::{console, mm, net, print, println, process};
 use ::sandbox::{Access, Rules, private_name};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -29,6 +29,9 @@ const DISK_TESTS: &[Test] = &[
     ("sandbox: nenhum programa sai da sua", sandbox),
     ("vários programas usam o disco ao mesmo tempo", disk_sharing),
     ("programa encerrado não deixa arquivos abertos", disk_leaks),
+    ("conexões em programa Linux, sem sair da sandbox", || {
+        run_program("conexoes") == Some(0) && run_program("conexoes fora") == Some(0)
+    }),
 ];
 
 const TESTS: &[Test] = &[
@@ -58,6 +61,9 @@ const TESTS: &[Test] = &[
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
+/// Só em `cargo xtask testar`: um PC de verdade pode não ter resposta da rede.
+const NETWORK_TESTS: &[Test] = &[("rede: endereço e resposta do roteador", network)];
+
 /// Só com as bibliotecas do Linux no disco.
 const LIBRARY_TESTS: &[Test] = &[
     ("programa Linux com as bibliotecas do disco", || run_program("dinamico") == Some(0)),
@@ -72,8 +78,9 @@ pub fn run(complete: bool) -> bool {
     let disk_tests = if disk { DISK_TESTS } else { &[] };
     let libraries = Shared.stat("/lib64/ld-linux-x86-64.so.2").is_ok();
     let library_tests = if libraries { LIBRARY_TESTS } else { &[] };
+    let network_tests = if complete && net::linked() { NETWORK_TESTS } else { &[] };
     let mut passed = 0;
-    for (name, test) in TESTS.iter().chain(disk_tests).chain(library_tests) {
+    for (name, test) in TESTS.iter().chain(disk_tests).chain(library_tests).chain(network_tests) {
         let ok = test();
         passed += usize::from(ok);
         console::set_color(if ok { console::OK } else { console::ERROR });
@@ -81,7 +88,7 @@ pub fn run(complete: bool) -> bool {
         console::set_color(console::TEXT);
         println!("{name}");
     }
-    let total = TESTS.len() + disk_tests.len() + library_tests.len();
+    let total = TESTS.len() + disk_tests.len() + library_tests.len() + network_tests.len();
     crate::sandbox::QUIET.store(false, Ordering::Relaxed);
     println!("Autoteste: {passed} de {total} passaram");
     if !disk {
@@ -91,6 +98,10 @@ pub fn run(complete: bool) -> bool {
         println!("Sem as bibliotecas do Linux: programas dinâmicos não vão abrir");
     }
     passed == total && (libraries || !complete)
+}
+
+fn network() -> bool {
+    net::router().and_then(net::ping).is_ok()
 }
 
 fn exceptions() -> bool {

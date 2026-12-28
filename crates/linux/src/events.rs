@@ -4,7 +4,7 @@ use crate::files::{At, Table};
 use crate::syscall::{Errno, LinuxProcess, NS, Res, pair, read_words, realtime};
 use Errno::*;
 use abi::io::{Counter, Kind, Locked, Open, Peek, Position, Watch};
-use abi::{Outcome, Services, SyscallRegs};
+use abi::{Services, SyscallRegs};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -12,8 +12,8 @@ use core::cell::Cell;
 
 /// Até este tamanho, uma escrita em um cano entra inteira ou espera.
 pub const PIPE_BUF: usize = 4096;
-const CLOEXEC: u64 = 0o2_000_000;
-const NONBLOCK: u64 = 0o4000;
+pub const CLOEXEC: u64 = 0o2_000_000;
+pub const NONBLOCK: u64 = 0o4000;
 const MAX_WATCHES: usize = 1024;
 /// Um `epoll` dentro de outro, até esta profundidade.
 const MAX_NESTED: u32 = 4;
@@ -33,6 +33,8 @@ pub mod bits {
 pub struct Ready {
     pub read: bool,
     pub write: bool,
+    /// Nada mais vai chegar, mas ainda se pode escrever.
+    pub ended: bool,
     /// Quem escrevia foi embora.
     pub closed: bool,
     /// Quem lia foi embora.
@@ -45,7 +47,10 @@ impl Ready {
     /// O que relatar a quem pediu `wanted`.
     pub fn events(self, wanted: u32) -> u32 {
         let on = |yes, bits| if yes { bits } else { 0 };
-        wanted & (on(self.read, bits::READ) | on(self.write, bits::WRITE) | on(self.closed, bits::READ_HANGUP))
+        wanted
+            & (on(self.read, bits::READ)
+                | on(self.write, bits::WRITE)
+                | on(self.ended || self.closed, bits::READ_HANGUP))
             | on(self.closed, bits::HANGUP)
             | on(self.broken, bits::ERROR)
     }
@@ -69,6 +74,18 @@ pub fn ready(o: &Open, alarm: &Cell<Option<u64>>, depth: u32, sys: &mut dyn Serv
                 closed,
                 broken,
                 changes,
+                ended: closed,
+            }
+        }
+        Kind::Socket(s) => {
+            let st = sys.net().status(s.id);
+            Ready {
+                read: st.read,
+                write: st.write,
+                ended: st.ended,
+                closed: st.closed,
+                broken: st.failed,
+                changes: st.changes,
             }
         }
         Kind::Counter(c) => {
@@ -370,18 +387,10 @@ impl LinuxProcess {
     }
 
     /// As chamadas de soquete que valem para um `socketpair`.
-    pub fn socket_call(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Option<Result<Outcome, Errno>> {
-        if !matches!(r.rax, 42..=52 | 54 | 55 | 288) {
-            return None;
-        }
-        Some(self.on_socket(r, sys).map(Outcome::Return))
-    }
-
-    fn on_socket(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Res {
+    pub fn on_pair(&mut self, r: &SyscallRegs, open: &Open, sys: &mut dyn Services) -> Res {
         const DONT_WAIT: u64 = 0x40;
         const NO_SIGNAL: u64 = 0x4000;
         const LOCAL: [u8; 2] = [1, 0];
-        let open = self.files.open(r.rdi)?.clone();
         if !open.at.with(|p| p.path == SOCKET) {
             return Err(Notsock);
         }
