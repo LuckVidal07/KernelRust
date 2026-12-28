@@ -3,12 +3,13 @@
 //! Um comando por vez, sem interrupções. Os dados passam por uma área própria, então
 //! o disco nunca recebe endereços de memória de programas nem do heap.
 
-use crate::arch::{cpu, pci, timer};
-use crate::{mm, process};
+use crate::arch::{pci, timer};
+use crate::mm;
+use crate::sync::wait;
 use alloc::string::String;
 use alloc::vec::Vec;
 use base::layout::PAGE;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
 use fs::{Device, FsError, SECTOR};
 
 const CLASS_AHCI: u32 = 0x01_06_01;
@@ -56,33 +57,6 @@ const FLUSH: u8 = 0xea;
 
 fn seconds(n: u64) -> u64 {
     n * timer::HZ
-}
-
-/// Espera `done`, com o relógio andando e cedendo a vez a cada tique.
-fn wait(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let irq = cpu::disable_interrupts();
-    cpu::enable_interrupts();
-    let limit = timer::ticks() + ticks;
-    let ok = loop {
-        if done() {
-            break true;
-        }
-        let now = timer::ticks();
-        if now >= limit {
-            // Outra tarefa pode ter usado todo esse tempo.
-            break done();
-        }
-        core::hint::spin_loop();
-        if LAST.load(Ordering::Relaxed) != now {
-            process::yield_now();
-            LAST.store(timer::ticks(), Ordering::Relaxed);
-        }
-    };
-    if !irq {
-        cpu::disable_interrupts();
-    }
-    ok
 }
 
 #[derive(Clone, Copy)]

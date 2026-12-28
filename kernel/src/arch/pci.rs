@@ -29,6 +29,26 @@ impl Function {
         }
     }
 
+    pub fn vendor_and_device(self) -> (u16, u16) {
+        let id = self.read(0);
+        (id as u16, (id >> 16) as u16)
+    }
+
+    /// Endereço físico de uma área de memória do dispositivo.
+    pub fn memory_bar(self, index: u32) -> Option<u64> {
+        if index > 5 {
+            return None;
+        }
+        let low = self.read(0x10 + index * 4);
+        let high = match low >> 1 & 3 {
+            0 => 0,
+            2 if index < 5 => self.read(0x14 + index * 4),
+            _ => return None,
+        };
+        let base = u64::from(high) << 32 | u64::from(low & !0xf);
+        (low & 1 == 0 && base != 0).then_some(base)
+    }
+
     /// Classe, subclasse e interface de programação.
     pub fn class(self) -> u32 {
         self.read(8) >> 8

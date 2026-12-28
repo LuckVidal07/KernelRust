@@ -880,6 +880,7 @@ pub fn stop(pid: u32) -> bool {
 
 /// Dá a vez aos programas ou, se nenhum puder rodar, dorme até algo acontecer.
 pub fn idle() {
+    crate::usb::update();
     sweep();
     alarms();
     cpu::disable_interrupts();

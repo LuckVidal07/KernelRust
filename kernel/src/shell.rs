@@ -1,6 +1,7 @@
 //! Console interativo mínimo.
 
 use crate::arch::timer;
+use crate::device;
 use crate::disk::{self, Shared};
 use crate::process;
 use crate::sandbox::{is_tool, rules, save};
@@ -44,6 +45,9 @@ fn execute(line: &str, cwd: &mut String) {
         }
         return;
     }
+    if device::command(command, rest.trim()) {
+        return;
+    }
     if command == "encerrar" {
         match rest.trim().parse() {
             Ok(pid) if process::stop(pid) => {}
@@ -73,7 +77,12 @@ fn execute(line: &str, cwd: &mut String) {
             println!("mover      move ou troca o nome: mover a.txt pasta/b.txt");
             println!("apagar     apaga um arquivo ou uma pasta vazia, sem volta");
             println!("testes     repete o autoteste");
+            println!("hardware   lista os dispositivos do computador");
+            println!("teclado    mostra ou troca a disposição: teclado internacional, americano ou abnt2");
+            println!("registro   grava o diagnóstico em /sistema/registro.txt");
             println!("limpar     limpa a tela");
+            println!("reiniciar  reinicia o computador");
+            println!("desligar   desliga o computador");
             println!("pane       provoca uma falha no kernel, para ver o diagnóstico");
             println!();
             println!("Para rodar um programa, digite o nome e os argumentos: ola.exe Maria");

@@ -386,7 +386,28 @@ fn firmware_variables() -> Res<PathBuf> {
     )
 }
 
-fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
+/// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
+/// teclado atrás de um hub, com 16 núcleos presentes.
+const MODERN: [&str; 16] = [
+    "-smp",
+    "16",
+    "-machine",
+    "i8042=off,pit=off,pic=off,hpet=off",
+    "-device",
+    "qemu-xhci,id=usb",
+    "-device",
+    "usb-hub,bus=usb.0,port=1",
+    "-device",
+    "usb-storage,bus=usb.0,port=1.1,drive=pendrive,bootindex=0",
+    "-device",
+    "usb-kbd,bus=usb.0,port=1.2",
+    "-device",
+    "usb-mouse,bus=usb.0,port=2",
+    "-device",
+    "ide-hd,drive=interno,bus=ide.1",
+];
+
+fn qemu(disk: &Path, variables: Option<&Path>, modern: bool) -> Res<Command> {
     let exe = find(
         "QEMU",
         "QEMU",
@@ -412,7 +433,11 @@ fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", firmware.display()))
         .arg("-drive")
-        .arg(format!("format=raw,index=1,media=disk,file={}", disk.display()));
+        .arg(if modern {
+            format!("if=none,id=pendrive,format=raw,file={}", disk.display())
+        } else {
+            format!("format=raw,index=1,media=disk,file={}", disk.display())
+        });
     if let Some(v) = variables {
         c.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", v.display()));
     }
@@ -421,7 +446,7 @@ fn qemu(disk: &Path, variables: Option<&Path>) -> Res<Command> {
 
 fn run() -> Res<()> {
     image()?;
-    qemu(Path::new("dist/fusao.img"), None)?.args(["-cpu", "max", "-m", "512", "-serial", "stdio"]).status()?;
+    qemu(Path::new("dist/fusao.img"), None, false)?.args(["-cpu", "max", "-m", "512", "-serial", "stdio"]).status()?;
     Ok(())
 }
 
@@ -429,7 +454,8 @@ fn run() -> Res<()> {
 /// resultado do autoteste de cada uma.
 fn test() -> Res<()> {
     let programs = build()?;
-    let configs = [("basica", "qemu64", "128"), ("completa", "max", "512"), ("6gib", "max", "6144")];
+    let configs =
+        [("basica", "qemu64", "128"), ("completa", "max", "512"), ("6gib", "max", "6144"), ("pendrive", "max", "512")];
     let mut running = vec![];
     for (name, cpu, mem) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
@@ -439,11 +465,21 @@ fn test() -> Res<()> {
         let vars = PathBuf::from(format!("target/teste-{name}.vars"));
         files::copy(firmware_variables()?, &vars)?;
         let foreign = PathBuf::from(format!("target/teste-{name}-alheio.img"));
-        write_foreign(&foreign)?;
+        let modern = name == "pendrive";
+        if modern {
+            // Quem inicia por pendrive não pode ter nem um Fusao instalado alterado.
+            write_disk(&foreign, &programs, "")?;
+        } else {
+            write_foreign(&foreign)?;
+        }
         let foreign_before = files::read(&foreign)?;
-        let child = qemu(&disk, Some(&vars))?
-            .arg("-drive")
-            .arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()))
+        let mut machine = qemu(&disk, Some(&vars), modern)?;
+        if modern {
+            machine.arg("-drive").arg(format!("if=none,id=interno,format=raw,file={}", foreign.display())).args(MODERN);
+        } else {
+            machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign.display()));
+        }
+        let child = machine
             .args(["-cpu", cpu, "-m", mem, "-display", "none", "-no-reboot"])
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .arg("-serial")
