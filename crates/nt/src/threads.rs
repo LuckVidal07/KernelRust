@@ -57,6 +57,11 @@ pub fn deadline(at: u64, sys: &mut dyn Services) -> Result<Option<u64>, u32> {
     })
 }
 
+/// Um bit para cada núcleo do processador.
+fn all_cores(sys: &dyn Services) -> u64 {
+    u64::MAX >> (64 - sys.cores().clamp(1, 64))
+}
+
 impl NtProcess {
     /// Guarda um objeto novo e entrega o handle em `out`. Se já houver um com o nome pedido
     /// em `attributes`, entrega o existente e avisa pelo código.
@@ -512,10 +517,49 @@ impl NtProcess {
         }
         let mut b = [0; 48];
         b[..4].copy_from_slice(&exit.unwrap_or(STILL_ACTIVE).to_le_bytes());
-        for (at, v) in [(8, teb), (16, pid.into()), (24, id.into()), (32, 1)] {
+        let cores = if pid == sys.pid() { sys.affinity(id) } else { None }.unwrap_or(all_cores(sys));
+        for (at, v) in [(8, teb), (16, pid.into()), (24, id.into()), (32, cores)] {
             b[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         sys.memory().write(a.0.r8, &b).map_err(code)
+    }
+
+    /// Em que núcleos as threads rodam: (thread ou zero para todas as deste processo, máscara
+    /// nova ou zero para só consultar, saída com [a anterior, a de todos os núcleos, número do núcleo atual]).
+    pub fn affinity(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        let pid = sys.pid();
+        let threads: Vec<u32> = if a.0.r10 == 0 {
+            self.world.with(|w| {
+                w.objects()
+                    .filter_map(|o| match o {
+                        Object::Thread { id, life, .. } if life.pid == pid => Some(*id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        } else {
+            let id = self.object(a.0.r10, sys)?;
+            self.world.with(|w| match w.get(id)? {
+                Object::Thread { id, life, .. } if life.pid == pid => Ok(alloc::vec![*id]),
+                Object::Thread { .. } => Err(status::NOT_SUPPORTED),
+                _ => Err(status::OBJECT_TYPE_MISMATCH),
+            })?
+        };
+        let all = all_cores(sys);
+        // As que já terminaram não contam.
+        let before = threads.iter().filter_map(|&t| sys.affinity(t)).fold(0, |m, t| m | t);
+        let mut out = [0; 24];
+        out[..8].copy_from_slice(&before.to_le_bytes());
+        out[8..16].copy_from_slice(&all.to_le_bytes());
+        out[16..].copy_from_slice(&u64::from(sys.core()).to_le_bytes());
+        sys.memory().write(a.0.r8, &out).map_err(code)?;
+        if a.0.rdx & !all != 0 {
+            return Err(status::INVALID_PARAMETER);
+        }
+        if a.0.rdx != 0 {
+            threads.into_iter().for_each(|t| _ = sys.set_affinity(t, a.0.rdx));
+        }
+        Ok(())
     }
 
     /// `DuplicateHandle`, entre quaisquer dois processos de Windows.
@@ -737,5 +781,20 @@ mod tests {
         s.write(at, &[1]).unwrap();
         assert_eq!(wait(&mut p, &mut s, 4), ret(0));
         assert_eq!(go(&mut p, &mut s, 4, Call::WaitOnAddress, &[at + 1, same, 4, 0]), ret(status::INVALID_PARAMETER));
+    }
+
+    #[test]
+    fn affinity() {
+        let (mut p, mut s) = setup();
+        let mut ask = |h, mask| {
+            let r = go(&mut p, &mut s, 7, Call::Affinity, &[h, mask, AREA]);
+            (r, read_u64(&mut s, AREA).unwrap(), read_u64(&mut s, AREA + 8).unwrap())
+        };
+        assert_eq!(ask(CURRENT_THREAD, 0), (ret(0), 0xf, 0xf));
+        assert_eq!(ask(CURRENT_THREAD, 2), (ret(0), 0xf, 0xf));
+        assert_eq!(ask(0, 0x12), (ret(status::INVALID_PARAMETER), 2, 0xf)); // só há quatro núcleos
+        assert_eq!(ask(0, 4), (ret(0), 2, 0xf));
+        assert_eq!(ask(0, 0), (ret(0), 4, 0xf));
+        assert_eq!(ask(0x9999, 0).0, ret(status::INVALID_HANDLE));
     }
 }

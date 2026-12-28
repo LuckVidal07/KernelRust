@@ -1,11 +1,12 @@
 //! Trava que também desliga interrupções, para poder ser usada tanto no código
-//! comum quanto nos tratadores de interrupção.
+//! comum quanto nos tratadores de interrupção. Entre núcleos, quem garante a exclusão é a
+//! vez no kernel, em `arch::cores`.
 
-use crate::arch::{cpu, timer};
+use crate::arch::{cores, cpu, timer};
 use crate::process;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub struct Lock<T> {
     held: AtomicBool,
@@ -24,6 +25,8 @@ pub struct Guard<'a, T> {
 /// interrupções continuam ligadas ou não como estavam. Não use em interrupções.
 pub struct Mutex<T> {
     busy: AtomicBool,
+    /// Número da thread dona.
+    owner: AtomicU32,
     value: UnsafeCell<T>,
 }
 
@@ -34,14 +37,20 @@ pub struct MutexGuard<'a, T>(&'a Mutex<T>);
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { busy: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Self { busy: AtomicBool::new(false), owner: AtomicU32::new(0), value: UnsafeCell::new(value) }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {
         while self.busy.swap(true, Ordering::Acquire) {
-            // O dono é outra tarefa, sempre pronta para rodar.
-            assert!(process::yield_now(), "trava pedida duas vezes pela mesma tarefa");
+            let owner = self.owner.load(Ordering::Relaxed);
+            assert!(owner != process::thread(), "trava pedida duas vezes pela mesma tarefa");
+            // O dono é outra tarefa, sempre pronta para rodar. Se ela já está em outro núcleo, à
+            // espera de um aparelho, só continua se este sair do kernel; ceder a vez a outras
+            // tarefas daqui não basta.
+            cores::give_way();
+            process::yield_now();
         }
+        self.owner.store(process::thread(), Ordering::Relaxed);
         MutexGuard(self)
     }
 }
@@ -109,7 +118,8 @@ impl<T> Drop for Guard<'_, T> {
     }
 }
 
-/// Espera `done` por até `ticks`, com o relógio andando e cedendo a vez a cada tique.
+/// Espera `done` por até `ticks`, com o relógio andando e os outros núcleos livres para usar
+/// o kernel, e cedendo a vez neste a cada tique.
 pub fn wait(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let irq = cpu::disable_interrupts();
@@ -124,7 +134,7 @@ pub fn wait(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
             // Outra tarefa pode ter usado todo esse tempo.
             break done();
         }
-        core::hint::spin_loop();
+        cores::give_way();
         if LAST.load(Ordering::Relaxed) != now {
             process::yield_now();
             LAST.store(timer::ticks(), Ordering::Relaxed);

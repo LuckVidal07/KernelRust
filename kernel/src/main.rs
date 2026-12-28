@@ -58,6 +58,10 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
 
     let reference = arch::start_interrupts(info.rsdp);
     println!("Relógio    {} Hz, acertado por: {reference}", arch::timer::HZ);
+    arch::start_others(info.low);
+    if arch::cores::count() > 1 {
+        println!("Núcleos    {} em uso", arch::cores::count());
+    }
     usb::init();
     for name in usb::describe() {
         println!("USB        {name}");

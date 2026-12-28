@@ -434,21 +434,44 @@ impl LinuxProcess {
                 Ok(t)
             }
             218 => self.threads.set_clear(a, sys), // set_tid_address
-            // Um só núcleo e uma só política, que não podem ser trocados.
-            144 | 203 => Ok(0),
+            // Uma só política, que não pode ser trocada.
+            144 => Ok(0),
+            203 => {
+                let thread = if a == 0 { sys.thread() } else { a as u32 };
+                sys.affinity(thread).ok_or(Srch)?;
+                // Os bits que faltarem são de núcleos que não existem.
+                let mut mask = [0; 8];
+                let len = b.min(8) as usize;
+                sys.memory().read(c, &mut mask[..len])?;
+                if sys.set_affinity(thread, u64::from_le_bytes(mask)) { Ok(0) } else { Err(Inval) }
+            }
             143 => optional(sys.memory(), b, &[0; 4]),
             145 => Ok(0),
             204 => {
                 if b < 8 {
                     return Err(Inval);
                 }
-                sys.memory().write(c, &1u64.to_le_bytes())?;
+                let thread = if a == 0 { sys.thread() } else { a as u32 };
+                let mask = sys.affinity(thread).ok_or(Srch)?;
+                sys.memory().write(c, &mask.to_le_bytes())?;
                 Ok(8)
             }
             309 => {
-                optional(sys.memory(), a, &[0; 4])?;
+                let core = sys.core();
+                optional(sys.memory(), a, &core.to_le_bytes())?;
                 optional(sys.memory(), b, &[0; 4])
             }
+            // membarrier: consulta, e a versão que vale só para este processo, com o registro
+            // que a antecede.
+            324 => match (a, b) {
+                (0, 0) => Ok(0x18),
+                (0x10, 0) => Ok(0),
+                (8, 0) => {
+                    sys.barrier();
+                    Ok(0)
+                }
+                _ => Err(Inval),
+            },
             137 => {
                 self.files.exists(CWD, a, sys)?;
                 self.files.statfs(b, sys)
@@ -509,26 +532,11 @@ impl LinuxProcess {
             // splice, tee e vmsplice: quem chama volta a ler e escrever.
             275 | 276 | 278 => Err(Inval),
             // Conhecidas e propositalmente ausentes: capacidades, NUMA, memfd_create, io_uring,
-            // landlock, timer_create, inotify, signalfd, mremap, sendfile, membarrier,
+            // landlock, timer_create, inotify, signalfd, mremap, sendfile,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
-            125
-            | 126
-            | 237..=239
-            | 319
-            | 425
-            | 444
-            | 222
-            | 253
-            | 294
-            | 282
-            | 289
-            | 25
-            | 40
-            | 324
-            | 326
-            | 332
-            | 334
-            | 435 => Err(Nosys),
+            125 | 126 | 237..=239 | 319 | 425 | 444 | 222 | 253 | 294 | 282 | 289 | 25 | 40 | 326 | 332 | 334 | 435 => {
+                Err(Nosys)
+            }
             n => {
                 sys.log_unknown(n);
                 Err(Nosys)
