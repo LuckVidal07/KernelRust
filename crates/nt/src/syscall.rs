@@ -267,6 +267,7 @@ impl NtProcess {
             Call::SetTimer => self.set_timer(a, sys),
             Call::Video => crate::video::call(a, sys),
             Call::Window => crate::window::call(a, sys),
+            Call::Sound => crate::sound::call(a, sys),
             Call::ResetEvent => self.change_event(a, false, sys),
             Call::CreateMutant => self.create_mutex(a, sys),
             Call::ReleaseMutant => self.release_mutex(a, sys),
@@ -328,6 +329,11 @@ impl NtProcess {
             Call::QuerySystemTime => {
                 let t = system_time(sys);
                 sys.memory().write(r.r10, &t.to_le_bytes()).map_err(code)
+            }
+            Call::Ram => {
+                let (total, free) = sys.ram();
+                sys.memory().write(r.r10, &total.to_le_bytes()).map_err(code)?;
+                sys.memory().write(r.r10 + 8, &free.to_le_bytes()).map_err(code)
             }
             Call::QueryPerformanceCounter => {
                 let t = sys.uptime_ns() / 100;

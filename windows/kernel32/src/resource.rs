@@ -130,7 +130,7 @@ impl Image {
         // Sem o idioma pedido: português, inglês, o que não tem idioma e, por fim, o primeiro.
         let rank = |id: usize| match (id as u16, id & 0x3ff) {
             (l, _) if l == language && l != 0 => 0,
-            (locale::PORTUGUESE, _) => 1,
+            (regional::PORTUGUESE, _) => 1,
             (_, 0x16) => 2,
             (0x409, _) => 3,
             (_, 9) => 4,

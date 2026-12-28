@@ -1151,6 +1151,19 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetDiskFreeSpaceExA(
+    name: *const u8,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    // SAFETY: contrato da função.
+    unsafe {
+        let wide = (!name.is_null()).then(|| widen(name));
+        GetDiskFreeSpaceExW(wide.as_ref().map_or(null(), |w| w.as_ptr()), available, total, free)
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetVolumeInformationW(
     root: *const u16,
     name: *mut u16,

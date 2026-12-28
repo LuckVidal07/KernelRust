@@ -443,6 +443,11 @@ pub extern "C" fn _set_new_handler(f: usize) -> usize {
 pub extern "C" fn _query_new_handler() -> usize {
     NEW_HANDLER.load(Ordering::Relaxed)
 }
+/// Um estouro de pilha encerra o programa: nunca há o que recompor.
+#[unsafe(no_mangle)]
+pub extern "C" fn _resetstkoflw() -> i32 {
+    0
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn _set_new_mode(mode: i32) -> i32 {
     NEW_MODE.swap(mode as usize, Ordering::Relaxed) as i32

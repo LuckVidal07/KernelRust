@@ -195,7 +195,7 @@ impl Bitmap {
 fn default_masks(bpp: u32) -> [u32; 3] {
     if bpp == 16 { M555 } else { M888 }
 }
-fn default_palette(bpp: u32) -> Rc<[u32]> {
+pub fn default_palette(bpp: u32) -> Rc<[u32]> {
     match bpp {
         1 => Rc::new(MONO),
         4 => Rc::new([
