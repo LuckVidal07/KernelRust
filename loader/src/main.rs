@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use base::bootinfo::{BootInfo, Framebuffer, MAGIC, MAX_NAME, PixelOrder, Program, Region, unix_time};
+use base::bootinfo::{BootInfo, Framebuffer, LOW_PAGES, MAGIC, MAX_NAME, PixelOrder, Program, Region, unix_time};
 use base::elf::{Elf, Segment};
 use base::layout::*;
 use base::paging::{COMBINED, Mapper, NO_EXEC, Phys, Table, WRITE};
@@ -231,6 +231,9 @@ fn main() -> Status {
     let info = unsafe { &mut *info_ptr };
     info.magic = MAGIC;
     info.framebuffer = framebuffer(&mut m);
+    // Só o firmware sabe que partes do primeiro MiB são mesmo memória livre.
+    info.low = boot::allocate_pages(AllocateType::MaxAddress(0xf_ffff), MemoryType::LOADER_DATA, LOW_PAGES as usize)
+        .map_or(0, |p| p.as_ptr() as u64);
     info.kernel_phys = kernel_phys;
     info.kernel_size = kernel_size;
     info.rsdp = uefi::system::with_config_table(|t| {
@@ -261,7 +264,7 @@ fn main() -> Status {
     // SAFETY: nenhum protocolo do firmware permanece aberto nem é usado depois.
     let map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
     for d in map.entries().filter(|d| is_free_after_exit(d.ty)) {
-        // O primeiro MiB fica reservado para, mais tarde, acordar outros núcleos.
+        // O primeiro MiB fica de fora: há firmware que o usa sem dizer.
         let start = d.phys_start.max(0x10_0000);
         info.push_region(Region { start, end: d.phys_start + d.page_count * PAGE });
     }

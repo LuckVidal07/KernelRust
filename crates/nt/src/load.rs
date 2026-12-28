@@ -25,7 +25,6 @@ const ENVIRONMENT: &[&str] = &[
     "SystemDrive=C:",
     "PATHEXT=.COM;.EXE;.BAT;.CMD",
     "ComSpec=C:\\Windows\\System32\\cmd.exe",
-    "NUMBER_OF_PROCESSORS=1",
     "PROCESSOR_ARCHITECTURE=AMD64",
     "OS=Windows_NT",
 ];
@@ -39,9 +38,10 @@ pub fn load(
     host: &mut dyn Host,
     world: &'static World,
 ) -> Result<Program, LoadError> {
+    let cores = host.cores();
     let variables = match (&launch.env, launch.from) {
         (Some(env), Personality::Nt) => env.iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect(),
-        (env, _) => translate(env.as_deref().unwrap_or_default()),
+        (env, _) => translate(env.as_deref().unwrap_or_default(), cores),
     };
     let texts = Texts {
         folder: windows(&launch.cwd, true).encode_utf16().collect(),
@@ -73,7 +73,7 @@ pub fn load(
     let mut write = |offset: usize, v: &[u8]| mem.write(at + offset as u64, v);
     write(peb::IMAGE_BASE, &base.to_le_bytes())?;
     write(peb::PARAMETERS, &params_at.to_le_bytes())?;
-    write(peb::PROCESSORS, &1u32.to_le_bytes())?;
+    write(peb::PROCESSORS, &cores.to_le_bytes())?;
     write(peb::OS_MAJOR, &VERSION.0.to_le_bytes())?;
     write(peb::OS_MINOR, &VERSION.1.to_le_bytes())?;
     write(peb::OS_BUILD, &VERSION.2.to_le_bytes())?;
@@ -107,8 +107,9 @@ const MAX_LINE: usize = 32767;
 
 /// Variáveis para um programa iniciado pelo console ou por um de Linux: as de costume, e as
 /// outras que quem o iniciou tinha. As pastas de PATH são somadas às do sistema.
-fn translate(env: &[Vec<u8>]) -> Vec<String> {
+fn translate(env: &[Vec<u8>], cores: u32) -> Vec<String> {
     let mut out: Vec<String> = ENVIRONMENT.iter().map(|v| String::from(*v)).collect();
+    out.push(alloc::format!("NUMBER_OF_PROCESSORS={cores}"));
     for v in env {
         let v = String::from_utf8_lossy(v);
         let Some((name, value)) = v.split_once('=') else { continue };
@@ -255,7 +256,7 @@ mod tests {
             None => args.push(String::from_utf16(&core::mem::take(&mut now)).unwrap().into_bytes()),
         });
         assert_eq!(args, request().args);
-        let env = translate(&request().env.unwrap());
+        let env = translate(&request().env.unwrap(), 4);
         assert_eq!(env[0], r"PATH=C:\Windows\System32;C:\um;C:\");
         assert!(env.contains(&"X=1".into()) && !env.contains(&"temp=nada".into()));
         assert_eq!(command_line(&[b"/x y/a.exe".to_vec()]), r#""C:\x y\a.exe""#);

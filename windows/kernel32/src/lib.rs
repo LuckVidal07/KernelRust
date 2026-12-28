@@ -171,6 +171,8 @@ mod nt {
         pub fn FusaoCreateNamedPipe(out: *mut u64, object: *const [usize; 6], open: u32, pipe: u32, max: u32) -> u32;
         pub fn FusaoWaitPipe(object: *const [usize; 6], deadline: *const i64) -> u32;
         pub fn FusaoCancelIo(h: u64, iosb: usize, own: u32) -> u32;
+        pub fn FusaoBarrier() -> u32;
+        pub fn FusaoAffinity(thread: u64, mask: u64, out: *mut [u64; 3]) -> u32;
         pub fn FusaoWaitIo(iosb: usize, deadline: *const i64) -> u32;
         pub fn FusaoCreateJob(out: *mut u64, object: *const [usize; 6]) -> u32;
         pub fn FusaoAssignJob(job: u64, process: u64, query: u32) -> u32;
@@ -299,6 +301,20 @@ pub extern "system" fn GetCurrentThreadId() -> u32 {
     teb(teb_at::THREAD_ID) as u32
 }
 
+/// Núcleos do processador.
+fn processors() -> u32 {
+    // SAFETY: o PEB vive tanto quanto o processo.
+    unsafe { ((teb(teb_at::PEB) + peb::PROCESSORS) as *const u32).read() }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GetActiveProcessorCount(group: u16) -> u32 {
+    if group == 0 || group == u16::MAX { processors() } else { fail(error::INVALID_PARAMETER) as u32 }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn GetMaximumProcessorCount(group: u16) -> u32 {
+    GetActiveProcessorCount(group)
+}
+
 /// SYSTEM_INFO.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetSystemInfo(out: *mut u8) {
@@ -309,8 +325,8 @@ pub unsafe extern "system" fn GetSystemInfo(out: *mut u8) {
         out.add(4).cast::<u32>().write(4096);
         out.add(8).cast::<u64>().write(0x1_0000);
         out.add(16).cast::<u64>().write(0x7fff_fffe_ffff);
-        out.add(24).cast::<u64>().write(1);
-        out.add(32).cast::<u32>().write(1);
+        out.add(24).cast::<u64>().write(u64::MAX >> (64 - processors().clamp(1, 64)));
+        out.add(32).cast::<u32>().write(processors());
         out.add(36).cast::<u32>().write(8664);
         out.add(40).cast::<u32>().write(0x1_0000);
     }

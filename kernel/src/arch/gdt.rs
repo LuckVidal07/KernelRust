@@ -1,8 +1,13 @@
 //! Segmentos e pilhas de emergência.
 //!
+//! A tabela é uma só para todos os núcleos. O que cada um tem de seu é o TSS, e o seletor
+//! dele serve também para um núcleo saber qual é.
+//!
 //! A ordem dos segmentos de usuário (dados antes de código) é a exigida pela
 //! instrução `sysret`, que as duas camadas de compatibilidade usarão.
 
+use super::cores;
+use alloc::boxed::Box;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 
@@ -10,7 +15,9 @@ pub const KERNEL_CODE: u16 = 0x08;
 pub const KERNEL_DATA: u16 = 0x10;
 pub const USER_DATA: u16 = 0x18 | 3;
 pub const USER_CODE: u16 = 0x20 | 3;
+/// Do primeiro núcleo. Cada descritor ocupa duas entradas.
 const TSS: u16 = 0x28;
+const ENTRIES: usize = 5 + 2 * cores::MAX;
 
 /// Pilhas separadas (IST) para falhas em que a pilha atual pode estar ruim.
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -34,30 +41,31 @@ const _: () = assert!(size_of::<Tss>() == 104);
 struct Stack(UnsafeCell<[u8; EMERGENCY_STACK]>);
 
 struct Global<T>(UnsafeCell<T>);
-// SAFETY: escritos uma única vez em `init`, com um só núcleo e sem interrupções;
-// depois, só o processador os usa.
+// SAFETY: cada parte é escrita pelo primeiro núcleo antes de o dono dela começar; depois,
+// só o dono a usa.
 unsafe impl<T> Sync for Global<T> {}
 unsafe impl Sync for Stack {}
 
 static STACKS: [Stack; 3] = [const { Stack(UnsafeCell::new([0; EMERGENCY_STACK])) }; 3];
-static TSS_DATA: Global<Tss> = Global(UnsafeCell::new(Tss {
-    _r0: 0,
-    rsp: [0; 3],
-    _r1: 0,
-    ist: [0; 7],
-    _r2: 0,
-    _r3: 0,
-    iomap: size_of::<Tss>() as u16,
+static TASKS: [Global<Tss>; cores::MAX] = [const {
+    Global(UnsafeCell::new(Tss {
+        _r0: 0,
+        rsp: [0; 3],
+        _r1: 0,
+        ist: [0; 7],
+        _r2: 0,
+        _r3: 0,
+        iomap: size_of::<Tss>() as u16,
+    }))
+}; cores::MAX];
+static GDT: Global<[u64; ENTRIES]> = Global(UnsafeCell::new({
+    let mut t = [0; ENTRIES];
+    t[1] = 0x00af_9b00_0000_ffff; // código do kernel
+    t[2] = 0x00cf_9300_0000_ffff; // dados do kernel
+    t[3] = 0x00cf_f300_0000_ffff; // dados do usuário
+    t[4] = 0x00af_fb00_0000_ffff; // código do usuário
+    t
 }));
-static GDT: Global<[u64; 7]> = Global(UnsafeCell::new([
-    0,
-    0x00af_9b00_0000_ffff, // código do kernel
-    0x00cf_9300_0000_ffff, // dados do kernel
-    0x00cf_f300_0000_ffff, // dados do usuário
-    0x00af_fb00_0000_ffff, // código do usuário
-    0,
-    0, // TSS (duas entradas)
-]));
 
 #[repr(C, packed)]
 pub struct TablePointer {
@@ -65,29 +73,47 @@ pub struct TablePointer {
     pub base: u64,
 }
 
-/// Pilha que o processador usa ao entrar no kernel vindo de um programa.
-pub fn set_kernel_stack(top: u64) {
-    // SAFETY: chamado com interrupções desligadas; o processador só lê este campo
-    // na próxima entrada.
-    unsafe { (&raw mut (*TSS_DATA.0.get()).rsp[0]).write_unaligned(top) }
+/// Pilha que o núcleo `core` usa ao entrar no kernel vindo de um programa.
+pub fn set_kernel_stack(core: usize, top: u64) {
+    // SAFETY: chamado pelo próprio núcleo, com interrupções desligadas; o processador só lê
+    // este campo na próxima entrada.
+    unsafe { (&raw mut (*TASKS[core].0.get()).rsp[0]).write_unaligned(top) }
 }
 
-pub fn init() {
-    // SAFETY: ver `Global`. Os seletores carregados existem na nova tabela.
+/// Núcleo a quem pertence um seletor de TSS.
+pub fn core_of(selector: u16) -> usize {
+    usize::from(selector.saturating_sub(TSS) / 16)
+}
+
+/// Monta o TSS e as pilhas de emergência de um núcleo que ainda não começou.
+pub fn prepare(core: usize) {
+    let stacks = match core {
+        // O primeiro núcleo começa antes de haver memória dinâmica.
+        0 => &STACKS,
+        _ => &*Box::leak(Box::new([const { Stack(UnsafeCell::new([0; EMERGENCY_STACK])) }; 3])),
+    };
+    // SAFETY: ver `Global`.
     unsafe {
         let mut ist = [0; 7];
-        for (slot, s) in ist.iter_mut().zip(&STACKS) {
+        for (slot, s) in ist.iter_mut().zip(stacks) {
             *slot = s.0.get() as u64 + EMERGENCY_STACK as u64;
         }
-        (*TSS_DATA.0.get()).ist = ist;
+        let tss = TASKS[core].0.get();
+        (*tss).ist = ist;
 
-        let base = TSS_DATA.0.get() as u64;
+        let base = tss as u64;
         let limit = size_of::<Tss>() as u64 - 1;
-        let gdt = &mut *GDT.0.get();
-        gdt[5] = limit | (base & 0xff_ffff) << 16 | 0x89 << 40 | (base >> 24 & 0xff) << 56;
-        gdt[6] = base >> 32;
+        let gdt = GDT.0.get().cast::<u64>().add(5 + 2 * core);
+        gdt.write(limit | (base & 0xff_ffff) << 16 | 0x89 << 40 | (base >> 24 & 0xff) << 56);
+        gdt.add(1).write(base >> 32);
+    }
+}
 
-        let ptr = TablePointer { limit: size_of_val(gdt) as u16 - 1, base: gdt.as_ptr() as u64 };
+/// Passa este núcleo, que é o `core`, a usar a tabela.
+pub fn load(core: usize) {
+    // SAFETY: os seletores carregados existem na tabela, e `prepare` já fez os deste núcleo.
+    unsafe {
+        let ptr = TablePointer { limit: size_of::<[u64; ENTRIES]>() as u16 - 1, base: GDT.0.get() as u64 };
         asm!(
             "lgdt [{ptr}]",
             "push {code}",
@@ -105,7 +131,7 @@ pub fn init() {
             code = in(reg) u64::from(KERNEL_CODE),
             data = in(reg) u32::from(KERNEL_DATA),
             zero = in(reg) 0u32,
-            tss = in(reg) TSS,
+            tss = in(reg) TSS + 16 * core as u16,
             tmp = out(reg) _,
         );
     }

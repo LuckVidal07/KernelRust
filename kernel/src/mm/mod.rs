@@ -87,7 +87,10 @@ fn with_tables<R>(f: impl FnOnce(&mut Mapper<Window>) -> R) -> R {
 
 /// Mapeia um quadro como dados do kernel (sem execução).
 pub fn map_page(virt: u64, phys: u64) -> Result<(), MapError> {
-    with_tables(|m| m.map(virt, phys, PAGE, WRITE | NO_EXEC, false))
+    let result = with_tables(|m| m.map(virt, phys, PAGE, WRITE | NO_EXEC, false));
+    // Se o endereço já teve outro dono, que outro núcleo desfez, este ainda pode lembrar dele.
+    cpu::flush_page(virt);
+    result
 }
 
 /// Mapeia registradores de um dispositivo e devolve o endereço virtual.
@@ -137,6 +140,7 @@ fn grow_heap(min: u64) -> bool {
     true
 }
 
+/// Os outros núcleos não ficam sabendo: ver `cores::flush_others`.
 pub fn unmap_page(virt: u64) -> Option<u64> {
     let phys = with_tables(|m| m.unmap(virt));
     cpu::flush_page(virt);
