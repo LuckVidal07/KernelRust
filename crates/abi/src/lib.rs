@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod io;
 mod life;
+pub mod local;
 pub mod net;
 pub mod section;
 #[cfg(feature = "testing")]
@@ -380,7 +381,7 @@ pub trait Subsystem: Sync {
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
     /// O último programa da sandbox `number` terminou: o que só eles dividiam pode sumir.
-    fn emptied(&self, _number: u32) {}
+    fn emptied(&self, _number: u32, _sys: &mut dyn Common) {}
     /// Caminho de outro executável que precisa ser carregado junto com `image`.
     fn interpreter(&self, _image: &[u8]) -> Result<Option<String>, LoadError> {
         Ok(None)

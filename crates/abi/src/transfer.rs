@@ -45,7 +45,8 @@ impl Parts {
             (n > 0).then_some((base.wrapping_add(cut), n as usize))
         })
     }
-    fn gather(&self, mem: &mut dyn Memory, skip: u64) -> Result<Vec<u8>, MemError> {
+    /// Até uma parte dos dados do programa, a partir de `skip`.
+    pub fn gather(&self, mem: &mut dyn Memory, skip: u64) -> Result<Vec<u8>, MemError> {
         let mut out = Vec::new();
         for (at, n) in self.after(skip, PART) {
             let start = out.len();
@@ -54,7 +55,7 @@ impl Parts {
         }
         Ok(out)
     }
-    fn scatter(&self, mem: &mut dyn Memory, skip: u64, mut data: &[u8]) -> Result<(), MemError> {
+    pub fn scatter(&self, mem: &mut dyn Memory, skip: u64, mut data: &[u8]) -> Result<(), MemError> {
         for (at, n) in self.after(skip, data.len()) {
             let (now, rest) = data.split_at(n);
             mem.write(at, now)?;

@@ -7,6 +7,7 @@ extern crate alloc;
 mod events;
 mod files;
 mod load;
+mod local;
 mod locks;
 mod memory;
 mod processes;
@@ -15,7 +16,7 @@ mod sockets;
 mod syscall;
 mod threads;
 
-use abi::{Host, Launch, LoadError, Memory, Personality, Program, Subsystem};
+use abi::{Common, Host, Launch, LoadError, Memory, Personality, Program, Subsystem};
 use alloc::string::String;
 
 pub struct Linux;
@@ -30,8 +31,9 @@ impl Subsystem for Linux {
     fn ready(&self) -> bool {
         true
     }
-    fn emptied(&self, sandbox: u32) {
+    fn emptied(&self, sandbox: u32, sys: &mut dyn Common) {
         memory::forget(sandbox);
+        local::forget(sandbox, sys);
     }
     fn interpreter(&self, image: &[u8]) -> Result<Option<String>, LoadError> {
         load::interpreter(image)

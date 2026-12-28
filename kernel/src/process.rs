@@ -470,7 +470,8 @@ fn end_process() {
     let last = number != 0 && s.processes.iter().all(|r| r.life.sandbox != number);
     drop(s);
     if last {
-        SUBSYSTEMS.iter().for_each(|s| s.emptied(number));
+        let mut ending = Ending(sandbox::view(process.sandbox.as_ref()), net::View::new(process.sandbox.as_ref()));
+        SUBSYSTEMS.iter().for_each(|s| s.emptied(number, &mut ending));
     }
 }
 

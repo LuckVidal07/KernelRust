@@ -1,11 +1,11 @@
 //! `epoll`, `eventfd` e `timerfd`.
 
-use crate::files::{At, Table};
+use crate::files::Table;
+use crate::local;
 use crate::syscall::{Errno, LinuxProcess, NS, Res, pair, read_words, realtime};
 use Errno::*;
 use abi::io::{Counter, Kind, Locked, Open, Peek, Position, Watch};
 use abi::{Services, SyscallRegs};
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -47,10 +47,7 @@ impl Ready {
     /// O que relatar a quem pediu `wanted`.
     pub fn events(self, wanted: u32) -> u32 {
         let on = |yes, bits| if yes { bits } else { 0 };
-        wanted
-            & (on(self.read, bits::READ)
-                | on(self.write, bits::WRITE)
-                | on(self.ended || self.closed, bits::READ_HANGUP))
+        wanted & (on(self.read, bits::READ) | on(self.write, bits::WRITE) | on(self.ended, bits::READ_HANGUP))
             | on(self.closed, bits::HANGUP)
             | on(self.broken, bits::ERROR)
     }
@@ -77,12 +74,13 @@ pub fn ready(o: &Open, alarm: &Cell<Option<u64>>, depth: u32, sys: &mut dyn Serv
                 ended: closed,
             }
         }
+        Kind::Local(l) => local::ready(l),
         Kind::Socket(s) => {
             let st = sys.net().status(s.id);
             Ready {
                 read: st.read,
                 write: st.write,
-                ended: st.ended,
+                ended: st.ended || st.closed,
                 closed: st.closed,
                 broken: st.error.is_some(),
                 changes: st.changes,
@@ -333,32 +331,7 @@ impl Table {
         list.with(|l| *l = watches);
         Ok(out)
     }
-
-    /// `socketpair`. Só a família local, em fluxo.
-    pub fn socket_pair(&mut self, family: u64, kind: u64, out: u64, sys: &mut dyn Services) -> Res {
-        const LOCAL: u64 = 1;
-        const STREAM: u64 = 1;
-        if family != LOCAL {
-            return Err(Afnosupport);
-        }
-        if kind & !(CLOEXEC | NONBLOCK) != STREAM {
-            return Err(Opnotsupp);
-        }
-        self.two(
-            abi::io::Ends::pair(false).map(|e| {
-                let at =
-                    Position { nonblocking: kind & NONBLOCK != 0, path: String::from(SOCKET), ..Position::default() };
-                Open::new(Kind::Pipe(Locked::new(e)), true, true, at)
-            }),
-            kind & CLOEXEC != 0,
-            out,
-            sys,
-        )
-    }
 }
-
-/// Marca, no lugar do caminho, os canos criados por `socketpair`.
-pub const SOCKET: &str = "socket:";
 
 impl LinuxProcess {
     /// `epoll_wait`, `epoll_pwait` e `epoll_pwait2`. A máscara de sinais é ignorada.
@@ -386,95 +359,5 @@ impl LinuxProcess {
             sys.memory().write(r.rsi + i as u64 * 12, &b)?;
         }
         if found.is_empty() && !expired { Err(Pending) } else { Ok(found.len() as u64) }
-    }
-
-    /// As chamadas de soquete que valem para um `socketpair`.
-    pub fn on_pair(&mut self, r: &SyscallRegs, open: &Open, sys: &mut dyn Services) -> Res {
-        const DONT_WAIT: u64 = 0x40;
-        const NO_SIGNAL: u64 = 0x4000;
-        const LOCAL: [u8; 2] = [1, 0];
-        if !open.at.with(|p| p.path == SOCKET) {
-            return Err(Notsock);
-        }
-        let ends = open.ends().ok_or(Notsock)?;
-        match r.rax {
-            // sendto, recvfrom, sendmsg e recvmsg, sem endereço nem dados extras.
-            44..=47 => {
-                let message = r.rax >= 46;
-                let flags = if message { r.rdx } else { r.r10 };
-                if flags & !(DONT_WAIT | NO_SIGNAL | CLOEXEC << 11) != 0 {
-                    return Err(Opnotsupp);
-                }
-                let (iov, count) = if message {
-                    let [_, _, iov, count, _, control, _] = read_words(sys.memory(), r.rsi)?;
-                    if r.rax == 46 && control != 0 {
-                        return Err(Opnotsupp); // enviar descritores
-                    }
-                    (iov, count)
-                } else {
-                    (0, 0)
-                };
-                let before = open.at.with(|p| {
-                    let before = p.nonblocking;
-                    p.nonblocking |= flags & DONT_WAIT != 0;
-                    before
-                });
-                let result = match r.rax {
-                    44 if flags & NO_SIGNAL != 0 => {
-                        let progress = &mut self.threads.of(sys).progress;
-                        self.files.write(r.rdi, r.rsi, r.rdx, At::Current, progress, sys)
-                    }
-                    44 => self.write(r.rdi, r.rsi, r.rdx, At::Current, sys),
-                    45 => self.files.read(r.rdi, r.rsi, r.rdx, At::Current, sys),
-                    _ => self.vector(r.rdi, iov, count, r.rax == 46, sys),
-                };
-                open.at.with(|p| p.nonblocking = before);
-                if r.rax == 47 && result.is_ok() {
-                    // Sem nome, sem dados extras e sem marcas.
-                    sys.memory().write(r.rsi + 8, &[0; 4])?;
-                    sys.memory().write(r.rsi + 40, &[0; 12])?;
-                }
-                result
-            }
-            48 => {
-                if r.rsi > 2 {
-                    return Err(Inval);
-                }
-                if r.rsi != 1
-                    && let Some(c) = ends.input
-                {
-                    c.close_reader();
-                }
-                if r.rsi != 0
-                    && let Some(c) = ends.output
-                {
-                    c.close_writer();
-                }
-                sys.notify();
-                Ok(0)
-            }
-            51 | 52 => {
-                let mut b = [0; 4];
-                sys.memory().read(r.rdx, &mut b)?;
-                let n = (u32::from_le_bytes(b) as usize).min(2);
-                sys.memory().write(r.rsi, &LOCAL[..n])?;
-                sys.memory().write(r.rdx, &2u32.to_le_bytes())?;
-                Ok(0)
-            }
-            55 => {
-                // Só tipo, erro e tamanhos, que são fixos.
-                let value: u32 = match (r.rsi, r.rdx) {
-                    (1, 3) => 1,
-                    (1, 4) => 0,
-                    (1, 7 | 8) => abi::io::CAPACITY as u32,
-                    _ => return Err(Noprotoopt),
-                };
-                sys.memory().write(r.r10, &value.to_le_bytes())?;
-                sys.memory().write(r.r8, &4u32.to_le_bytes())?;
-                Ok(0)
-            }
-            54 => Err(Noprotoopt),
-            _ => Err(Opnotsupp),
-        }
     }
 }
