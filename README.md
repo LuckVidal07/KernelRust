@@ -134,8 +134,7 @@ sistema diz qual é.
 
 Ainda não rodam os que usam `iostream` ou `locale` pela `msvcp140.dll` (como o
 clang-format), os que confiam ao Windows a conferência de certificados e os que usem OpenGL,
-DirectX ou objetos COM, como muitos dos programas grandes com janelas. As configurações que um
-programa grava no registro também se perdem, porque ele ainda não existe.
+DirectX ou objetos COM, como muitos dos programas grandes com janelas.
 O cmake e o ninja já compilam projetos em C com
 um compilador que rode aqui, como o TCC.
 
@@ -212,6 +211,7 @@ teste, por um defeito dele já corrigido.
 | `crates/net` | TCP/IP e soquetes, sobre a smoltcp |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/desktop` | Janelas: ordem, foco, molduras e composição da tela |
+| `crates/registro` | Registro do Windows: chaves, valores e o arquivo que os guarda |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |
 | `crates/abi` | Contrato entre o kernel e as camadas |

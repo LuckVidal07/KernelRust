@@ -208,11 +208,9 @@ programa. Pela leitura do código dele, o defeito é dele: não reconhece o fim 
 
 O que falta ou limita:
 
-- O registro está sempre vazio e recusa gravações: os programas não lembram as configurações.
 - Não há objetos COM. As janelas de abrir arquivo novas (`IFileOpenDialog`), arrastar e soltar e
   boa parte dos programas grandes dependem deles.
 - Não há temas (`uxtheme`), texto rico (`riched20`), impressoras, GDI+ nem DirectWrite.
-- Datas e números seguem o formato neutro do Windows, e não o brasileiro.
 - Fontes trazidas pelos programas são ignoradas, e só há letras latinas, gregas e cirílicas.
 
 Os sombreadores em `crates/venus/shaders` são compilados com

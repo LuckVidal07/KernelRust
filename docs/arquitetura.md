@@ -101,6 +101,23 @@ programa, só a de 64 processos por sandbox; o console é dividido por todos, e 
 em segundo plano pode ler o que for digitado nele; o espaço livre do disco é visível; quem
 está em uma pasta sem permissão recebe erro ao usar caminhos relativos.
 
+## Registro do Windows
+
+Cada programa tem o seu, em `AppData\Local\Fusao\registro.dat` da pasta do usuário, que na
+sandbox é a dele. Por isso o que um programa grava não chega aos outros, e ele pode gravar até em
+`HKEY_LOCAL_MACHINE`, como os instaladores fazem.
+
+- **Formato** (`crates/registro`): um diário. Cada mudança acrescenta um registro com
+  conferência ao fim do arquivo, e a árvore é refeita aplicando-os sobre as chaves que já vêm com
+  o sistema (`base.rs`). Uma gravação interrompida perde só a última mudança. Quando passa de
+  1 MiB e de quatro vezes o que guarda, o arquivo é refeito e trocado de uma vez.
+- **Funções** (`windows/outras/src/registry.rs`): as `Reg*` da `advapi32`. Um mutex com nome põe
+  em fila os processos da mesma sandbox, e cada um lê só o que os outros acrescentaram.
+
+Datas, números e idioma saem no formato do Brasil (`windows/kernel32/src/regional.rs`), ou no dos
+Estados Unidos para quem o pede. Esse formato é fixo: mudar `Control Panel\International` não o
+altera.
+
 ## Disco e arquivos
 
 Há drivers para controladores AHCI (SATA) e NVMe e para discos USB. Eles mandam um comando por
@@ -281,7 +298,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - Um arquivo mapeado na memória é uma cópia: as alterações voltam ao disco em
   `FlushViewOfFile` ou `UnmapViewOfFile`, e outro programa não as vê antes disso.
 - `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
-- Não há registro: toda consulta responde que a chave não existe.
+- O registro não avisa os programas de mudanças, não tem permissões por chave, e as chaves
+  temporárias (`REG_OPTION_VOLATILE`) também ficam no disco.
 - Só há a localidade "C", com UTF-8, e o fuso UTC.
 - `*` e `?` na linha de comando chegam ao programa sem expansão.
 - Permissões pedidas ao criar um arquivo ou pasta são conferidas, mas não guardadas,
@@ -335,7 +353,7 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
-3. Registro do Windows gravado em disco e objetos COM.
+3. Objetos COM.
 4. Vários núcleos.
 5. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
