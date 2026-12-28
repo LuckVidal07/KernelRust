@@ -698,12 +698,11 @@ impl Stack {
         if near.ip().is_unspecified() {
             near.set_ip(if near.is_ipv6() { Ipv6Addr::LOCALHOST.into() } else { Ipv4Addr::LOCALHOST.into() });
         }
-        let bound = self.entry(id)?.local.map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()));
-        let port = match bound {
+        let from = self.source(id, side, near.ip())?;
+        let port = match self.entry(id)?.local {
             Some(l) => l.port(),
             None => self.free_port(space, true, any(false), id)?,
         };
-        let from = bound.map(|l| l.ip()).filter(|ip| !ip.is_unspecified()).map(IpAddress::from);
         let h = self.new_tcp(side, ASKED)?;
         let s = self.sides.get_mut(&side).ok_or(Unreachable)?;
         let t = s.sockets.get_mut::<tcp::Socket>(h.1);
@@ -720,6 +719,22 @@ impl Stack {
         self.tune(id);
         self.refresh(id);
         Err(InProgress)
+    }
+
+    /// Endereço de onde o soquete sai por `side` até `to`: nenhum, se a pilha é quem escolhe. A
+    /// família tem de ser a de `bind`, e o endereço interno não vai para o cabo.
+    fn source(&mut self, id: SocketId, side: Where, to: IpAddr) -> Res<Option<IpAddress>> {
+        let bound = self.entry(id)?.local.map(|l| l.ip().to_canonical());
+        let Some(ip) = bound.filter(|ip| !ip.is_unspecified()) else { return Ok(None) };
+        if ip.is_ipv6() != to.is_ipv6() || ip.is_loopback() && side == Where::Cable {
+            return Err(Unreachable);
+        }
+        if !ip.is_multicast() {
+            return Ok(Some(ip.into()));
+        }
+        // Um endereço de grupo só serve para receber.
+        let own = self.sides.get(&side).and_then(|s| s.iface.get_source_address(&to.into()));
+        own.map(Some).ok_or(Unreachable)
     }
 
     fn connect_datagram(&mut self, id: SocketId, to: Option<SocketAddr>) -> Res<()> {
@@ -794,12 +809,12 @@ impl Stack {
             return Err(TooLong);
         }
         self.ensure_bound(id)?;
+        let from = self.source(id, side, near.ip())?;
         let e = self.entry(id)?;
-        let bound = e.local.map(|l| l.ip().to_canonical()).filter(|ip| !ip.is_unspecified());
         let Kind::Datagram { handles, .. } = &e.kind else { return Err(Invalid) };
         let h = *handles.iter().find(|h| h.0 == side).ok_or(Unreachable)?;
         let mut meta = udp::UdpMetadata::from(to_end(near));
-        meta.local_address = bound.map(IpAddress::from);
+        meta.local_address = from;
         match self.udp(h).send_slice(data, meta) {
             Ok(()) => Ok(data.len()),
             Err(udp::SendError::BufferFull) => {

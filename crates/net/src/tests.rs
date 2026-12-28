@@ -470,3 +470,68 @@ fn fix(f: &mut [u8]) {
     let c = sum(&[&false_head, &f[head..]]);
     f[place..place + 2].copy_from_slice(&c);
 }
+
+/// Nenhuma sequência de chamadas de um programa pode derrubar o kernel.
+#[test]
+fn any_call_in_any_order_is_harmless() {
+    const PLACES: [&str; 14] = [
+        "127.0.0.1",
+        "127.0.0.9",
+        "0.0.0.0",
+        "10.0.0.1",
+        "10.0.0.2",
+        "10.0.0.77",
+        "255.255.255.255",
+        "224.0.0.1",
+        "::1",
+        "::",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.2",
+        "fe80::ff:fe00:2",
+        "ff02::1",
+    ];
+    const SETTINGS: [Setting; 5] =
+        [Setting::Reuse, Setting::Broadcast, Setting::NoDelay, Setting::KeepAlive, Setting::OnlyV6];
+    let place = || {
+        let ip: IpAddr = PLACES[random() as usize % PLACES.len()].parse().unwrap();
+        SocketAddr::new(ip, [0, 7, 53, 53, 80, 80, 80, 65535][random() as usize % 8])
+    };
+    for round in 1..=100 {
+        let mut p = Pair::new(round * 77, 50, 50);
+        let mut open: [Vec<SocketId>; 2] = [vec![], vec![]];
+        for _ in 0..600 {
+            let side = random() as usize % 2;
+            let s = if side == 0 { &mut p.a } else { &mut p.b };
+            let all = &mut open[side];
+            let id = if all.is_empty() { SocketId(random() as u32) } else { all[random() as usize % all.len()] };
+            let mut buf = [0; 3000];
+            let n = random() as usize % buf.len();
+            match random() % 16 {
+                0 | 1 if all.len() < 12 => {
+                    let space = (random() % 3) as u32;
+                    all.extend(s.open(space, random() % 2 == 0, random() % 2 == 0));
+                }
+                0 => {
+                    all.retain(|&o| o != id);
+                    s.close(id);
+                }
+                1 | 2 => drop(s.bind(id, place())),
+                3 | 4 => drop(s.connect(id, (random() % 9 != 0).then(place))),
+                5 => drop(s.listen(id, random() as usize % 9)),
+                6 => all.extend(s.accept(id).map(|a| a.0)),
+                7 | 8 => drop(s.send(id, &buf[..n], (random() % 2 == 0).then(place))),
+                9 | 10 => drop(s.receive_from(id, &mut buf[..n], random() % 4 == 0)),
+                11 => drop(s.shutdown(id, random() % 2 == 0, random() % 2 == 0)),
+                12 => s.set(id, SETTINGS[random() as usize % 5], random() % 2 == 0),
+                13 => {
+                    let _ = (s.status(id), s.local(id), s.peer(id), s.take_error(id));
+                }
+                14 => drop(s.resolve((random() % 2) as u32, ["localhost", "a.b", "", "10.0.0.2"][n % 4], n % 5 == 0)),
+                _ => p.step(),
+            }
+        }
+        for (s, all) in [(&mut p.a, &open[0]), (&mut p.b, &open[1])] {
+            all.iter().for_each(|&id| s.close(id));
+        }
+    }
+}
