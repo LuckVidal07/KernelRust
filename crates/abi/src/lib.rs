@@ -9,8 +9,10 @@ extern crate alloc;
 
 pub mod io;
 mod life;
+pub mod net;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod transfer;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -148,6 +150,8 @@ pub trait Host {
 pub trait Common {
     /// Disco de dados. Sem disco, toda operação devolve `NoVolume`.
     fn files(&mut self) -> &mut dyn Files;
+    /// Rede, até onde a sandbox do processo permite.
+    fn net(&mut self) -> &mut dyn net::Network;
     /// Acorda uma thread que esteja em `Outcome::Wait` ou suspensa.
     fn wake(&mut self, thread: u32);
     /// Algo dividido entre processos mudou: quem espera com `shared` deve olhar de novo.

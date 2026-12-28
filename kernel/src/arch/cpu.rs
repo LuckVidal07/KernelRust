@@ -261,6 +261,12 @@ impl FpuState {
     }
 }
 
+/// Contador de ciclos do processador.
+pub fn cycles() -> u64 {
+    // SAFETY: todo processador x86_64 tem o contador; lê-lo não tem efeitos.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// Preenche `buf` com RDRAND; `false` se não existir ou falhar.
 pub fn random(buf: &mut [u8]) -> bool {
     if __cpuid(1).ecx & 1 << 30 == 0 {

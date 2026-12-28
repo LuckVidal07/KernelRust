@@ -216,7 +216,8 @@ impl NtProcess {
         let me = sys.thread();
         let interrupted = self.apcs.get(&me).is_some_and(|q| !q.is_empty());
         let keyboard = |w: &Waiter| matches!(&w.wait, Wait::Objects { ids, .. } if ids.contains(&KEYBOARD));
-        let (now, moving) = (sys.uptime_ns(), !self.pending.is_empty());
+        let (now, moving) = (sys.uptime_ns(), self.busy());
+        let soon = self.soonest();
         self.world.with(|s| {
             let i = s.waiters.iter().position(|w| w.thread == me)?;
             let (input, mut outside, mut due) = (keyboard(&s.waiters[i]), false, None);
@@ -240,7 +241,7 @@ impl NtProcess {
                 (None, _) if expired => status::TIMEOUT,
                 // Uma operação deste processo que termine pode ser o que se espera.
                 _ => {
-                    let until = [w.until, due].into_iter().flatten().min();
+                    let until = [w.until, due, soon].into_iter().flatten().min();
                     return Some(Outcome::Wait { until, input, shared: outside || moving });
                 }
             };

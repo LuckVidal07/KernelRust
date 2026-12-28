@@ -46,10 +46,23 @@ pub enum Errno {
     Notempty = 39,
     Libbad = 80,
     Notsock = 88,
+    Destaddrreq = 89,
+    Msgsize = 90,
     Noprotoopt = 92,
+    Protonosupport = 93,
     Opnotsupp = 95,
     Afnosupport = 97,
+    Addrinuse = 98,
+    Addrnotavail = 99,
+    Netunreach = 101,
+    Connreset = 104,
+    Nobufs = 105,
+    Isconn = 106,
+    Notconn = 107,
     Timedout = 110,
+    Connrefused = 111,
+    Already = 114,
+    Inprogress = 115,
     /// Uso interno: a entrada ainda não tem dados, e a chamada deve ser repetida.
     Pending = 0xffff,
     /// Idem, à espera de outro processo.
@@ -228,7 +241,7 @@ impl LinuxProcess {
             if request as u32 != 0x541b {
                 return Err(Notty);
             }
-            let n = self.files.available(fd)?;
+            let n = self.files.available(fd, sys)?;
             sys.memory().write(arg, &n.to_le_bytes())?;
             return Ok(0);
         }
@@ -490,8 +503,6 @@ impl LinuxProcess {
             283 => self.files.timerfd(a, b),
             286 => self.files.set_timer(r, sys),
             287 => self.files.timer(a, b, sys),
-            // Sem rede: nenhuma família de soquetes, só o par local.
-            41 => Err(Afnosupport),
             53 => self.files.socket_pair(a, b, d, sys),
             // Atributos estendidos: FAT não tem.
             188..=199 => Err(Opnotsupp),

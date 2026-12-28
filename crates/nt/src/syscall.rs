@@ -5,6 +5,7 @@ use crate::files::read_library;
 use crate::handles::{Item, Table, clear, drop_item};
 use crate::io::{Operation, Try};
 use crate::pe::Image;
+use crate::sockets::Watched;
 use crate::threads::Apc;
 use crate::world::{Object, World};
 use abi::io::Locked;
@@ -48,6 +49,7 @@ pub struct NtProcess {
     pub threads: BTreeMap<u32, (u64, u64)>,
     /// Operações que continuam enquanto o programa segue.
     pub pending: Vec<Operation>,
+    pub watched: Vec<Watched>,
     pub tries: BTreeMap<u32, Try>,
     pub apcs: BTreeMap<u32, VecDeque<Apc>>,
     /// Falta entregar o `\n` de um fim de linha já iniciado.
@@ -67,6 +69,7 @@ impl NtProcess {
             table,
             threads: BTreeMap::new(),
             pending: Vec::new(),
+            watched: Vec::new(),
             tries: BTreeMap::new(),
             apcs: BTreeMap::new(),
             pending_lf: false,
@@ -256,6 +259,7 @@ impl NtProcess {
             Call::CancelIo => self.cancel_io(a, sys),
             Call::CreatePort => self.publish(r.r10, 0, Object::Port(VecDeque::new()), sys),
             Call::PostPort => self.post(a, sys),
+            Call::OpenSocket => self.open_socket(a, sys),
             Call::CreateJob => self.publish(r.r10, r.rdx, Object::Job { members: Vec::new(), limits: 0 }, sys),
             Call::AssignJob => self.assign_job(a, sys),
             Call::SetJob => self.set_job(a, sys),
@@ -274,6 +278,7 @@ impl NtProcess {
             | Call::FlushBuffersFile
             | Call::CreateProcess
             | Call::PipeControl
+            | Call::Network
             | Call::WaitPipe
             | Call::WaitIo
             | Call::RemovePort
@@ -351,6 +356,7 @@ impl NtProcess {
             Call::FlushBuffersFile => self.flush(&a, sys),
             Call::CreateProcess => self.create_process(&a, sys).map(done),
             Call::PipeControl => self.pipe_control(&a, sys),
+            Call::Network => self.network(&a, sys),
             Call::WaitPipe => self.wait_pipe(&a, sys),
             Call::WaitIo => self.until_done(Some(r.r10), r.rdx, 0, sys),
             Call::RemovePort => self.remove(&a, sys),
@@ -389,9 +395,7 @@ impl Process for NtProcess {
                 let _ = sys.memory().write(self.teb + at as u64, &u64::from(pid).to_le_bytes());
             }
         }
-        if !self.pending.is_empty() {
-            self.pump(sys);
-        }
+        self.pump(sys);
         if !self.tries.is_empty() {
             self.tries.remove(&sys.thread());
         }
@@ -399,9 +403,7 @@ impl Process for NtProcess {
     }
 
     fn resume(&mut self, r: &SyscallRegs, sys: &mut dyn Services) -> Outcome {
-        if !self.pending.is_empty() {
-            self.pump(sys);
-        }
+        self.pump(sys);
         match self.waiting(sys) {
             Some(outcome) => outcome,
             None => self.dispatch(r, sys),

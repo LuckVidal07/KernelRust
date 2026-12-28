@@ -4,6 +4,7 @@
 //! enquanto houver alguma, quem espera também acorda quando um cano muda.
 
 use crate::files::{position, status_of};
+use crate::sockets::Job;
 use crate::syscall::{Args, NtProcess, Res, code};
 use crate::threads::{Apc, deadline};
 use crate::world::{Object, Packet};
@@ -18,12 +19,13 @@ const CHUNK: usize = 1024;
 /// Operações em andamento, por processo.
 const MAX_PENDING: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 pub enum Action {
     Read,
     Write,
     /// `ConnectNamedPipe`.
     Listen,
+    Network(Arc<Job>),
 }
 
 /// Quem deve saber do fim de uma operação.
@@ -43,6 +45,7 @@ pub struct Operation {
     len: u32,
     done: u32,
     notice: Notice,
+    until: Option<u64>,
 }
 
 impl Operation {
@@ -59,7 +62,7 @@ pub struct Try {
     pub until: Option<Option<u64>>,
 }
 
-enum Step {
+pub enum Step {
     /// NTSTATUS e bytes.
     Done(u32, u32),
     Blocked,
@@ -120,11 +123,22 @@ impl NtProcess {
 
     /// Tenta as operações em andamento.
     pub fn pump(&mut self, sys: &mut dyn Services) {
+        if !self.watched.is_empty() {
+            self.look(sys);
+        }
         let mut i = 0;
         while i < self.pending.len() {
             let o = &mut self.pending[i];
-            let (open, action, addr, len, mut done) = (o.open.clone(), o.action, o.addr, o.len, o.done);
-            match self.step(&open, action, addr, len, &mut done, sys) {
+            let (open, action, addr, len, mut done) = (o.open.clone(), o.action.clone(), o.addr, o.len, o.done);
+            let late = o.until.is_some_and(|t| sys.uptime_ns() >= t);
+            let step = match (self.step(&open, &action, addr, len, &mut done, sys), &action) {
+                (Step::Blocked, Action::Network(job)) if late => {
+                    let (s, n) = self.late(job, sys);
+                    Step::Done(s, n)
+                }
+                (step, _) => step,
+            };
+            match step {
                 Step::Blocked => {
                     self.pending[i].done = done;
                     i += 1;
@@ -165,6 +179,16 @@ impl NtProcess {
         }
     }
 
+    /// Algo de fora pode terminar uma operação deste processo?
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty() || !self.watched.is_empty()
+    }
+
+    /// Prazo mais próximo das operações em andamento.
+    pub fn soonest(&self) -> Option<u64> {
+        self.pending.iter().filter_map(|o| o.until).min()
+    }
+
     /// Há operações em andamento neste handle?
     pub fn moving(&self, h: u64) -> bool {
         self.file(h).is_ok_and(|f| self.pending.iter().any(|o| Arc::ptr_eq(&o.open, &f)))
@@ -184,6 +208,7 @@ impl NtProcess {
         };
         let until = self.until(time, sys)?;
         if busy && until.is_none_or(|t| sys.uptime_ns() < t) {
+            let until = [until, self.soonest()].into_iter().flatten().min();
             return Ok(Outcome::Wait { until, input: false, shared: true });
         }
         self.tries.remove(&sys.thread());
@@ -213,7 +238,22 @@ impl NtProcess {
         let me = sys.thread();
         let mut done = self.tries.get(&me).map_or(0, |t| t.done);
         let notice = self.notice(a, sys)?;
-        match self.step(open, action, addr, len, &mut done, sys) {
+        let later = match &action {
+            Action::Network(job) => job.later(),
+            _ => open.at.with(|p| p.overlapped),
+        };
+        let step = self.step(open, &action, addr, len, &mut done, sys);
+        let mut until = None;
+        if let (Step::Blocked, Action::Network(job)) = (&step, &action) {
+            until = self.limit(open, job, a, sys)?;
+            if until.is_some_and(|t| sys.uptime_ns() >= t) {
+                self.tries.remove(&me);
+                let (s, n) = self.late(job, sys);
+                self.complete(open, me, notice, true, (s, n), sys)?;
+                return Ok(Outcome::Return(s.into()));
+            }
+        }
+        match step {
             // Erros na hora não passam pelo bloco nem pela porta.
             Step::Done(s, n) => {
                 self.tries.remove(&me);
@@ -222,18 +262,18 @@ impl NtProcess {
                 }
                 Ok(Outcome::Return(s.into()))
             }
-            Step::Blocked if open.at.with(|p| p.overlapped) => {
+            Step::Blocked if later => {
                 if self.pending.len() >= MAX_PENDING {
                     return Err(status::NO_MEMORY);
                 }
                 let b: [u8; 16] = core::array::from_fn(|i| status::PENDING.to_le_bytes().get(i).copied().unwrap_or(0));
                 sys.memory().write(notice.block, &b).map_err(code)?;
-                self.pending.push(Operation { thread: me, open: open.clone(), action, addr, len, done, notice });
+                self.pending.push(Operation { thread: me, open: open.clone(), action, addr, len, done, notice, until });
                 Ok(Outcome::Return(status::PENDING.into()))
             }
             Step::Blocked => {
                 self.tries.entry(me).or_default().done = done;
-                Ok(Outcome::Wait { until: None, input: open.is_console(), shared: !open.is_console() })
+                Ok(Outcome::Wait { until, input: open.is_console(), shared: !open.is_console() })
             }
         }
     }
@@ -241,7 +281,7 @@ impl NtProcess {
     fn step(
         &mut self,
         open: &Arc<Open>,
-        action: Action,
+        action: &Action,
         addr: u64,
         len: u32,
         done: &mut u32,
@@ -251,6 +291,7 @@ impl NtProcess {
             Action::Read if open.is_console() => self.read_console(addr, len, sys),
             Action::Read => self.read_pipe(open, addr, len, done, sys),
             Action::Write => self.write_pipe(open, addr, len, done, sys),
+            Action::Network(job) => return self.step_network(open, job, done, sys),
             Action::Listen => return self.connected(open).map_or(Step::Blocked, |s| Step::Done(s, 0)),
         };
         match result {
@@ -357,6 +398,10 @@ impl NtProcess {
         }
         match open.kind {
             Kind::Pipe(_) => return self.operate(&open, Action::Write, (addr, len), a, sys),
+            Kind::Socket(_) => {
+                let job = Job::transfer(addr, len, true, open.at.with(|p| p.overlapped));
+                return self.operate(&open, Action::Network(Arc::new(job)), (0, 0), a, sys);
+            }
             Kind::File(id) => {
                 let wanted = position(a, sys)?;
                 // Sem WRITE, só APPEND: tudo vai para o fim. -1 pede o mesmo.
@@ -400,6 +445,10 @@ impl NtProcess {
         }
         let id = match open.kind {
             Kind::Pipe(_) | Kind::Console => return self.operate(&open, Action::Read, (addr, len), a, sys),
+            Kind::Socket(_) => {
+                let job = Job::transfer(addr, len, false, open.at.with(|p| p.overlapped));
+                return self.operate(&open, Action::Network(Arc::new(job)), (0, 0), a, sys);
+            }
             Kind::File(id) => id,
             _ => return Err(status::END_OF_FILE),
         };
@@ -453,6 +502,7 @@ impl NtProcess {
         let me = sys.thread();
         let interrupted = alertable && self.apcs.get(&me).is_some_and(|q| !q.is_empty());
         if taken.is_empty() && !interrupted && until.is_none_or(|t| sys.uptime_ns() < t) {
+            let until = [until, self.soonest()].into_iter().flatten().min();
             return Ok(Outcome::Wait { until, input: false, shared: true });
         }
         self.tries.remove(&me);

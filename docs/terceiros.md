@@ -8,6 +8,7 @@ cada pacote vai no disco, em `/usr/share/doc/PACOTE/copyright`.
 |---|---|---|---|
 | `libc6`, `libc-bin` 2.43-2ubuntu2 | glibc, o carregador `ld.so` e a localidade `C.utf8` | LGPL 2.1 ou posterior | [glibc_2.43-2ubuntu2.dsc](https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/glibc_2.43-2ubuntu2.dsc) |
 | `libstdc++6`, `libgcc-s1`, `libatomic1` 16-20260322-1ubuntu1 | Apoio a C, C++ e Rust | GPL 3 com a GCC Runtime Library Exception | [gcc-16_16-20260322-1ubuntu1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-16/gcc-16_16-20260322-1ubuntu1.dsc) |
+| `ca-certificates` 20260223 | Autoridades que assinam os certificados da internet, da lista da Mozilla, juntas em um arquivo só | MPL 2.0 | [ca-certificates_20260223.dsc](https://archive.ubuntu.com/ubuntu/pool/main/c/ca-certificates/ca-certificates_20260223.dsc) |
 | `dash` 0.5.12-12ubuntu3 | `/bin/sh` | BSD de 3 cláusulas | [dash_0.5.12-12ubuntu3.dsc](https://archive.ubuntu.com/ubuntu/pool/main/d/dash/dash_0.5.12-12ubuntu3.dsc) |
 | `libtinfo6` 6.6+20251231-1 | Terminal | MIT (X11) | [ncurses_6.6+20251231-1.dsc](https://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/ncurses_6.6+20251231-1.dsc) |
 | `zlib1g` 1.3.dfsg+really1.3.1-1ubuntu3 | Compressão | zlib | [zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc](https://archive.ubuntu.com/ubuntu/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1-1ubuntu3.dsc) |
@@ -19,5 +20,9 @@ retirada do servidor principal, a versão continua no
 **Ao passar uma imagem adiante**, passe junto esse código-fonte ou estes endereços. As
 entregas do projeto levam uma cópia na pasta `fontes-de-terceiros`. Quem recebe pode trocar
 qualquer uma dessas bibliotecas por outra versão: são arquivos comuns da partição de dados.
+
+O kernel usa a pilha TCP/IP [smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14, de código
+aberto (0BSD). Os registradores das placas Realtek vêm das folhas de dados publicadas e do
+driver `re` do FreeBSD, consultado para os modelos que elas não cobrem; nada dele foi copiado.
 
 Nenhum arquivo da Microsoft é incluído. As DLLs do sistema são código próprio deste projeto.
