@@ -70,13 +70,23 @@ A memória é entregue sob demanda: reservar uma área só anota a promessa, e c
 ganha um quadro zerado no primeiro uso. Se a RAM acabar nessa hora, o programa é
 encerrado. Por isso uma thread com pilha de 8 MiB custa só o que usar.
 
+Programas dividem memória por seções (`crates/abi/src/section.rs`): conjuntos de quadros que
+pertencem à seção, e não a quem os mostra, e voltam ao kernel quando a última vista ou o último
+descritor some. `MAP_SHARED`, `memfd_create` e `/dev/shm` no Linux e `CreateFileMapping` no
+Windows usam a mesma peça. Cada arquivo mapeado tem uma só seção, que `read`, `write` e as
+vistas de qualquer programa, dos dois sistemas, enxergam igual. As páginas de um arquivo são lidas
+no primeiro uso, e as alteradas vão ao disco em `msync`, `fsync`, `FlushViewOfFile` ou quando
+ninguém mais o mostra. Desligar antes disso as perde.
+
 O kernel nunca usa um endereço vindo de um programa diretamente: confere as
 permissões nas tabelas de páginas e acessa a memória pela janela de RAM. Por isso o
 SMAP fica sempre ligado. Páginas graváveis e executáveis são recusadas, o que
-impede, por enquanto, programas com compilador JIT.
+impede, por enquanto, programas com compilador JIT. Duas vistas da mesma seção, uma gravável e
+outra executável, são aceitas, como no Linux e no Windows: a proteção vale por vista.
 
 Um programa pode iniciar outro, do mesmo sistema ou do outro. Os dois compartilham só o
-que foi herdado de propósito: arquivos abertos, canos e, no Windows, objetos com nome.
+que foi herdado de propósito: arquivos abertos, canos, memória dividida e, no Windows, objetos com nome.
+Nomes de objetos e de `/dev/shm` só valem dentro da mesma sandbox.
 O limite é de 128 programas ao mesmo tempo.
 
 As posições do programa, da pilha e da memória são sorteadas quando o processador
@@ -152,7 +162,7 @@ Proteções dos dados de quem usa:
   O teste `power_loss_at_any_write` confere isso.
 
 Limites: arquivos de até 4 GiB, sem permissões, donos ou atalhos. `chmod` e `chown`
-são aceitas sem efeito, e `link` e `symlink` são recusadas.
+são aceitas sem efeito, e `link` e `symlink` são recusadas, menos `link` em `/dev/shm`.
 
 ## Vídeo
 
@@ -292,11 +302,15 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
   herança de prioridade ou "robustos" não são atendidos.
 - Os sinais que param um programa (`SIGSTOP`, `SIGTSTP`) são ignorados.
 - A máscara de sinais de `ppoll`, `pselect` e `epoll_pwait` é ignorada.
-- Mapear um arquivo é copiá-lo. `MAP_SHARED` com gravação sobre um arquivo é recusado, e uma
-  área anônima com `MAP_SHARED` deixa de ser comum depois do `fork`. Não há `/dev/shm`: por
-  isso `sem_open` e o `multiprocessing` do Python falham.
+- Tocar uma página depois do fim de um arquivo mapeado encerra o programa com `SIGSEGV`, e não
+  `SIGBUS`. Uma vista privada deixa de ver mudanças do arquivo depois da primeira leitura.
+- `/dev/shm` não pode ser listada nem ter pastas, e o conteúdo some quando o último programa da
+  sandbox termina. `memfd_create` não aceita selos.
+- Não há soquetes locais com nome (`AF_UNIX` com `bind`) nem passagem de descritores entre
+  programas. O modo padrão do `multiprocessing` do Python 3.14 (`forkserver`) depende disso e
+  falha; os modos `fork` e `spawn` funcionam.
 - As travas de `fcntl` são soltas no `execve`, e `F_SETLKW` não detecta impasses.
-- `memfd_create`, `inotify`, `signalfd`, `timer_create`, `mremap`, `statx`, `io_uring` e
+- `inotify`, `signalfd`, `timer_create`, `mremap`, `statx`, `io_uring` e
   `clone3` respondem que não existem; os programas testados usam a alternativa.
 - Compiladores JIT, como o do Node.js, param por causa da recusa a páginas graváveis e
   executáveis.
@@ -314,12 +328,11 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
   Ctrl+C encerra os programas Windows, também os que estão em segundo plano.
 - Dos limites de um grupo de processos (`JobObject`), valem encerrar todos ao fechar e
   deixar sair do grupo. Os outros são recusados.
-- Memória compartilhada com nome entre programas não existe: `OpenFileMapping` falha.
+- `CreateFileMapping` recusa `SEC_IMAGE` e páginas grandes. Uma seção com `SEC_RESERVE` já nasce
+  comprometida. Vistas em outro processo são recusadas.
 - `SetWaitableTimer` com rotina de conclusão é recusada.
 - Os descritores do C acima de 2 não passam ao programa iniciado; os handles passam.
 - O `cmd.exe` não tem `start` com janela, associações de arquivos nem `more`.
-- Um arquivo mapeado na memória é uma cópia: as alterações voltam ao disco em
-  `FlushViewOfFile` ou `UnmapViewOfFile`, e outro programa não as vê antes disso.
 - `LockFile` é aceita, mas não trava nada: dois programas podem gravar o mesmo trecho.
 - O registro não avisa os programas de mudanças, não tem permissões por chave, e as chaves
   temporárias (`REG_OPTION_VOLATILE`) também ficam no disco.
@@ -374,7 +387,7 @@ O relógio tem resolução de 10 ms.
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
-1. Memória compartilhada entre programas, nos dois sistemas.
+1. Soquetes locais com nome e passagem de descritores no Linux.
 2. Som.
 3. Objetos COM.
 4. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e
