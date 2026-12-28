@@ -10,12 +10,14 @@ use alloc::vec::Vec;
 use base::bootinfo::{BootInfo, Framebuffer, MAGIC, MAX_NAME, PixelOrder, Program, Region, unix_time};
 use base::elf::{Elf, Segment};
 use base::layout::*;
-use base::paging::{Mapper, NO_EXEC, Phys, Table, WRITE};
+use base::paging::{COMBINED, Mapper, NO_EXEC, Phys, Table, WRITE};
 use core::arch::asm;
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::device_path::media::{HardDrive, PartitionSignature};
+use uefi::proto::device_path::{DevicePath, DeviceSubType, DeviceType};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::table::cfg::ConfigTableEntry;
 
@@ -88,7 +90,7 @@ fn framebuffer(m: &mut Mapper<Identity>) -> Framebuffer {
     if (raw.size() as u64) < needed || !phys.is_multiple_of(PAGE) {
         return fb;
     }
-    m.map(FRAMEBUFFER, phys, align_up(needed, PAGE), WRITE | NO_EXEC, true).expect("mapear vídeo");
+    m.map(FRAMEBUFFER, phys, align_up(needed, PAGE), WRITE | NO_EXEC | COMBINED, true).expect("mapear vídeo");
     fb.virt = FRAMEBUFFER;
     fb.size = needed;
     fb.width = w as u32;
@@ -118,6 +120,22 @@ fn read_programs(fs: &mut uefi::fs::FileSystem) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Partição de onde este carregador foi lido, e se ela está em um dispositivo USB.
+fn boot_partition() -> Option<([u8; 16], bool)> {
+    let me = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
+    let path = boot::open_protocol_exclusive::<DevicePath>(me.device()?).ok()?;
+    let usb = path.node_iter().any(|n| {
+        let kinds =
+            [DeviceSubType::MESSAGING_USB, DeviceSubType::MESSAGING_USB_CLASS, DeviceSubType::MESSAGING_USB_WWID];
+        n.device_type() == DeviceType::MESSAGING && kinds.contains(&n.sub_type())
+    });
+    let id = path.node_iter().find_map(|n| match <&HardDrive>::try_from(n).ok()?.partition_signature() {
+        PartitionSignature::Guid(g) => Some(g.to_bytes()),
+        _ => None,
+    });
+    Some((id.unwrap_or_default(), usb))
+}
+
 fn boot_time() -> Option<u64> {
     let t = uefi::runtime::get_time().ok()?;
     let utc = unix_time(t.year(), t.month(), t.day(), t.hour(), t.minute(), t.second())?;
@@ -127,6 +145,10 @@ fn boot_time() -> Option<u64> {
 
 #[entry]
 fn main() -> Status {
+    let cr4: u64;
+    // SAFETY: apenas leitura.
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    assert!(cr4 & 1 << 12 == 0, "o firmware usa tabelas de cinco níveis, ainda sem suporte");
     uefi::println!("Fusao: carregando o kernel...");
 
     let (file, cmdline, programs) = {
@@ -229,6 +251,7 @@ fn main() -> Status {
         *slot = Program { phys, size: data.len() as u64, name_len: name.len(), name: buf };
         info.program_count += 1;
     }
+    (info.boot_partition, info.boot_usb) = boot_partition().unwrap_or_default();
     info.boot_time = boot_time().unwrap_or(0);
 
     let entry = elf.entry;
@@ -253,6 +276,10 @@ fn main() -> Status {
             "rdmsr",
             "or eax, 0x800", // NXE
             "wrmsr",
+            // Uma pilha de retornos do firmware (CET) não existiria nas tabelas novas.
+            "mov rax, cr4",
+            "btr rax, 23",
+            "mov cr4, rax",
             "mov cr3, r8",
             "mov rsp, r9",
             "xor ebp, ebp",

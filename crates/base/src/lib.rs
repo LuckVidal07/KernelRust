@@ -7,5 +7,6 @@ pub mod bootinfo;
 pub mod elf;
 pub mod frames;
 pub mod heap;
+pub mod keyboard;
 pub mod layout;
 pub mod paging;

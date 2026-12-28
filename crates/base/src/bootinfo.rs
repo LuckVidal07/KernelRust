@@ -1,6 +1,6 @@
 //! Contrato entre o carregador e o kernel.
 
-pub const MAGIC: u64 = 0x0032_304f_4153_5546; // "FUSAO02\0"
+pub const MAGIC: u64 = 0x0033_304f_4153_5546; // "FUSAO03\0"
 pub const MAX_REGIONS: usize = 512;
 pub const MAX_PROGRAMS: usize = 64;
 pub const MAX_NAME: usize = 48;
@@ -60,6 +60,10 @@ pub struct BootInfo {
     pub kernel_size: u64,
     pub region_count: usize,
     pub regions: [Region; MAX_REGIONS],
+    /// Identificador da partição de onde o carregador veio, ou zeros.
+    pub boot_partition: [u8; 16],
+    /// Ela está em um dispositivo USB?
+    pub boot_usb: bool,
     /// Segundos desde 1970 no início do kernel, ou zero se desconhecido.
     pub boot_time: u64,
     pub program_count: usize,
