@@ -120,10 +120,18 @@ pub fn end_thread(thread: u32) {
 
 /// Copia pontos da memória de um programa para uma janela dele.
 pub fn present(space: &mut AddressSpace, pid: u32, window: u32, area: Rect, from: u64, stride: u32) -> Res<()> {
+    let start =
+        |x: i32, y: i32| from.checked_add((y as u64 * u64::from(stride) + x as u64) * 4).ok_or(WindowError::BadAddress);
+    // Os pontos podem estar em um arquivo mapeado, e esperar o disco com a trava das janelas
+    // pararia os outros programas.
+    let own = with(|d| d.info(pid, window))?.area;
+    let inside = area.meet(&Rect::new(0, 0, own.w, own.h));
+    for y in inside.y..inside.bottom() {
+        space.prepare(start(inside.x - area.x, y - area.y)?, inside.w as u64 * 4);
+    }
     with(|d| {
         d.present(pid, window, area, |x, y, row| {
-            let at = (y as u64 * u64::from(stride) + x as u64) * 4;
-            let at = from.checked_add(at).ok_or(WindowError::BadAddress)?;
+            let at = start(x, y)?;
             // SAFETY: os mesmos bytes; todo valor é um `u32` válido.
             let bytes = unsafe { core::slice::from_raw_parts_mut(row.as_mut_ptr().cast(), row.len() * 4) };
             space.read(at, bytes).map_err(|_| WindowError::BadAddress)
