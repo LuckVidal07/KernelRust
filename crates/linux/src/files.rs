@@ -4,10 +4,12 @@
 
 use crate::events::{PIPE_BUF, Ready, SOCKET, ready};
 use crate::locks;
+use crate::memory::{self, Shm, shm};
 use crate::syscall::Errno::{self, *};
 use crate::syscall::{CHUNK, NS, Res, console_stat, read_words};
-use abi::fs::{DirEntry, FileId, FsError, Info, OpenOptions, path};
+use abi::fs::{DirEntry, FsError, Info, OpenOptions, path};
 use abi::io::{self, Kind, Open, Peek, Position};
+use abi::section::Section;
 use abi::{Common, Memory, Services};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -108,6 +110,23 @@ fn stat(info: &Info) -> [u8; 144] {
         put(o, info.modified);
     }
     st
+}
+
+/// `stat` do que só existe na memória, em um dispositivo à parte.
+fn memory_stat(section: Option<&Section>) -> [u8; 144] {
+    let (id, size) = section.map_or((0, 0), |s| (s.id, s.size()));
+    let mut st = stat(&Info { size, directory: section.is_none(), modified: 0, id });
+    st[..8].copy_from_slice(&0x18u64.to_le_bytes());
+    st
+}
+
+/// Número de um arquivo para as travas. O de memória não coincide com nenhum do disco.
+pub fn number(o: &Open, sys: &mut dyn Common) -> Result<u64, Errno> {
+    match &o.kind {
+        Kind::File(id) | Kind::Directory(id) => Ok(sys.files().info(*id)?.id),
+        Kind::Memory(s) => Ok(1 << 63 | s.id),
+        _ => Err(Inval),
+    }
 }
 
 pub fn read_path(mem: &mut dyn Memory, addr: u64) -> Result<String, Errno> {
@@ -230,10 +249,8 @@ impl Table {
 
     fn release(f: Fd, pid: u32, sys: &mut dyn Common) {
         let mut waiting = false;
-        if let Kind::File(id) | Kind::Directory(id) = f.open.kind
-            && locks::any()
-        {
-            waiting = sys.files().info(id).is_ok_and(|i| locks::closed(pid, i.id));
+        if locks::any() {
+            waiting = number(&f.open, sys).is_ok_and(|n| locks::closed(pid, n));
         }
         io::close(f.open, sys);
         if waiting {
@@ -377,6 +394,21 @@ impl Table {
         if create && want_dir {
             return Err(if slash { Isdir } else { Inval });
         }
+        match shm(&path) {
+            Some(Shm::Folder) if flags & 3 != 0 || create => return Err(Isdir),
+            Some(Shm::Folder) => return Err(Acces), // não pode ser listada
+            Some(Shm::File(name)) => {
+                let section = memory::open(&name, create, flags & O_EXCL != 0, sys)?;
+                if want_dir {
+                    return Err(Notdir);
+                }
+                if flags & O_TRUNC != 0 {
+                    section.resize(0);
+                }
+                return self.install(Kind::Memory(section), flags, path);
+            }
+            None => {}
+        }
         let files = sys.files();
         if want_dir && !files.stat(&path)?.directory {
             return Err(Notdir);
@@ -401,9 +433,11 @@ impl Table {
 
     pub fn stat_at(&mut self, dir: u64, addr: u64, out: u64, sys: &mut dyn Services) -> Res {
         let (path, slash) = self.resolve(dir, addr, sys.memory())?;
-        let st = match device(&path) {
-            Some(_) => console_stat(),
-            None => {
+        let st = match (device(&path), shm(&path)) {
+            (Some(_), _) => console_stat(),
+            (_, Some(Shm::Folder)) => memory_stat(None),
+            (_, Some(Shm::File(name))) => memory_stat(Some(&*memory::find(&name, sys)?)),
+            _ => {
                 let info = sys.files().stat(&path)?;
                 if slash && !info.directory {
                     return Err(Notdir);
@@ -416,8 +450,9 @@ impl Table {
     }
 
     pub fn fstat(&mut self, fd: u64, out: u64, sys: &mut dyn Services) -> Res {
-        let st = match self.open(fd)?.kind {
-            Kind::File(id) | Kind::Directory(id) => stat(&sys.files().info(id)?),
+        let st = match &self.open(fd)?.kind {
+            Kind::File(id) | Kind::Directory(id) => stat(&sys.files().info(*id)?),
+            Kind::Memory(s) => memory_stat(Some(s)),
             Kind::Pipe(_) | Kind::Socket(_) => {
                 let mut st = console_stat();
                 let o = self.open(fd)?;
@@ -436,10 +471,7 @@ impl Table {
     /// Só confere se existe: `access`, `chmod`, `chown`.
     pub fn exists(&mut self, dir: u64, addr: u64, sys: &mut dyn Services) -> Res {
         let path = self.path(dir, addr, sys)?;
-        if device(&path).is_none() {
-            sys.files().stat(&path)?;
-        }
-        Ok(0)
+        self.exists_path(&path, sys)
     }
 
     pub fn mkdir(&mut self, dir: u64, addr: u64, sys: &mut dyn Services) -> Res {
@@ -452,6 +484,12 @@ impl Table {
         let path = self.path(dir, addr, sys)?;
         if device(&path).is_some() {
             return Err(Acces);
+        }
+        match shm(&path) {
+            Some(Shm::File(name)) if folder => return memory::find(&name, sys).and(Err(Notdir)),
+            Some(Shm::File(name)) => return memory::unlink(&name, sys),
+            Some(Shm::Folder) => return Err(Busy),
+            None => {}
         }
         if folder {
             sys.files().remove_dir(&path)?
@@ -467,6 +505,11 @@ impl Table {
             return Err(Inval);
         }
         let (from, to) = (self.path(r[0], r[1], sys)?, self.path(r[2], r[3], sys)?);
+        match (shm(&from), shm(&to)) {
+            (None, None) => {}
+            (Some(Shm::File(from)), Some(Shm::File(to))) => return memory::rename(&from, &to, false, flags == 0, sys),
+            _ => return Err(Xdev),
+        }
         sys.files().rename(&from, &to, flags == 0).map_err(|e| match e {
             FsError::Busy if from != "/" => Inval, // para dentro de si mesma
             e => e.into(),
@@ -474,8 +517,39 @@ impl Table {
         Ok(0)
     }
 
+    /// `link`: um segundo nome, que só existe em `/dev/shm`.
+    pub fn link(&mut self, r: [u64; 4], sys: &mut dyn Services) -> Res {
+        let (from, to) = (self.path(r[0], r[1], sys)?, self.path(r[2], r[3], sys)?);
+        match (shm(&from), shm(&to)) {
+            (Some(Shm::File(from)), Some(Shm::File(to))) => memory::rename(&from, &to, true, false, sys),
+            _ => Err(Perm),
+        }
+    }
+
+    /// `fallocate`. No disco, quem chama grava zeros por conta própria.
+    pub fn allocate(&mut self, fd: u64, mode: u64, offset: u64, len: u64) -> Res {
+        let o = self.open(fd)?;
+        let Kind::Memory(s) = &o.kind else { return Err(Opnotsupp) };
+        let end = offset.checked_add(len).filter(|&e| e <= i64::MAX as u64).ok_or(Fbig)?;
+        match (o.write, mode, len) {
+            (false, ..) => Err(Badf),
+            (_, _, 0) => Err(Inval),
+            (_, 0, _) => {
+                if end > s.size() {
+                    s.resize(end);
+                }
+                Ok(0)
+            }
+            _ => Err(Opnotsupp),
+        }
+    }
+
     pub fn truncate(&mut self, addr: u64, len: u64, sys: &mut dyn Services) -> Res {
         let path = self.path(AT_FDCWD as u64, addr, sys)?;
+        if let Some(Shm::File(name)) = shm(&path) {
+            memory::find(&name, sys)?.resize(i64::try_from(len).map_err(|_| Inval)? as u64);
+            return Ok(0);
+        }
         let files = sys.files();
         let id = files.open(&path, OpenOptions { write: true, ..OpenOptions::default() })?;
         let result = files.set_len(id, len);
@@ -486,8 +560,10 @@ impl Table {
 
     pub fn ftruncate(&mut self, fd: u64, len: u64, sys: &mut dyn Services) -> Res {
         let o = self.open(fd)?;
-        match o.kind {
-            Kind::File(id) if o.write && len <= i64::MAX as u64 => sys.files().set_len(id, len)?,
+        match &o.kind {
+            _ if !o.write || len > i64::MAX as u64 => return Err(Inval),
+            Kind::File(id) => sys.files().set_len(*id, len)?,
+            Kind::Memory(s) => s.resize(len),
             _ => return Err(Inval),
         }
         Ok(0)
@@ -520,6 +596,9 @@ impl Table {
                 _ => return Err(Inval),
             }
         };
+        if shm(&path).is_some() {
+            return self.exists_path(&path, sys);
+        }
         if device(&path).is_none() {
             sys.files().set_modified(&path, when)?;
         }
@@ -527,7 +606,11 @@ impl Table {
     }
 
     fn exists_path(&self, path: &str, sys: &mut dyn Services) -> Res {
-        sys.files().stat(path)?;
+        match shm(path) {
+            Some(Shm::File(name)) => _ = memory::find(&name, sys)?,
+            None if device(path).is_none() => _ = sys.files().stat(path)?,
+            _ => {}
+        }
         Ok(0)
     }
 
@@ -578,7 +661,7 @@ impl Table {
             Kind::Counter(_) => self.read_counter(o, addr, len, sys),
             // Os soquetes são lidos em `sockets`.
             Kind::Watch(_) | Kind::Socket(_) => Err(Inval),
-            Kind::File(id) => {
+            Kind::File(_) | Kind::Memory(_) => {
                 let mut pos = match at {
                     At::Current => o.at.with(|p| p.offset),
                     At::Offset(p) => p,
@@ -587,7 +670,12 @@ impl Table {
                 let (mut done, mut result) = (0, Ok(()));
                 while done < len {
                     let want = (len - done).min(FILE_CHUNK) as usize;
-                    let step = sys.files().read_at(*id, pos, &mut buf[..want]).map_err(Errno::from);
+                    let step = match &o.kind {
+                        Kind::File(id) => sys.files().read_at(*id, pos, &mut buf[..want]),
+                        Kind::Memory(s) => s.read(pos, &mut buf[..want]),
+                        _ => Ok(0),
+                    };
+                    let step = step.map_err(Errno::from);
                     let step = step.and_then(|n| Ok(sys.memory().write(addr + done, &buf[..n]).map(|_| n)?));
                     match step {
                         Ok(n) => {
@@ -630,7 +718,10 @@ impl Table {
             }
             Kind::Pipe(_) => {
                 let input = o.ends().and_then(|e| e.input).ok_or(Badf)?;
-                let mut buf = alloc::vec![0; len.min(FILE_CHUNK) as usize];
+                let len = len.min(FILE_CHUNK);
+                // Entre olhar e retirar, ninguém mais pode ler do cano.
+                sys.memory().prepare(addr, len);
+                let mut buf = alloc::vec![0; len as usize];
                 match input.peek(&mut buf) {
                     Peek::Data { len, .. } => {
                         sys.memory().write(addr, &buf[..len])?;
@@ -669,7 +760,7 @@ impl Table {
             At::Current => 0,
             At::Offset(p) => p,
         };
-        let chunk = if let Kind::File(_) = o.kind { FILE_CHUNK } else { CHUNK as u64 };
+        let chunk = if let Kind::File(_) | Kind::Memory(_) = o.kind { FILE_CHUNK } else { CHUNK as u64 };
         let mut buf = alloc::vec![0; len.min(chunk) as usize];
         let (mut done, mut result) = (0, Ok(()));
         while done < len {
@@ -677,17 +768,26 @@ impl Table {
             let mut step = || -> Result<(), Errno> {
                 sys.memory().read(addr.checked_add(done).ok_or(Fault)?, part)?;
                 match &o.kind {
-                    Kind::File(id) => {
+                    Kind::File(_) | Kind::Memory(_) => {
                         if let At::Current = at {
                             // Outros processos podem escrever pela mesma abertura.
-                            let end = if o.at.with(|p| p.append) { Some(sys.files().info(*id)?.size) } else { None };
+                            let end = match &o.kind {
+                                _ if !o.at.with(|p| p.append) => None,
+                                Kind::File(id) => Some(sys.files().info(*id)?.size),
+                                Kind::Memory(s) => Some(s.size()),
+                                _ => None,
+                            };
                             pos = o.at.with(|p| {
                                 let start = end.unwrap_or(p.offset);
                                 p.offset = start.saturating_add(part.len() as u64);
                                 start
                             });
                         }
-                        sys.files().write_at(*id, pos, part)?;
+                        match &o.kind {
+                            Kind::File(id) => sys.files().write_at(*id, pos, part)?,
+                            Kind::Memory(s) => s.write(pos, part)?,
+                            _ => {}
+                        }
                         pos += part.len() as u64;
                     }
                     Kind::Console => sys.console_write(part),
@@ -697,7 +797,7 @@ impl Table {
             };
             result = step();
             if result.is_err() {
-                if let (Kind::File(_), At::Current) = (&o.kind, at) {
+                if let (Kind::File(_) | Kind::Memory(_), At::Current) = (&o.kind, at) {
                     o.at.with(|p| p.offset = p.offset.min(pos));
                 }
                 break;
@@ -712,6 +812,7 @@ impl Table {
         let nonblocking = o.at.with(|p| p.nonblocking);
         let mut buf = alloc::vec![0; (len - *done).min(FILE_CHUNK) as usize];
         while *done < len {
+            sys.memory().prepare(addr.saturating_add(*done), (len - *done).min(FILE_CHUNK));
             if !output.has_reader() {
                 return if *done > 0 { Ok(*done) } else { Err(Pipe) };
             }
@@ -740,9 +841,10 @@ impl Table {
             (Kind::Console | Kind::Pipe(_) | Kind::Counter(_) | Kind::Watch(_) | Kind::Socket(_), _) => {
                 return Err(Spipe);
             }
-            (Kind::File(_) | Kind::Directory(_), 0) => 0,
-            (Kind::File(_) | Kind::Directory(_), 1) => o.at.with(|p| p.offset),
+            (Kind::File(_) | Kind::Directory(_) | Kind::Memory(_), 0) => 0,
+            (Kind::File(_) | Kind::Directory(_) | Kind::Memory(_), 1) => o.at.with(|p| p.offset),
             (Kind::File(id), 2) => sys.files().info(*id)?.size,
+            (Kind::Memory(s), 2) => s.size(),
             (Kind::Null | Kind::Zero | Kind::Random, _) => return Ok(0),
             _ => return Err(Inval),
         };
@@ -789,17 +891,6 @@ impl Table {
         o.at.with(|p| p.offset = position);
         sys.memory().write(addr, &out)?;
         Ok(out.len() as u64)
-    }
-
-    /// Conteúdo de um arquivo para `mmap`: uma cópia, feita no momento da chamada.
-    pub fn map(&mut self, fd: u64, offset: u64, shared: bool, write: bool) -> Result<(FileId, u64), Errno> {
-        let o = self.open(fd)?;
-        let Kind::File(id) = o.kind else { return Err(Nodev) };
-        if !o.read {
-            return Err(Acces);
-        }
-        // Escrita compartilhada precisaria voltar ao disco.
-        if shared && write { Err(Nodev) } else { Ok((id, offset)) }
     }
 
     pub fn statfs(&mut self, out: u64, sys: &mut dyn Services) -> Res {

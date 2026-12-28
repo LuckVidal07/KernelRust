@@ -224,7 +224,8 @@ pub fn open(name: &[u16]) -> usize {
     if h == INVALID {
         return 0;
     }
-    let mapping = mapping::CreateFileMappingW(h, 0, mem::READONLY, 0, 0, null());
+    // SAFETY: sem nome.
+    let mapping = unsafe { mapping::CreateFileMappingW(h, 0, mem::READONLY, 0, 0, null()) };
     file::CloseHandle(h);
     if mapping == 0 {
         return 0;

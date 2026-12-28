@@ -3,6 +3,7 @@
 
 use crate::Common;
 use crate::net::SocketId;
+use crate::section::Section;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -252,6 +253,8 @@ pub enum Kind {
     /// Um cano com nome pode trocar de par ao atender outro programa.
     Pipe(Locked<Ends>),
     Socket(Socket),
+    /// Memória com jeito de arquivo.
+    Memory(Arc<Section>),
 }
 
 /// Parte que muda de um arquivo aberto.
