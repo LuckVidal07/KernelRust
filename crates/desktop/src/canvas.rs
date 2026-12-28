@@ -1,7 +1,8 @@
 //! Desenho em uma área de pontos 0xRRGGBB, sempre dentro de um recorte.
 
 use abi::window::{Pointer, Rect};
-use spleen_font::{FONT_8X16, PSF2Font};
+use base::font::Psf1;
+use spleen_font::FONT_8X16;
 
 pub const LETTER: (i32, i32) = (8, 16);
 
@@ -61,17 +62,15 @@ impl<'a> Canvas<'a> {
         if self.clip.meet(&area).is_empty() {
             return;
         }
-        let Ok(mut font) = PSF2Font::new(FONT_8X16) else { return };
+        let Some(font) = Psf1::new(FONT_8X16) else { return };
         let mut at = x;
         for c in text.chars() {
             if at >= self.clip.right() {
                 break;
             }
-            let mut b = [0; 4];
-            let known = font.glyph_for_utf8(c.encode_utf8(&mut b).as_bytes());
-            for (gy, line) in known.or_else(|| font.glyph_for_utf8(b"?")).into_iter().flatten().enumerate() {
-                for (gx, _) in line.enumerate().filter(|l| l.1) {
-                    self.point(at + gx as i32, y + gy as i32, color);
+            for (gy, line) in font.glyph(c).or_else(|| font.glyph('?')).into_iter().flatten().enumerate() {
+                for gx in (0..8).filter(|gx| line << gx & 0x80 != 0) {
+                    self.point(at + gx, y + gy as i32, color);
                 }
             }
             at += LETTER.0;

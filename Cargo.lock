@@ -159,6 +159,7 @@ name = "desktop"
 version = "0.10.0"
 dependencies = [
  "abi",
+ "base",
  "spleen-font",
 ]
 
@@ -293,6 +294,7 @@ name = "janelas"
 version = "0.10.0"
 dependencies = [
  "apoio",
+ "base",
  "ntabi",
  "spleen-font",
 ]

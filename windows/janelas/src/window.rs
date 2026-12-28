@@ -875,6 +875,12 @@ pub extern "system" fn SetFocus(h: Hwnd) -> Hwnd {
         return 0;
     }
     if active != root {
+        let unborn = state().windows.get(&root).is_some_and(|w| w.kernel == 0 && w.thread == thread());
+        if unborn {
+            // Ainda não apareceu: o foco já fica escolhido para quando aparecer.
+            state().mine().focus = h;
+            return 0;
+        }
         SetForegroundWindow(root);
         // O kernel recusa se o teclado está com outro programa.
         if state().mine().active != root {

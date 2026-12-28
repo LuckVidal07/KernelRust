@@ -4,6 +4,7 @@
 use crate::gdi::{Brush, Object, Place};
 use crate::types::*;
 use crate::*;
+use base::font::Psf1;
 use spleen_font::{FONT_5X8, FONT_6X12, FONT_8X16, FONT_12X24, FONT_16X32, FONT_32X64, PSF2Font};
 
 const SIZES: [(i32, i32, &[u8]); 6] = [
@@ -28,7 +29,12 @@ impl Cache {
             self.0.clear();
         }
         self.0.entry((size, c)).or_insert_with(|| {
-            let Ok(mut font) = PSF2Font::new(SIZES[size].2) else { return Vec::new() };
+            let data = SIZES[size].2;
+            if let Some(font) = Psf1::new(data) {
+                let rows = font.glyph(c).or_else(|| font.glyph('?')).unwrap_or_default();
+                return rows.iter().map(|&r| u32::from(r) << 24).collect();
+            }
+            let Ok(mut font) = PSF2Font::new(data) else { return Vec::new() };
             let mut find = |c: char| {
                 let glyph = font.glyph_for_utf8(c.encode_utf8(&mut [0; 4]).as_bytes())?;
                 Some(

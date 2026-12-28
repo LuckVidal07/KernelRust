@@ -2,9 +2,10 @@
 //! uma área em que o mouse desenha; com `teste`, confere tudo sozinho e termina.
 #![no_std]
 #![no_main]
+
 extern crate alloc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use programas_windows::*;
 
 type Proc = extern "system" fn(usize, u32, usize, isize) -> isize;
@@ -143,6 +144,8 @@ fn text(s: &str) -> Vec<u16> {
 
 /// Último ponto do traço em andamento, ou -1.
 static LAST: AtomicIsize = AtomicIsize::new(-1);
+/// Controle que tinha o foco quando a janela deixou de ser a ativa.
+static FOCUSED: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn demo(h: usize, m: u32, w: usize, l: isize) -> isize {
     const CREATE: u32 = 1;
@@ -212,6 +215,16 @@ extern "system" fn demo(h: usize, m: u32, w: usize, l: isize) -> isize {
                     CLEAN => _ = InvalidateRect(h, core::ptr::null(), 1),
                     2 => _ = DestroyWindow(h),
                     _ => {}
+                }
+                0
+            }
+            // Como no Windows, cabe ao programa devolver o foco ao controle que o tinha.
+            0x06 => {
+                if w & 0xffff == 0 {
+                    FOCUSED.store(GetFocus(), Ordering::Relaxed);
+                } else {
+                    let last = FOCUSED.load(Ordering::Relaxed);
+                    SetFocus(if last == 0 { GetDlgItem(h, NAME_BOX as i32) } else { last });
                 }
                 0
             }
@@ -425,7 +438,6 @@ fn test() {
         }
         assert_eq!(m.w, 3);
     }
-    println!("janelas: tudo certo");
 }
 
 #[unsafe(no_mangle)]

@@ -99,7 +99,13 @@ pub extern "system" fn DefWindowProcImpl(h: Hwnd, m: u32, w: usize, l: isize) ->
         }
         wm::ACTIVATE => {
             if w & 0xffff != 0 && size_of(h).is_some_and(|x| x.1 & ws::MINIMIZE == 0) {
-                window::SetFocus(h);
+                // O programa pode já ter escolhido um controle, ao criar a janela.
+                let chosen = {
+                    let mut s = state();
+                    let f = s.mine().focus;
+                    if s.is_inside(f, h) { core::mem::take(&mut s.mine().focus) } else { h }
+                };
+                window::SetFocus(chosen);
             }
             0
         }

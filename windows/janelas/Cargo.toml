@@ -14,5 +14,6 @@ doc = false
 
 [dependencies]
 apoio = { path = "../apoio" }
+base = { path = "../../crates/base" }
 ntabi = { path = "../../crates/ntabi" }
 spleen-font = { version = "0.2.0", features = ["all"] }

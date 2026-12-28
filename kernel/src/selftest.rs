@@ -1,10 +1,10 @@
 //! Verificações feitas a cada boot, na máquina de verdade.
 
-use crate::arch::{cpu, timer, trap};
+use crate::arch::{cpu, input, timer, trap};
 use crate::disk::{self, Shared};
 use crate::gpu::{Client, Error};
 use crate::virtio::CLIENTS;
-use crate::{console, gpu, mm, print, println, process, vulkan};
+use crate::{console, gpu, mm, print, println, process, vulkan, windows};
 use ::sandbox::{Access, Rules, private_name};
 use abi::Life;
 use alloc::boxed::Box;
@@ -72,6 +72,8 @@ const TESTS: &[Test] = &[
     ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
     ("exceções em programa Windows", exception_program),
     ("bibliotecas do Visual C++ em programa Windows", || run_program("biblioteca.exe") == Some(0)),
+    ("janelas: mensagens, desenho e controles", || run_program("janela.exe teste") == Some(0)),
+    ("janela obedece ao mouse e ao teclado", window),
     ("encerrar um programa encerra todas as threads dele", thread_exit),
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
@@ -309,6 +311,49 @@ fn exception_program() -> bool {
         && run_program("excecoes.exe cxx") == Some(0xe06d_7363u32 as i32)
 }
 
+/// Espera, por até 10 segundos, algo que o programa deve fazer.
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    let limit = timer::ticks() + 10 * timer::HZ;
+    while !done() {
+        if timer::ticks() >= limit {
+            return false;
+        }
+        process::idle();
+    }
+    true
+}
+
+/// Abre a janela de demonstração e a usa como uma pessoa usaria.
+fn window() -> bool {
+    const FACE: u32 = 0xf0_f0f0;
+    const X: i32 = 160;
+    const Y: i32 = 260;
+    let color = |x, y| windows::pixel(x, y).map(|c| c & 0xff_ffff);
+    let Ok(life) = process::spawn("janela.exe", "/", &Rules::default()) else { return false };
+    let shown = until(|| windows::count() == 1 && color(X, Y) == Some(FACE));
+    // Um traço com o mouse pinta a janela por onde ele passa.
+    windows::point(X, Y, 0);
+    windows::point(X, Y, 1);
+    windows::point(X + 60, Y, 1);
+    windows::point(X + 60, Y, 0);
+    let drawn = until(|| color(X + 30, Y).is_some_and(|c| c != FACE));
+    // Pelo título, a janela inteira muda de lugar.
+    windows::point(X + 100, 114, 0);
+    windows::point(X + 100, 114, 1);
+    windows::point(X + 200, 164, 1);
+    windows::point(X + 200, 164, 0);
+    let moved = color(X + 130, Y + 50).is_some_and(|c| c != FACE) && color(X + 130, Y + 70) == Some(FACE);
+    // Alt+F4 fecha, e o console volta.
+    for (code, down) in [(0x38, true), (0x3e, true), (0x3e, false), (0x38, false)] {
+        input::key(code, down);
+    }
+    let closed = finish(&life) == Some(0) && until(|| windows::count() == 0 && !windows::active());
+    if !(shown && drawn && moved && closed) {
+        crate::log!("janela: {shown} {drawn} {moved} {closed}");
+    }
+    shown && drawn && moved && closed
+}
+
 fn thread_exit() -> bool {
     let violated =
         run_program("threads falha") == Some(139) && run_program("threads.exe falha") == Some(0xc000_0005u32 as i32);
@@ -336,6 +381,7 @@ fn process_leaks() -> bool {
             run_program("processos");
             run_program("eventos");
             run_program("processos.exe");
+            run_program("janela.exe teste");
         }
         true
     })
@@ -348,7 +394,10 @@ fn process_leaks() -> bool {
 /// aparece no registro.
 fn keeps_memory(work: impl Fn() -> bool) -> bool {
     const GROWTH: usize = 1024;
-    let state = || (mm::stats().free_frames, mm::stats().heap_free);
+    let state = || {
+        windows::update(); // devolve a memória da tela, se a última janela acabou de fechar
+        (mm::stats().free_frames, mm::stats().heap_free)
+    };
     let first = state();
     let (mut clean, mut needed) = (0, 1);
     for _ in 0..4 {
