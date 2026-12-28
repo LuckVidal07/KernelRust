@@ -260,6 +260,24 @@ pub unsafe extern "system" fn NtQueryInformationProcess(
     }
     status::SUCCESS
 }
+/// Cancela a operação do bloco `which`, ou todas as do handle se for nulo.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn NtCancelIoFileEx(h: u64, which: usize, iosb: *mut [u64; 2]) -> u32 {
+    // SAFETY: o endereço só é comparado; `iosb` é contrato da função.
+    unsafe { cancelled(FusaoCancelIo(h, which, 0), iosb) }
+}
+/// Cancela as operações desta thread no handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn NtCancelIoFile(h: u64, iosb: *mut [u64; 2]) -> u32 {
+    // SAFETY: idem.
+    unsafe { cancelled(FusaoCancelIo(h, 0, 1), iosb) }
+}
+unsafe fn cancelled(s: u32, iosb: *mut [u64; 2]) -> u32 {
+    let s = if s == status::OBJECT_NAME_NOT_FOUND { status::NOT_FOUND } else { s };
+    // SAFETY: contrato de quem chama.
+    unsafe { iosb.write([s.into(), 0]) };
+    s
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn NtQuerySystemInformation(_class: u32, _out: usize, _len: u32, _done: usize) -> u32 {
     status::NOT_IMPLEMENTED

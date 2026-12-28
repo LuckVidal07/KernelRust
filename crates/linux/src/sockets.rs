@@ -387,6 +387,8 @@ impl LinuxProcess {
             // aqui não mudam nada: SNDBUF, RCVBUF, PRIORITY, QUICKACK, IP_TOS,
             // IP_MTU_DISCOVER, IPV6_MTU_DISCOVER e IPV6_TCLASS.
             (1, 7 | 8 | 12) | (6, 12) | (0, 1 | 10) | (41, 23 | 67) => {}
+            // RECVERR: a fila de erros existe, e está sempre vazia. A glibc o exige.
+            (0, 11) | (41, 25) => {}
             // O que já é o normal: OOBINLINE e LINGER desligados.
             (1, 10 | 13) if !on => {}
             _ => return Err(Noprotoopt),
