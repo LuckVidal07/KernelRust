@@ -1,7 +1,7 @@
 //! Espaço de endereços de um processo.
 
 use super::{Window, alloc_frame, free_frame, kernel_root, phys_to_virt, stats};
-use crate::arch::cpu;
+use crate::arch::{cores, cpu};
 use abi::{MemError, Memory, Prot};
 use base::layout::{PAGE, USER_MIN, USER_TOP};
 use base::paging::{Mapper, NO_EXEC, Phys, USER, WRITE};
@@ -35,6 +35,52 @@ fn check(addr: u64, len: u64) -> Result<u64, MemError> {
     let end = addr.checked_add(len).ok_or(MemError::BadAddress)?;
     let ok = addr >= USER_MIN && end <= USER_TOP && (addr | len).is_multiple_of(PAGE);
     if ok { Ok(end) } else { Err(MemError::BadAddress) }
+}
+
+/// Copia da memória de um programa. As threads dele podem estar mexendo nela em outros
+/// núcleos, e por isso um número alinhado é lido de uma vez só, como elas esperam de
+/// contadores e travas. O lado do kernel pode não ser alinhado.
+///
+/// # Safety
+/// Os dois trechos devem ser válidos e distintos.
+unsafe fn take(user: *const u8, to: *mut u8, n: usize) {
+    // SAFETY: garantido por quem chama.
+    unsafe {
+        match n {
+            4 if user.cast::<u32>().is_aligned() => {
+                to.cast::<u32>().write_unaligned(user.cast::<u32>().read_volatile());
+            }
+            2 if user.cast::<u16>().is_aligned() => {
+                to.cast::<u16>().write_unaligned(user.cast::<u16>().read_volatile());
+            }
+            8 if user.cast::<u64>().is_aligned() => {
+                to.cast::<u64>().write_unaligned(user.cast::<u64>().read_volatile());
+            }
+            _ => to.copy_from_nonoverlapping(user, n),
+        }
+    }
+}
+
+/// O contrário de `take`.
+///
+/// # Safety
+/// Ver `take`.
+unsafe fn put(from: *const u8, user: *mut u8, n: usize) {
+    // SAFETY: garantido por quem chama.
+    unsafe {
+        match n {
+            4 if user.cast::<u32>().is_aligned() => {
+                user.cast::<u32>().write_volatile(from.cast::<u32>().read_unaligned());
+            }
+            2 if user.cast::<u16>().is_aligned() => {
+                user.cast::<u16>().write_volatile(from.cast::<u16>().read_unaligned());
+            }
+            8 if user.cast::<u64>().is_aligned() => {
+                user.cast::<u64>().write_volatile(from.cast::<u64>().read_unaligned());
+            }
+            _ => user.copy_from_nonoverlapping(from, n),
+        }
+    }
 }
 
 impl AddressSpace {
@@ -80,14 +126,28 @@ impl AddressSpace {
     }
 
     fn release(&mut self, addr: u64, end: u64) {
-        let mut at = addr;
-        while let Some(v) = self.tables.next_mapped(at, end) {
-            if let Some(f) = self.tables.unmap(v) {
-                // Sem tradução antiga em cache antes de o quadro mudar de dono.
-                cpu::flush_page(v);
-                free_frame(f);
+        let (mut at, mut more) = (addr, true);
+        while more {
+            // Sem tradução antiga em cache, em nenhum núcleo, antes de o quadro mudar de
+            // dono. Avisar os outros é demorado, e por isso vai de muitos em muitos.
+            let (mut frames, mut n) = ([0; 64], 0);
+            more = false;
+            while let Some(v) = self.tables.next_mapped(at, end) {
+                if let Some(f) = self.tables.unmap(v) {
+                    cpu::flush_page(v);
+                    frames[n] = f;
+                    n += 1;
+                }
+                at = v + PAGE;
+                if n == frames.len() {
+                    more = true;
+                    break;
+                }
             }
-            at = v + PAGE;
+            if n > 0 {
+                cores::flush_others(self.root());
+            }
+            frames[..n].iter().for_each(|&f| free_frame(f));
         }
     }
 
@@ -209,6 +269,7 @@ impl Memory for AddressSpace {
             self.tables.protect(v, flags);
             cpu::flush_page(v);
         }
+        cores::flush_others(self.root());
         Ok(())
     }
 
@@ -216,21 +277,19 @@ impl Memory for AddressSpace {
         let out = buf.as_mut_ptr();
         // SAFETY: `access` entrega trechos válidos da janela de RAM, e `done + n`
         // nunca passa do tamanho de `buf`.
-        self.access(addr, buf.len(), USER, |p, done, n| unsafe { out.add(done).copy_from_nonoverlapping(p, n) })
+        self.access(addr, buf.len(), USER, |p, done, n| unsafe { take(p, out.add(done), n) })
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemError> {
         let src = data.as_ptr();
         // SAFETY: idem, com `data`.
-        self.access(addr, data.len(), USER | WRITE, |p, done, n| unsafe {
-            p.copy_from_nonoverlapping(src.add(done), n)
-        })
+        self.access(addr, data.len(), USER | WRITE, |p, done, n| unsafe { put(src.add(done), p, n) })
     }
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        assert!(cpu::page_table_root() != self.root(), "espaço de endereços ainda em uso");
+        assert!(!cores::uses(self.root()), "espaço de endereços ainda em uso");
         self.tables.clear_low_half(&mut free_frame);
         free_frame(self.root());
     }

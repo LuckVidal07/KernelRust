@@ -217,6 +217,39 @@ extern "system" fn falha(_: usize) -> u32 {
     0
 }
 
+/// Fica só no núcleo `i` até todas as threads estarem rodando no mesmo instante.
+extern "system" fn em_um_nucleo(i: usize) -> u32 {
+    // SAFETY: só números.
+    let anterior = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << i) };
+    READY.fetch_add(1, SeqCst);
+    while READY.load(SeqCst) < SLOT.load(SeqCst) {
+        core::hint::spin_loop();
+    }
+    // SAFETY: sem parâmetros.
+    let aqui = (0..100).all(|_| unsafe { GetCurrentProcessorNumber() } == i as u32);
+    (anterior != 0 && aqui).into()
+}
+
+fn nucleos() -> bool {
+    let (mut minha, mut todos, mut sobre) = (0, 0, [0; 6]);
+    // SAFETY: saídas do tamanho pedido.
+    let ok = unsafe {
+        GetSystemInfo(sobre.as_mut_ptr());
+        FlushProcessWriteBuffers();
+        GetProcessAffinityMask(GetCurrentProcess(), &mut minha, &mut todos) != 0
+            && SetThreadAffinityMask(GetCurrentThread(), todos) == todos
+            && SetThreadAffinityMask(GetCurrentThread(), 0) == 0
+    };
+    let n = sobre[4] as u32;
+    if !ok || minha != todos || n != todos.count_ones() || sobre[3] != todos as u64 {
+        return false;
+    }
+    READY.store(0, SeqCst);
+    SLOT.store(n, SeqCst);
+    let threads: [usize; 64] = core::array::from_fn(|i| if i < n as usize { criar(em_um_nucleo, i) } else { 0 });
+    terminar(&threads[..n as usize], |_| 1)
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn mainCRTStartup() -> u32 {
     let a = arguments();
@@ -228,13 +261,14 @@ extern "system" fn mainCRTStartup() -> u32 {
         criar(falha, 0);
         return dorme(0);
     }
-    let testes: [Teste; 6] = [
+    let testes: [Teste; 7] = [
         ("seção crítica", secao_critica),
         ("trava e condição", trava_e_condicao),
         ("eventos", eventos),
         ("mutex e semáforo", mutex_e_semaforo),
         ("valores por thread", valores_por_thread),
         ("muitas threads", muitas),
+        ("núcleos", nucleos),
     ];
     let mut falhas = 0;
     for (nome, teste) in testes {

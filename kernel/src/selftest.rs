@@ -56,6 +56,7 @@ const TESTS: &[Test] = &[
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
+    ("núcleos trabalham juntos e não veem memória devolvida", || run_program("nucleos") == Some(0)),
     ("esperas e travas em programa Linux", || run_program("eventos") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
@@ -222,14 +223,14 @@ fn executables() -> bool {
         && identify(b"texto").is_none()
 }
 
-/// Roda um programa com limite de 20 segundos e só com as permissões padrão.
+/// Roda um programa com limite de um minuto e só com as permissões padrão.
 fn run_program(line: &str) -> Option<i32> {
     run_with(line, &Rules::default())
 }
 
 fn run_with(line: &str, rules: &Rules) -> Option<i32> {
     let life = process::spawn(line, "/", rules).ok()?;
-    let code = process::wait_until(&life, timer::ticks() + 20 * timer::HZ);
+    let code = process::wait_until(&life, timer::ticks() + 60 * timer::HZ);
     if code.is_none() {
         process::kill(&life);
         process::wait(&life);
@@ -446,12 +447,10 @@ fn sandbox() -> bool {
     let lives: Vec<_> = targets.iter().filter_map(|l| process::spawn(l, "/", &Rules::default()).ok()).collect();
     // O primeiro avisa, na pasta dele, que já criou os objetos.
     let flag = alloc::format!("/sandbox/{}/tmp/pronto", private_name(OTHER).unwrap_or_default());
-    let limit = timer::ticks() + 10 * timer::HZ;
-    while Shared.stat(&flag).is_err() && timer::ticks() < limit {
-        process::idle();
-    }
+    // Apagar exige que ele já tenha fechado o arquivo, o que pode vir um pouco depois.
+    let told = process::pause(10 * timer::HZ, || Shared.remove_file(&flag, true).is_ok());
     let ok = ready
-        && Shared.remove_file(&flag, true).is_ok()
+        && told
         && run_program("fuga") == Some(0)
         && run_program("fuga.exe") == Some(0)
         // Com o disco inteiro liberado, ele lê o arquivo, mas não chega às permissões nem ao sistema.

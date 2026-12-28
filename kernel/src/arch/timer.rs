@@ -6,10 +6,12 @@ use super::cpu::{inb, outb};
 use super::{apic, power};
 use ::acpi::{PM_TIMER_HZ, Register};
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const HZ: u64 = 100;
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Contagens do APIC por tique. É a mesma em todos os núcleos.
+static COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Medidas de um tique com cada relógio.
 const SAMPLES: usize = 5;
@@ -118,8 +120,14 @@ pub fn init() -> &'static str {
         .or_else(|| from_cpuid().filter(sane).map(|c| ("processador", c)));
     let (name, count) = measured.unwrap_or(("sem referência, impreciso", 62_500));
     crate::log!("relógio: {count} contagens do APIC por tique, por {name}");
-    apic::start_timer(count);
+    COUNT.store(count, Ordering::Relaxed);
+    start();
     name
+}
+
+/// Liga o temporizador deste núcleo. As horas são contadas só pelo primeiro.
+pub fn start() {
+    apic::start_timer(COUNT.load(Ordering::Relaxed));
 }
 
 pub fn tick() {

@@ -144,6 +144,8 @@ pub trait Host {
     fn random(&mut self, buf: &mut [u8]) -> bool;
     /// Arquivo do disco de boot, pelo nome, sem diferenciar maiúsculas.
     fn file(&self, name: &str) -> Option<&'static [u8]>;
+    /// Núcleos do processador em uso, no máximo 64.
+    fn cores(&self) -> u32;
 }
 
 /// O que continua disponível enquanto um processo termina.
@@ -204,6 +206,17 @@ pub trait Services: Host + Common {
     fn yield_now(&mut self);
     /// Número da thread que fez a chamada. O da primeira é igual a `pid`.
     fn thread(&self) -> u32;
+    /// Número do núcleo em que esta chamada está, a partir de zero.
+    fn core(&self) -> u32;
+    /// Em que núcleos uma thread deste processo pode rodar, um bit para cada. `None` se ela
+    /// não existe.
+    fn affinity(&self, thread: u32) -> Option<u64>;
+    /// Escolhe os núcleos em que uma thread deste processo pode rodar; os que não existem
+    /// são ignorados. `false` se não restar nenhum ou se ela não existir.
+    fn set_affinity(&mut self, thread: u32, mask: u64) -> bool;
+    /// Ao voltar, tudo o que este processo gravou antes já é visto pelas threads dele que
+    /// rodam em outros núcleos, e o que elas gravaram, por esta.
+    fn barrier(&mut self);
     /// Cria uma thread neste processo. Ela só começa depois desta chamada.
     fn spawn(&mut self, start: Start) -> Option<u32>;
     /// Base do segmento FS, usada para dados locais de thread.

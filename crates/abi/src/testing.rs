@@ -30,6 +30,8 @@ pub struct Fake {
     pub forked: Vec<Box<dyn Process>>,
     pub notified: u32,
     pub network: crate::net::Offline,
+    pub affinity: u64,
+    pub barriers: u32,
 }
 
 impl Default for Fake {
@@ -55,6 +57,8 @@ impl Default for Fake {
             forked: vec![],
             notified: 0,
             network: crate::net::Offline,
+            affinity: 0xf,
+            barriers: 0,
         }
     }
 }
@@ -135,6 +139,9 @@ impl Host for Fake {
     }
     fn file(&self, name: &str) -> Option<&'static [u8]> {
         self.files.iter().find(|f| f.0.eq_ignore_ascii_case(name)).map(|f| f.1)
+    }
+    fn cores(&self) -> u32 {
+        4
     }
 }
 
@@ -220,6 +227,22 @@ impl Services for Fake {
     fn yield_now(&mut self) {}
     fn thread(&self) -> u32 {
         self.thread
+    }
+    fn core(&self) -> u32 {
+        1
+    }
+    fn affinity(&self, thread: u32) -> Option<u64> {
+        (thread == self.thread).then_some(self.affinity)
+    }
+    fn set_affinity(&mut self, thread: u32, mask: u64) -> bool {
+        let ok = thread == self.thread && mask & 0xf != 0;
+        if ok {
+            self.affinity = mask & 0xf;
+        }
+        ok
+    }
+    fn barrier(&mut self) {
+        self.barriers += 1;
     }
     /// A primeira thread criada é a 100.
     fn spawn(&mut self, start: Start) -> Option<u32> {
