@@ -28,7 +28,7 @@ DirectX 12 para Vulkan continua existindo.
 | 5 | **Pronta.** O que os programas comuns pedem: fontes, menus, listas, ícones, abrir e salvar arquivo, `comctl32` | `cargo xtask testar`: `controles.exe` |
 | 6 | **Começou.** `d3d12.dll` e `dxgi.dll` do Wine sobre a nossa `vulkan-1.dll`. Desenha fora da tela e em janela; falta exercitar o resto da interface | `cargo xtask testar vulkan`: `directx.exe` e `directx.exe janela` |
 | 7 | **Pronta.** Área de trabalho: barra de tarefas, menu, gerenciador de arquivos e perguntas de permissão | `cargo xtask testar`: o teste usa a barra, o menu e o gerenciador pelo teclado e pelo mouse |
-| 8 | Jogos: som, controle e o que cada um pedir | um jogo gratuito simples de cada vez |
+| 8 | **Em parte.** Jogos: o som está pronto; falta controle e o que cada um pedir | um jogo gratuito simples de cada vez |
 | 8 | Driver próprio para uma família de placas AMD e, depois, uma NVIDIA | computador com a placa |
 
 Programas Linux que usam Vulkan carregam bibliotecas dinâmicas, que o Fusao ainda não
@@ -236,8 +236,9 @@ Programas de terceiros testados à mão em DirectX 12, na máquina virtual sem p
 
 - O jogo da cobrinha que vem de exemplo no motor [ggez](https://ggez.rs) 0.10, jogado com as setas.
   O motor, a [wgpu](https://github.com/gfx-rs/wgpu) 29 e o compilador de sombreadores DXC 1.10 não
-  foram alterados. No jogo, uma linha escolhe o DirectX 12, e ele foi compilado sem som: com som,
-  o ggez não abre em um computador sem placa de som, e o Fusao ainda é um.
+  foram alterados. No jogo, uma linha escolhe o DirectX 12.
+- O jogo de asteroides do mesmo motor, com os efeitos sonoros. Os dois foram compilados sem apoio a
+  controles: com ele, o motor pede a `Windows.Gaming.Input`, que ainda não existe, e não abre.
 - Um programa pequeno com a `SDL3.dll` 3.4.8 oficial do conda-forge, pelo desenhista `direct3d12`,
   com texturas, transparência e texto: 50 quadros por segundo.
 

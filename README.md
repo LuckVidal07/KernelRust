@@ -14,7 +14,8 @@ compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas
 deles, como bash, git, make, Python 3.14, perl e sqlite. Programas Windows já abrem janelas,
 com mouse e teclado, menus, listas e janelas de abrir arquivo. Há rede com placas
-Realtek, que cada programa só usa com permissão. Ainda **não** há som nem programas de 32 bits.
+Realtek, que cada programa só usa com permissão, e som nos programas Windows, pelas saídas da
+placa-mãe. Ainda **não** há programas de 32 bits.
 
 Todo o código é original, escrito a partir de documentação pública (manuais da
 Intel e da AMD, especificação UEFI, formatos ELF e PE, documentação do Win32). Nenhum código-fonte do
@@ -34,7 +35,8 @@ marcas.
 
 Embaixo fica a barra de tarefas. O botão **Fusao**, ou a tecla Windows, abre o menu: digite parte
 do nome de um programa para achá-lo, e Enter o abre. Win+E abre os arquivos, e Win+D minimiza tudo
-e mostra o console, que é o fundo da tela.
+e mostra o console, que é o fundo da tela. À direita fica o volume: arraste a régua, use a roda do
+mouse sobre ela ou clique no alto-falante para calar. As teclas de volume também funcionam.
 
 - **Arquivos** abre, copia, move, renomeia e apaga. Não há lixeira: o que é apagado não volta.
 - Um arquivo de texto abre no **Bloco de notas**, que pode mudar aquele arquivo e a pasta
@@ -63,12 +65,17 @@ Digite `ajuda`. Para começar:
     cmd /c "C:\bin\ola & ola.exe"
     janela.exe
     controles.exe
+    som.exe teste
+    volume 50
 
 `nucleos medir` mostra quanto se ganha com mais núcleos. `threads`, `processos`, `eventos`, `dinamico`, `excecoes.exe` e `biblioteca.exe` são testes: não
 mostram nada quando dá tudo certo. `cmd` abre um interpretador como o do Windows; `exit` volta ao console.
 
 `janela.exe` abre uma janela com botões e uma área para desenhar com o mouse. Arraste-a pelo
 título. Alt+Tab passa por todas as janelas e pelo console, e Alt+F4 fecha a que está em uso.
+
+`som.exe teste` toca algumas notas, e `som.exe ARQUIVO.wav` toca um arquivo. Sem ouvir nada, veja
+[docs/testar-no-pc.md](docs/testar-no-pc.md).
 
 `controles.exe` mostra menus, uma árvore, uma lista e o calendário, e abre as janelas de escolher
 arquivo e cor.
@@ -238,6 +245,8 @@ teste, por um defeito dele já corrigido.
 | `crates/net` | TCP/IP e soquetes, sobre a smoltcp |
 | `crates/cmd` | Linguagem do `cmd.exe` |
 | `crates/desktop` | Janelas: ordem, foco, molduras e composição da tela |
+| `crates/som` | Mistura do som e caminho até a saída dentro da placa |
+| `crates/ondas` | Formatos de som dos programas e conversão para o da placa |
 | `crates/registro` | Registro do Windows: chaves, valores e o arquivo que os guarda |
 | `crates/venus` | Comandos do Vulkan para a placa da máquina virtual |
 | `crates/sandbox` | O que cada programa pode alcançar no disco, e as permissões |

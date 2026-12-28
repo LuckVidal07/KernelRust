@@ -188,6 +188,23 @@ mudou vai ao vídeo, qualquer que seja ele. Ver [graficos.md](graficos.md).
 O mouse PS/2 e os USB, assim como os teclados, entregam o que acontece em `arch/input.rs`. De lá,
 as teclas vão ao console ou às janelas.
 
+## Som
+
+O driver (`kernel/src/hda.rs`) segue a especificação Intel High Definition Audio 1.0a, que as
+placas-mãe atuais usam. Ele pergunta ao chip de som que saídas existem e acha, com `crates/som`, o caminho
+até cada uma das analógicas; caixas e fones tocam o mesmo. A placa lê um círculo de
+memória em 48 kHz, estéreo, 16 bits.
+
+O kernel mistura todos os programas (`crates/som/src/mixer.rs`). Cada um tem filas próprias, só as
+suas, e a cada aviso do relógio o kernel deixa prontos os próximos 40 ms. O que já tocou é apagado do
+círculo: se o kernel atrasar, há silêncio, não repetição. O volume geral, que é do sistema e não dos
+programas, fica em `/sistema/volume.txt`.
+
+Do lado Windows (`windows/outras/src`), a WASAPI e a `winmm` convertem o formato do programa para o
+da placa, com os filtros de `crates/ondas`, e enviam pela chamada `Sound`. O DirectSound e o
+XAudio2 são os do Wine, que tocam pela WASAPI. O teste automático grava o que a máquina virtual
+toca e confere as notas.
+
 ## Rede
 
 - O TCP/IP é o da biblioteca `smoltcp`; `crates/net` faz dela soquetes com o comportamento que
@@ -256,7 +273,7 @@ Um mesmo arquivo atende vários nomes, porque no Windows eles também são facha
 | `ws2_32` | `ws2_32` |
 | `vulkan` | `vulkan-1` |
 | `janelas` | `user32`, `gdi32`, `comdlg32`, `winspool.drv`, `msimg32`, `shcore`, `dwmapi`, `uxtheme` e `opengl32` (só o que diz que não há) |
-| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `propsys`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm` |
+| `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `imm32`, `ole32`, `oleaut32`, `powrprof`, `propsys`, `rpcrt4`, `setupapi`, `shell32`, `userenv`, `version`, `winmm`, `avrt` |
 
 Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta
 do programa e nas pastas somadas com `AddDllDirectory` ou `SetDllDirectory`. Nenhuma DLL
@@ -322,7 +339,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - Um estouro de pilha sempre encerra o programa, sem chamar os tratadores dele.
 - A `msvcp140` completa, com `iostream` e `locale`, é a do Wine. Num disco sem ela, sobra a
   parte própria: exceções padrão, `exception_ptr`, mutexes, variáveis de condição e threads.
-- O COM só tem dois objetos: a memória (`IMalloc`) e a lista de aparelhos de som, vazia.
+- O COM só tem quatro tipos de objeto: a memória (`IMalloc`), os aparelhos de som, o DirectSound
+  e o XAudio2 2.7. Os dois últimos vêm das DLLs do Wine.
 - Só há um console: pedir outro (`CREATE_NEW_CONSOLE`, `CREATE_NO_WINDOW`) é aceito, mas o
   programa novo usa o mesmo. A função dada a `SetConsoleCtrlHandler` nunca é chamada:
   Ctrl+C encerra os programas Windows, também os que estão em segundo plano.
@@ -344,7 +362,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 - O valor FLS de uma fibra parada não é limpo quando a posição é liberada.
 - Os sinais do C (`signal`) só chegam por `raise` e `abort`.
 - Das janelas falta bastante: ver a lista em [graficos.md](graficos.md).
-- Sem som: os programas são informados de que não há placa.
+- Do som falta gravar (microfone), MIDI, o uso exclusivo da placa e tocar arquivos por `mciSendString`.
+  O volume de cada programa vale para ele, mas não aparece em lugar nenhum.
 - `SuspendThread` sempre falha, e `TerminateThread` só encerra a própria thread.
 - `longjmp` restaura os registradores, sem executar blocos `__finally` nem destrutores
   no caminho.
@@ -381,14 +400,17 @@ O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem mu
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
 Os horários dos arquivos são gravados em UTC. O vídeo é o do firmware ou o de uma placa
 virtio-gpu. Só nela os programas têm aceleração.
-O relógio tem resolução de 10 ms.
+Os programas leem o relógio com precisão de microssegundos, mas uma espera só termina em um dos avisos
+do relógio, a cada 10 ms.
+Só os programas Windows têm som, e só pelas saídas analógicas da placa-mãe: nada sai pelo HDMI ou
+DisplayPort da placa de vídeo. O driver só rodou na placa da máquina virtual.
 
 ## Próximos passos sugeridos
 
 A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 
 1. Soquetes locais com nome e passagem de descritores no Linux.
-2. Som.
+2. Som em programas Linux, e pelo HDMI ou DisplayPort.
 3. Objetos COM.
 4. DirectX 12 e drivers de vídeo, na ordem de [graficos.md](graficos.md). AMD e
    NVIDIA exigem um driver por família de placa, e as placas recentes também dependem de
