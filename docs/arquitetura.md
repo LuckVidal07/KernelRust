@@ -103,8 +103,10 @@ está em uma pasta sem permissão recebe erro ao usar caminhos relativos.
 
 ## Disco e arquivos
 
-O driver atende controladores AHCI (SATA) e espera cada comando por consulta, cedendo
-a vez aos outros programas. O sistema de arquivos é FAT32 com nomes longos, porque
+Há drivers para controladores AHCI (SATA) e NVMe e para discos USB. Eles mandam um comando por
+vez e esperam por consulta, cedendo a vez aos outros programas. Um controlador que não responde
+em 30 segundos é reiniciado, e o programa recebe um erro. Ao desligar o computador, o disco NVMe
+é avisado antes. O sistema de arquivos é FAT32 com nomes longos, porque
 Windows e Linux também o abrem e a especificação é pública.
 
 Proteções dos dados de quem usa:
@@ -303,7 +305,8 @@ exceções lançadas pelo próprio programa seguem a mesma busca, sem passar pel
 
 ## Limites atuais
 
-Um só núcleo, sem discos NVMe e IDE. Discos USB só com setores de 512 bytes.
+Um só núcleo, sem discos IDE. Discos USB e NVMe só com setores de 512 bytes. O driver NVMe só
+rodou em máquinas virtuais.
 O driver xHCI usa cadastros de 64 bytes quando o controlador pede, como fazem muitos PCs, mas
 as máquinas virtuais de teste só têm os de 32: essa parte ainda não foi exercitada.
 Os horários dos arquivos são gravados em UTC. O vídeo é o que o firmware entrega, sem aceleração.
@@ -316,7 +319,7 @@ A ordem segue o alvo: programas atuais de Windows e Linux, de 64 bits.
 1. Memória compartilhada entre programas, nos dois sistemas.
 2. `iostream` e `locale` da `msvcp140`.
 3. Janelas e desenho (`user32` e `gdi32`), com mouse.
-4. Discos NVMe e vários núcleos.
+4. Vários núcleos.
 5. PCI e vídeo. AMD e NVIDIA exigem um driver por família de placa, e as placas
    recentes também dependem de firmware assinado pelo fabricante.
 6. Programas de 32 bits.

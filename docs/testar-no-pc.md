@@ -7,7 +7,7 @@ ligar por alguns segundos, retire o pendrive e ligue de novo.
 ## O que o Fusao faz e não faz com o seu PC
 
 - Iniciado por USB, ele **não acessa os discos internos**: nem chega a ligar os controladores
-  deles. Em máquina virtual, os outros discos continuaram idênticos, byte a byte.
+  deles, SATA ou NVMe. Em máquina virtual, os outros discos continuaram idênticos, byte a byte.
 - Ele grava só na partição `Fusao dados` do próprio pendrive.
 - Com o cabo de rede ligado, ele pede um endereço ao roteador, como qualquer PC. Nenhum programa
   usa a rede sem a sua permissão. Para testar sem rede, basta deixar o cabo desligado.
@@ -78,6 +78,6 @@ do Windows ou formate-o com o próprio Rufus.
   preparou, sem aceleração.
 - A rede funciona só por cabo e com placas Realtek, como a da B550M AORUS ELITE. O driver dela foi
   escrito pela documentação e testado só com a placa parecida que a máquina virtual oferece.
-- Não há Wi-Fi, som, janelas nem acesso a discos NVMe.
+- Não há Wi-Fi, som nem janelas.
 - Teclados e mouses funcionam no modo simples do USB. Teclas de mídia não funcionam, e o mouse
   é reconhecido, mas ainda não tem uso no console.
