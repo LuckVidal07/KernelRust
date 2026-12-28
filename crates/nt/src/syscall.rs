@@ -29,7 +29,8 @@ pub fn code(e: MemError) -> u32 {
         MemError::BadAddress => status::ACCESS_VIOLATION,
         MemError::Overlap => status::CONFLICTING_ADDRESSES,
         MemError::OutOfMemory => status::NO_MEMORY,
-        MemError::WritableCode => status::ACCESS_DENIED,
+        MemError::WritableCode | MemError::ReadOnly => status::ACCESS_DENIED,
+        MemError::Disk => status::IO_DEVICE_ERROR,
     }
 }
 
@@ -43,6 +44,8 @@ pub struct NtProcess {
     pub dispatcher: u64,
     /// Reservas de `NtAllocateVirtualMemory`: base e tamanho.
     regions: BTreeMap<u64, u64>,
+    /// Vistas de seções: base e tamanho.
+    pub views: BTreeMap<u64, u64>,
     pub world: &'static World,
     pub table: Arc<Locked<Table>>,
     /// Pilha de cada thread, vazia na primeira, que dura até o fim.
@@ -65,6 +68,7 @@ impl NtProcess {
             started: false,
             dispatcher: 0,
             regions: BTreeMap::new(),
+            views: BTreeMap::new(),
             world,
             table,
             threads: BTreeMap::new(),
@@ -79,6 +83,28 @@ impl NtProcess {
     /// Reserva que contém `addr`.
     fn region(&self, addr: u64) -> Option<(u64, u64)> {
         self.regions.range(..=addr).next_back().map(|(&b, &l)| (b, l)).filter(|&(b, l)| addr < b + l)
+    }
+
+    /// Confere se `len` bytes cabem em `want`, ou escolhe um lugar se ele for zero.
+    pub fn choose(&self, want: u64, len: u64, m: &mut dyn Memory) -> Result<u64, u32> {
+        let base = if want == 0 {
+            let at = m.reserve(len.checked_add(mem::GRANULARITY).ok_or(status::NO_MEMORY)?).map_err(code)?;
+            align_up(at, mem::GRANULARITY)
+        } else {
+            want
+        };
+        let end = base.checked_add(len).filter(|&e| base >= USER_MIN && e <= USER_TOP);
+        let end = end.ok_or(status::INVALID_PARAMETER)?;
+        let taken =
+            self.region(end - 1).is_some_and(|(b, l)| b + l > base) || self.regions.range(base..end).next().is_some();
+        // A faixa pode ter algo que não veio daqui: imagens, pilha, TEB, vistas.
+        if taken || !m.is_free(base, len) {
+            return Err(status::CONFLICTING_ADDRESSES);
+        }
+        if self.regions.len() + self.views.len() >= MAX_REGIONS {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(base)
     }
 
     fn allocate(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
@@ -100,24 +126,13 @@ impl NtProcess {
         let start = align_down(want, if reserve { mem::GRANULARITY } else { PAGE });
         let len = align_up(want - start + len, PAGE);
         let base = if reserve {
-            let base = if want == 0 {
-                let at = m.reserve(len.checked_add(mem::GRANULARITY).ok_or(status::NO_MEMORY)?).map_err(code)?;
-                align_up(at, mem::GRANULARITY)
-            } else {
-                start
-            };
-            let end = base.checked_add(len).filter(|&e| base >= USER_MIN && e <= USER_TOP);
-            let end = end.ok_or(status::INVALID_PARAMETER)?;
-            let taken = self.region(end - 1).is_some_and(|(b, l)| b + l > base)
-                || self.regions.range(base..end).next().is_some();
-            // A faixa pode ter algo que não veio daqui: imagens, pilha, TEB.
-            if taken || !m.is_free(base, len) {
+            self.choose(start, len, m)?
+        } else if let Some((b, l)) = self.section_view(start) {
+            // As páginas de uma vista já estão comprometidas.
+            if start + len > b + l {
                 return Err(status::CONFLICTING_ADDRESSES);
             }
-            if self.regions.len() >= MAX_REGIONS {
-                return Err(status::NO_MEMORY);
-            }
-            base
+            start
         } else {
             let (b, l) = self.region(start).ok_or(status::CONFLICTING_ADDRESSES)?;
             if start + len > b + l {
@@ -168,10 +183,12 @@ impl NtProcess {
             return Err(status::INVALID_PARAMETER);
         }
         let prot = m.query(start);
-        let region = self.region(start);
+        let view = self.section_view(start);
+        let find = |at| self.region(at).or(self.section_view(at));
+        let region = find(start);
         let end = region.map_or(USER_TOP, |(b, l)| b + l);
         let mut stop = start + PAGE;
-        while stop < end && stop - start < MAX_PAGES * PAGE && m.query(stop) == prot && self.region(stop) == region {
+        while stop < end && stop - start < MAX_PAGES * PAGE && m.query(stop) == prot && find(stop) == region {
             stop += PAGE;
         }
         let state = match (prot, region) {
@@ -180,7 +197,11 @@ impl NtProcess {
             _ => mem::FREE,
         };
         let page = prot.map_or(0, page_flags);
-        let kind = if state == mem::FREE { 0 } else { mem::PRIVATE };
+        let kind = match state {
+            mem::FREE => 0,
+            _ if view.is_some() => mem::MAPPED,
+            _ => mem::PRIVATE,
+        };
         let mut out = [0u8; 48];
         out[..8].copy_from_slice(&start.to_le_bytes());
         out[8..16].copy_from_slice(&region.map_or(start, |r| r.0).to_le_bytes());
@@ -238,6 +259,10 @@ impl NtProcess {
             Call::QueryInformationThread => self.query_thread(a, sys),
             Call::CreateEvent => self.create_event(a, sys),
             Call::SetEvent => self.change_event(a, true, sys),
+            Call::CreateSection => self.create_section(a, sys),
+            Call::MapView => self.map_view(a, sys),
+            Call::UnmapView => self.unmap_view(a, sys),
+            Call::FlushView => self.flush_view(a, sys),
             Call::CreateTimer => self.create_timer(a, sys),
             Call::SetTimer => self.set_timer(a, sys),
             Call::ResetEvent => self.change_event(a, false, sys),
@@ -450,7 +475,7 @@ pub fn system_time(sys: &dyn Services) -> u64 {
     EPOCH_1601 + sys.boot_time() * 10_000_000 + sys.uptime_ns() / 100
 }
 
-fn protection(p: u32) -> Result<Prot, u32> {
+pub fn protection(p: u32) -> Result<Prot, u32> {
     let (read, write, exec) = match p {
         mem::NOACCESS => (false, false, false),
         mem::READONLY => (true, false, false),
