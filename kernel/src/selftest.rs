@@ -309,19 +309,52 @@ fn thread_exit() -> bool {
 
 fn process_leaks() -> bool {
     run_program("teste um dois");
-    let before = (mm::stats().free_frames, mm::stats().heap_free);
-    for _ in 0..5 {
-        run_program("teste um dois");
-        run_program("violar pilha");
-        run_program("teste.exe um dois");
-        run_program("threads falha");
-        run_program("threads.exe falha");
-        run_program("excecoes.exe cxx");
-        run_program("biblioteca.exe");
-        run_program("processos");
-        run_program("processos.exe");
+    keeps_memory(|| {
+        for _ in 0..5 {
+            run_program("teste um dois");
+            run_program("violar pilha");
+            run_program("teste.exe um dois");
+            run_program("threads falha");
+            run_program("threads.exe falha");
+            run_program("excecoes.exe cxx");
+            run_program("biblioteca.exe");
+            run_program("processos");
+            run_program("processos.exe");
+        }
+        true
+    })
+}
+
+/// O trabalho devolve toda a memória? As listas do kernel guardam a capacidade que já
+/// tiveram e podem crescer uma vez, conforme a ordem em que os programas rodam. Por isso uma
+/// diferença pequena no heap ganha outra chance, mas aí duas rodadas seguidas precisam
+/// terminar exatamente como começaram. Quadros perdidos nunca são aceitos, e toda diferença
+/// aparece no registro.
+fn keeps_memory(work: impl Fn() -> bool) -> bool {
+    const GROWTH: usize = 1024;
+    let state = || (mm::stats().free_frames, mm::stats().heap_free);
+    let first = state();
+    let (mut clean, mut needed) = (0, 1);
+    for _ in 0..4 {
+        let before = state();
+        if !work() {
+            return false;
+        }
+        let now = state();
+        if now == before {
+            clean += 1;
+            if clean == needed {
+                return true;
+            }
+            continue;
+        }
+        crate::log!("memória livre: eram {before:?}, agora são {now:?} (quadros, bytes do heap)");
+        if now.0 != first.0 || first.1.saturating_sub(now.1) > GROWTH {
+            return false;
+        }
+        (clean, needed) = (0, 2);
     }
-    before == (mm::stats().free_frames, mm::stats().heap_free)
+    false
 }
 
 fn triangle() -> bool {
