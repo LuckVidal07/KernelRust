@@ -420,12 +420,10 @@ fn sandbox() -> bool {
     let lives: Vec<_> = targets.iter().filter_map(|l| process::spawn(l, "/", &Rules::default()).ok()).collect();
     // O primeiro avisa, na pasta dele, que já criou os objetos.
     let flag = alloc::format!("/sandbox/{}/tmp/pronto", private_name(OTHER).unwrap_or_default());
-    let limit = timer::ticks() + 10 * timer::HZ;
-    while Shared.stat(&flag).is_err() && timer::ticks() < limit {
-        process::idle();
-    }
+    // Apagar exige que ele já tenha fechado o arquivo, o que pode vir um pouco depois.
+    let told = process::pause(10 * timer::HZ, || Shared.remove_file(&flag, true).is_ok());
     let ok = ready
-        && Shared.remove_file(&flag, true).is_ok()
+        && told
         && run_program("fuga") == Some(0)
         && run_program("fuga.exe") == Some(0)
         // Com o disco inteiro liberado, ele lê o arquivo, mas não chega às permissões nem ao sistema.
