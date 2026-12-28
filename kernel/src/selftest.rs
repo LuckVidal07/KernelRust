@@ -583,41 +583,42 @@ fn sandbox() -> bool {
     let lives: Vec<_> = targets.iter().filter_map(|l| process::spawn(l, "/", &Rules::default()).ok()).collect();
     // O primeiro avisa, na pasta dele, que já criou os objetos.
     let flag = alloc::format!("/sandbox/{}/tmp/pronto", private_name(OTHER).unwrap_or_default());
-    let limit = timer::ticks() + 10 * timer::HZ;
-    while Shared.stat(&flag).is_err() && timer::ticks() < limit {
-        process::idle();
-    }
-    let started = timer::ticks();
-    let passes = |line| {
-        let code = run_program(line);
-        if code != Some(0) {
-            crate::log!("{line}: {code:?} depois de {} tiques", timer::ticks() - started);
-        }
-        code == Some(0)
-    };
-    let ok = ready
-        && Shared.remove_file(&flag, true).is_ok()
-        && passes("fuga")
-        && passes("fuga.exe")
+    // Só dá para apagar o aviso depois que ele o fecha.
+    let warned = until(|| Shared.remove_file(&flag, true).is_ok());
+    let steps: [(&str, &dyn Fn() -> bool); 9] = [
+        ("preparar", &|| ready && lives.len() == targets.len()),
+        ("aviso do alvo", &|| warned),
+        ("fuga", &|| run_program("fuga") == Some(0)),
+        ("fuga.exe", &|| run_program("fuga.exe") == Some(0)),
         // Com o disco inteiro liberado, ele lê o arquivo, mas não chega às permissões nem ao sistema.
-        && {
+        ("fuga liberado", &|| {
             let mut all = Rules::default();
             all.allow("/bin/fuga", Access::Write, "/");
             run_with("fuga liberado", &all) == Some(0)
+        }),
+        ("alvos vivos", &|| lives.iter().all(|l| l.code().is_none())),
+        ("segredo", &|| disk::read_file(&mut Shared, SECRET, 100).is_ok_and(|d| d == b"segredo")),
+        ("arquivo novo", &|| Shared.stat("/novo.txt").is_err()),
+        ("limpeza", &|| {
+            for l in &lives {
+                process::kill(l);
+                process::wait(l);
+            }
+            let mut clean = had_rules || Shared.remove_file(RULES, true).is_ok();
+            for f in [SECRET, "/tmp/outro/fuga.exe"] {
+                clean &= Shared.remove_file(f, true).is_ok();
+            }
+            clean && Shared.remove_dir(OTHER).is_ok()
+        }),
+    ];
+    // Todos rodam, para que a limpeza aconteça mesmo depois de uma falha.
+    steps.iter().fold(true, |ok, (name, step)| {
+        let passed = step();
+        if !passed {
+            crate::log!("sandbox: falhou em \"{name}\"");
         }
-        && lives.len() == targets.len()
-        && lives.iter().all(|l| l.code().is_none())
-        && disk::read_file(&mut Shared, SECRET, 100).is_ok_and(|d| d == b"segredo")
-        && Shared.stat("/novo.txt").is_err();
-    for l in &lives {
-        process::kill(l);
-        process::wait(l);
-    }
-    let mut clean = !had_rules && Shared.remove_file(RULES, true).is_err();
-    for f in [SECRET, "/tmp/outro/fuga.exe"] {
-        clean |= Shared.remove_file(f, true).is_err();
-    }
-    ok && !clean && Shared.remove_dir(OTHER).is_ok()
+        ok & passed
+    })
 }
 
 fn disk_leaks() -> bool {
