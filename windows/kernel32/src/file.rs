@@ -294,7 +294,6 @@ pub extern "system" fn CloseHandle(h: u64) -> i32 {
     if h >= CURRENT_THREAD {
         return TRUE;
     }
-    mapping::closed(h);
     // SAFETY: o kernel confere o handle.
     check(unsafe { nt::NtClose(h) })
 }
