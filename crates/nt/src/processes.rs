@@ -33,7 +33,7 @@ fn status_of(e: LaunchError) -> u32 {
             LoadError::Memory(e) => code(e),
             LoadError::Unsupported | LoadError::Malformed => status::INVALID_IMAGE_FORMAT,
             LoadError::MissingSystemFile => status::DLL_NOT_FOUND,
-            LoadError::MissingLoader(_) | LoadError::Graphical => status::NOT_SUPPORTED,
+            LoadError::MissingLoader(_) => status::NOT_SUPPORTED,
         },
     }
 }

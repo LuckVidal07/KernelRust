@@ -172,12 +172,18 @@ impl Device {
     }
 }
 
-/// Lugares para pedidos simultâneos.
-pub const SLOTS: usize = 3;
-/// Descritores dos lugares curtos. O último lugar fica com todos os outros.
+/// Lugares para pedidos simultâneos: dois curtos, um para pedidos longos e um para cada
+/// cliente.
+pub const SLOTS: usize = 3 + CLIENTS;
+pub const CLIENTS: usize = 4;
+const LONG: usize = 2;
+/// Descritores de cada lugar curto e de cada cliente. O lugar longo fica com os outros.
 const SHORT: u16 = 2;
+const CLIENT: u16 = 20;
+/// Trechos que cabem no pedido de um cliente.
+pub const CLIENT_PIECES: usize = CLIENT as usize - 2;
 const MIN_SIZE: u16 = 32;
-/// A tabela de descritores ocupa uma página.
+/// A tabela de descritores ocupa uma página. Só uma fila deste tamanho atende clientes.
 const MAX_SIZE: u16 = 256;
 /// Descritores, pedidos, conclusões e, para cada lugar, o pedido e a resposta.
 const FRAMES: usize = 3 + 2 * SLOTS;
@@ -204,13 +210,19 @@ impl Queue {
         mm::phys_to_virt(self.frames[i])
     }
 
-    fn head(slot: usize) -> u16 {
-        slot as u16 * SHORT
+    pub fn has_clients(&self) -> bool {
+        self.size == MAX_SIZE
     }
 
-    /// Trechos de `extra` que cabem em um pedido no último lugar.
-    pub fn max_pieces(&self) -> usize {
-        usize::from(self.size - Self::head(SLOTS - 1) - 2)
+    /// Primeiro descritor do lugar e quantos ele tem.
+    fn place(&self, slot: usize) -> (u16, u16) {
+        let clients = if self.has_clients() { CLIENTS as u16 * CLIENT } else { 0 };
+        match slot {
+            ..LONG => (slot as u16 * SHORT, SHORT),
+            LONG => (LONG as u16 * SHORT, self.size - LONG as u16 * SHORT - clients),
+            _ if clients == 0 => (self.size, 0),
+            _ => (self.size - clients + (slot - LONG - 1) as u16 * CLIENT, CLIENT),
+        }
     }
 
     fn describe(&mut self, i: u16, (addr, len): (u64, u32), flags: u16) {
@@ -223,8 +235,8 @@ impl Queue {
     /// trechos continuam válidos até `is_done`.
     pub fn send(&mut self, slot: usize, request: &[u8], extra: &[(u64, u32)]) -> Result<(), TooLong> {
         assert!(!self.busy[slot], "pedido em lugar ocupado");
-        let room = if slot == SLOTS - 1 { self.max_pieces() } else { 0 };
-        if request.len() > PAGE as usize || extra.len() > room {
+        let (head, count) = self.place(slot);
+        if request.len() > PAGE as usize || extra.len() + 2 > usize::from(count) {
             return Err(TooLong);
         }
         let (out, back) = (3 + 2 * slot, 4 + 2 * slot);
@@ -233,7 +245,6 @@ impl Queue {
             self.frame(out).copy_from_nonoverlapping(request.as_ptr(), request.len());
             self.frame(back).write_bytes(0, PAGE as usize);
         }
-        let head = Self::head(slot);
         self.describe(head, (self.frames[out], request.len() as u32), NEXT);
         let mut at = head + 1;
         for &piece in extra {
@@ -263,7 +274,7 @@ impl Queue {
             let id = unsafe { used.cast::<u32>().add(1 + usize::from(self.seen % self.size) * 2).read_volatile() };
             self.seen = self.seen.wrapping_add(1);
             // O número vem de fora: um desconhecido é ignorado.
-            if let Some(slot) = (0..SLOTS).find(|&s| u32::from(Self::head(s)) == id) {
+            if let Some(slot) = (0..SLOTS).find(|&s| u32::from(self.place(s).0) == id) {
                 self.busy[slot] = false;
             }
         }

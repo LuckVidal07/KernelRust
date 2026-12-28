@@ -1,5 +1,5 @@
-//! Idioma, classificação de caracteres, comparação de textos e mensagens de erro. A única
-//! localidade é a invariante, com nomes em inglês.
+//! Classificação de caracteres, comparação de textos e mensagens de erro. Datas, números e
+//! idiomas ficam em `regional`.
 
 use crate::file::widen;
 use crate::*;
@@ -58,7 +58,7 @@ fn class(c: char) -> u16 {
     set(c.is_alphabetic(), 0x100);
     v | 0x200
 }
-fn as_char(c: u16) -> char {
+pub fn as_char(c: u16) -> char {
     char::from_u32(c.into()).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 #[unsafe(no_mangle)]
@@ -186,6 +186,28 @@ pub unsafe extern "system" fn CompareStringW(
     unsafe { compare(a, a_len, b, b_len, true, flags & 0x11 != 0) }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn CompareStringA(
+    locale: u32,
+    flags: u32,
+    a: *const u8,
+    a_len: i32,
+    b: *const u8,
+    b_len: i32,
+) -> i32 {
+    if a.is_null() || b.is_null() {
+        return fail(error::INVALID_PARAMETER);
+    }
+    // SAFETY: idem.
+    unsafe {
+        let wide = |p: *const u8, n: i32| {
+            let bytes = if n < 0 { apoio::cstr(p) } else { core::slice::from_raw_parts(p, n as usize) };
+            alloc::string::String::from_utf8_lossy(bytes).encode_utf16().collect::<alloc::vec::Vec<u16>>()
+        };
+        let (a, b) = (wide(a, a_len), wide(b, b_len));
+        CompareStringW(locale, flags, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32)
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn CompareStringEx(
     _: *const u16,
     flags: u32,
@@ -201,6 +223,16 @@ pub unsafe extern "system" fn CompareStringEx(
     unsafe { CompareStringW(0, flags, a, a_len, b, b_len) }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    // SAFETY: idem.
+    unsafe { compare(a, -1, b, -1, true, false) - 2 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpA(a: *const u8, b: *const u8) -> i32 {
+    // SAFETY: idem.
+    unsafe { lstrcmpW(widen(a).as_ptr(), widen(b).as_ptr()) }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
     // SAFETY: idem.
     unsafe { compare(a, -1, b, -1, true, true) - 2 }
@@ -211,260 +243,92 @@ pub unsafe extern "system" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
     unsafe { lstrcmpiW(widen(a).as_ptr(), widen(b).as_ptr()) }
 }
 
-const INVARIANT: u32 = 0x7f;
-macro_rules! constant {
-    ($($name:ident($($arg:ty),*) -> $ret:ty = $value:expr;)*) => {$(
-        #[unsafe(no_mangle)]
-        pub extern "system" fn $name($(_: $arg),*) -> $ret {
-            $value
+/// Texto dos erros que as nossas funções devolvem, em inglês para quem pede e em português
+/// para os outros.
+fn message(code: u32, language: u32) -> Option<&'static str> {
+    const ENGLISH: u32 = 9;
+    let (en, pt) = match code {
+        0 => ("The operation completed successfully.", "A operação foi concluída."),
+        1 => ("Incorrect function.", "Função incorreta."),
+        2 => ("The system cannot find the file specified.", "O sistema não encontrou o arquivo especificado."),
+        3 => ("The system cannot find the path specified.", "O sistema não encontrou o caminho especificado."),
+        4 => ("The system cannot open the file.", "O sistema não conseguiu abrir o arquivo."),
+        5 => ("Access is denied.", "Acesso negado."),
+        6 => ("The handle is invalid.", "O identificador é inválido."),
+        8 | 14 => (
+            "Not enough memory resources are available to complete this operation.",
+            "Não há memória suficiente para concluir esta operação.",
+        ),
+        13 => ("The data is invalid.", "Os dados são inválidos."),
+        15 => ("The system cannot find the drive specified.", "O sistema não encontrou a unidade especificada."),
+        18 => ("There are no more files.", "Não há mais arquivos."),
+        19 => ("The media is write protected.", "A mídia está protegida contra gravação."),
+        32 => (
+            "The process cannot access the file because it is being used by another process.",
+            "O arquivo está sendo usado por outro processo.",
+        ),
+        33 => (
+            "The process cannot access the file because another process has locked a portion of the file.",
+            "Outro processo bloqueou uma parte do arquivo.",
+        ),
+        38 => ("Reached the end of the file.", "Fim do arquivo."),
+        50 => ("The request is not supported.", "Não há suporte para este pedido."),
+        53 => ("The network path was not found.", "O caminho de rede não foi encontrado."),
+        80 => ("The file exists.", "O arquivo já existe."),
+        87 => ("The parameter is incorrect.", "Parâmetro incorreto."),
+        109 => ("The pipe has been ended.", "O pipe foi encerrado."),
+        112 => ("There is not enough space on the disk.", "Não há espaço suficiente no disco."),
+        120 => ("This function is not supported on this system.", "Não há suporte para esta função neste sistema."),
+        122 => (
+            "The data area passed to a system call is too small.",
+            "A área de dados passada para a chamada do sistema é pequena demais.",
+        ),
+        123 => (
+            "The filename, directory name, or volume label syntax is incorrect.",
+            "O nome do arquivo, da pasta ou do volume está incorreto.",
+        ),
+        126 => ("The specified module could not be found.", "O módulo especificado não foi encontrado."),
+        127 => ("The specified procedure could not be found.", "O procedimento especificado não foi encontrado."),
+        145 => ("The directory is not empty.", "A pasta não está vazia."),
+        183 => {
+            ("Cannot create a file when that file already exists.", "Não é possível criar um arquivo que já existe.")
         }
-    )*};
-}
-constant! {
-    GetUserDefaultLCID() -> u32 = INVARIANT;
-    GetSystemDefaultLCID() -> u32 = INVARIANT;
-    GetThreadLocale() -> u32 = INVARIANT;
-    GetUserDefaultLangID() -> u16 = INVARIANT as u16;
-    GetSystemDefaultLangID() -> u16 = INVARIANT as u16;
-    GetUserDefaultUILanguage() -> u16 = INVARIANT as u16;
-    LocaleNameToLCID(*const u16, u32) -> u32 = INVARIANT;
-    IsValidLocale(u32, u32) -> i32 = TRUE;
-    IsValidLocaleName(*const u16) -> i32 = TRUE;
-    AreFileApisANSI() -> i32 = TRUE;
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
-    if cap < 1 {
-        return fail(error::INSUFFICIENT_BUFFER);
-    }
-    // SAFETY: contrato da função. A localidade invariante tem nome vazio.
-    unsafe { out.write(0) };
-    1
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn EnumSystemLocalesW(f: unsafe extern "system" fn(*const u16) -> i32, _: u32) -> i32 {
-    // SAFETY: função do programa, que recebe o número da localidade em hexadecimal.
-    unsafe { f("0000007F\0".encode_utf16().collect::<Vec<u16>>().as_ptr()) };
-    TRUE
-}
-
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-
-/// Texto de um item da localidade (LCTYPE).
-fn info(kind: u32) -> Option<&'static str> {
-    Some(match kind & 0xffff {
-        0x02 | 0x1001 | 0x72 => "Invariant Language (Invariant Country)",
-        0x03 | 0x07 => "IVL",
-        0x0b | 0x1004 => "65001",
-        0x0c | 0x16 => ",",
-        0x0e | 0x17 => ".",
-        0x0f | 0x18 => ",",
-        0x10 => "3;0",
-        0x11 | 0x19 => "2",
-        0x14 => "\u{a4}",
-        0x1d => "/",
-        0x1e => ":",
-        0x1f => "MM/dd/yyyy",
-        0x20 => "dddd, dd MMMM yyyy",
-        0x28 => "AM",
-        0x29 => "PM",
-        0x50 => "",
-        0x51 => "-",
-        0x59 => "iv",
-        0x5a => "IV",
-        0x5c => "",
-        0x1003 => "HH:mm:ss",
-        k @ 0x2a..=0x30 => DAYS[k as usize - 0x2a],
-        k @ 0x31..=0x37 => &DAYS[k as usize - 0x31][..3],
-        k @ 0x38..=0x43 => MONTHS[k as usize - 0x38],
-        k @ 0x44..=0x4f => &MONTHS[k as usize - 0x44][..3],
+        193 => ("%1 is not a valid Win32 application.", "%1 não é um aplicativo Win32 válido."),
+        203 => (
+            "The system could not find the environment option that was entered.",
+            "O sistema não encontrou a variável de ambiente.",
+        ),
+        206 => ("The filename or extension is too long.", "O nome do arquivo ou a extensão é grande demais."),
+        223 => (
+            "The file size exceeds the limit allowed and cannot be saved.",
+            "O arquivo passa do tamanho permitido e não pode ser salvo.",
+        ),
+        234 => ("More data is available.", "Há mais dados disponíveis."),
+        259 => ("No more data is available.", "Não há mais dados disponíveis."),
+        267 => ("The directory name is invalid.", "O nome da pasta é inválido."),
+        487 => ("Attempt to access invalid address.", "Tentativa de acesso a um endereço inválido."),
+        995 => (
+            "The I/O operation has been aborted because of either a thread exit or an application request.",
+            "A operação de E/S foi cancelada porque a thread terminou ou o programa pediu.",
+        ),
+        998 => ("Invalid access to memory location.", "Acesso inválido à memória."),
+        1117 => (
+            "The request could not be performed because of an I/O device error.",
+            "O pedido falhou por causa de um erro no dispositivo de E/S.",
+        ),
+        1168 => ("Element not found.", "Elemento não encontrado."),
+        1392 => (
+            "The file or directory is corrupted and unreadable.",
+            "O arquivo ou a pasta está corrompido e não pode ser lido.",
+        ),
+        1460 => ("This operation returned because the timeout period expired.", "A operação passou do tempo limite."),
+        10093 => (
+            "Either the application has not called WSAStartup, or WSAStartup failed.",
+            "O programa não chamou WSAStartup, ou WSAStartup falhou.",
+        ),
         _ => return None,
-    })
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetLocaleInfoW(_: u32, kind: u32, out: *mut u16, cap: i32) -> i32 {
-    const AS_NUMBER: u32 = 0x2000_0000;
-    let Some(t) = info(kind) else { return fail(1004) }; // ERROR_INVALID_FLAGS
-    // SAFETY: contrato da função.
-    unsafe {
-        if kind & AS_NUMBER != 0 {
-            let v: u32 = t.parse().unwrap_or(0);
-            return text::output([v as u16, (v >> 16) as u16].into_iter(), out, cap);
-        }
-        text::output(t.encode_utf16().chain([0]), out, cap)
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetLocaleInfoEx(_: *const u16, kind: u32, out: *mut u16, cap: i32) -> i32 {
-    // SAFETY: idem.
-    unsafe { GetLocaleInfoW(0, kind, out, cap) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetLocaleInfoA(_: u32, kind: u32, out: *mut u8, cap: i32) -> i32 {
-    // SAFETY: idem.
-    match info(kind) {
-        Some(t) => unsafe { text::output(t.bytes().chain([0]), out, cap) },
-        None => fail(1004),
-    }
-}
-
-/// Data ou hora pelo modelo do Windows: repetições de `d`, `M`, `y`, `h`, `H`, `m`, `s`
-/// e `t`, com texto entre apóstrofos.
-unsafe fn moment(system_time: *const [u16; 8], model: *const u16, default: &str, out: *mut u16, cap: i32) -> i32 {
-    // SAFETY: contrato das funções que chamam esta.
-    let (t, model): ([u16; 8], Vec<u16>) = unsafe {
-        let t = if system_time.is_null() { time::now() } else { system_time.read() };
-        (t, if model.is_null() { default.encode_utf16().collect() } else { wstr(model).to_vec() })
     };
-    let mut s = alloc::string::String::new();
-    let mut i = 0;
-    while i < model.len() {
-        let c = as_char(model[i]);
-        let n = model[i..].iter().take_while(|&&k| k == model[i]).count();
-        i += n;
-        let mut number = |v: u16| s.push_str(&if n == 1 { alloc::format!("{v}") } else { alloc::format!("{v:02}") });
-        match c {
-            'd' if n > 2 => {
-                let day = DAYS[(usize::from(t[2]) + 6) % 7];
-                s.push_str(if n == 3 { &day[..3] } else { day });
-            }
-            'd' => number(t[3]),
-            'M' if n > 2 => {
-                let month = MONTHS[usize::from(t[1].clamp(1, 12)) - 1];
-                s.push_str(if n == 3 { &month[..3] } else { month });
-            }
-            'M' => number(t[1]),
-            'y' if n > 2 => s.push_str(&alloc::format!("{:04}", t[0])),
-            'y' => number(t[0] % 100),
-            'H' => number(t[4]),
-            'h' => number((t[4] + 11) % 12 + 1),
-            'm' => number(t[5]),
-            's' => number(t[6]),
-            't' => s.push_str(&(if t[4] < 12 { "AM" } else { "PM" })[..n.min(2)]),
-            '\'' => {
-                let end = model[i..].iter().position(|&k| k == 39).map_or(model.len(), |e| i + e);
-                s.extend(model[i..end].iter().map(|&k| as_char(k)));
-                i = end + 1;
-            }
-            c => s.extend(core::iter::repeat_n(c, n)),
-        }
-    }
-    // SAFETY: idem.
-    unsafe { text::output(s.encode_utf16().chain([0]), out, cap) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetDateFormatW(
-    _: u32,
-    flags: u32,
-    t: *const [u16; 8],
-    model: *const u16,
-    out: *mut u16,
-    cap: i32,
-) -> i32 {
-    // DATE_LONGDATE
-    // SAFETY: contrato da função.
-    unsafe { moment(t, model, if flags & 2 != 0 { "dddd, dd MMMM yyyy" } else { "MM/dd/yyyy" }, out, cap) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetTimeFormatW(
-    _: u32,
-    _: u32,
-    t: *const [u16; 8],
-    model: *const u16,
-    out: *mut u16,
-    cap: i32,
-) -> i32 {
-    // SAFETY: idem.
-    unsafe { moment(t, model, "HH:mm:ss", out, cap) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetDateFormatEx(
-    _: *const u16,
-    flags: u32,
-    t: *const [u16; 8],
-    model: *const u16,
-    out: *mut u16,
-    cap: i32,
-    _: *const u16,
-) -> i32 {
-    // SAFETY: idem.
-    unsafe { GetDateFormatW(0, flags, t, model, out, cap) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetTimeFormatEx(
-    _: *const u16,
-    flags: u32,
-    t: *const [u16; 8],
-    model: *const u16,
-    out: *mut u16,
-    cap: i32,
-) -> i32 {
-    // SAFETY: idem.
-    unsafe { GetTimeFormatW(0, flags, t, model, out, cap) }
-}
-
-/// Texto dos erros que as nossas funções devolvem.
-fn message(code: u32) -> Option<&'static str> {
-    Some(match code {
-        0 => "The operation completed successfully.",
-        1 => "Incorrect function.",
-        2 => "The system cannot find the file specified.",
-        3 => "The system cannot find the path specified.",
-        4 => "The system cannot open the file.",
-        5 => "Access is denied.",
-        6 => "The handle is invalid.",
-        8 | 14 => "Not enough memory resources are available to complete this operation.",
-        13 => "The data is invalid.",
-        15 => "The system cannot find the drive specified.",
-        18 => "There are no more files.",
-        19 => "The media is write protected.",
-        32 => "The process cannot access the file because it is being used by another process.",
-        33 => "The process cannot access the file because another process has locked a portion of the file.",
-        38 => "Reached the end of the file.",
-        50 => "The request is not supported.",
-        53 => "The network path was not found.",
-        80 => "The file exists.",
-        87 => "The parameter is incorrect.",
-        109 => "The pipe has been ended.",
-        112 => "There is not enough space on the disk.",
-        120 => "This function is not supported on this system.",
-        122 => "The data area passed to a system call is too small.",
-        123 => "The filename, directory name, or volume label syntax is incorrect.",
-        126 => "The specified module could not be found.",
-        127 => "The specified procedure could not be found.",
-        145 => "The directory is not empty.",
-        183 => "Cannot create a file when that file already exists.",
-        193 => "%1 is not a valid Win32 application.",
-        203 => "The system could not find the environment option that was entered.",
-        206 => "The filename or extension is too long.",
-        223 => "The file size exceeds the limit allowed and cannot be saved.",
-        234 => "More data is available.",
-        259 => "No more data is available.",
-        267 => "The directory name is invalid.",
-        487 => "Attempt to access invalid address.",
-        995 => "The I/O operation has been aborted because of either a thread exit or an application request.",
-        998 => "Invalid access to memory location.",
-        1117 => "The request could not be performed because of an I/O device error.",
-        1168 => "Element not found.",
-        1392 => "The file or directory is corrupted and unreadable.",
-        1460 => "This operation returned because the timeout period expired.",
-        10093 => "Either the application has not called WSAStartup, or WSAStartup failed.",
-        _ => return None,
-    })
+    Some(if language & 0x3ff == ENGLISH { en } else { pt })
 }
 
 const ALLOCATE: u32 = 0x100;
@@ -532,7 +396,7 @@ unsafe fn format(flags: u32, model: &[u16], args: usize, wide: bool) -> Vec<u16>
 }
 
 /// Texto do modelo ou do sistema, já montado; `None` se o código for desconhecido.
-unsafe fn compose(flags: u32, source: usize, code: u32, args: usize, wide: bool) -> Option<Vec<u16>> {
+unsafe fn compose(flags: u32, source: usize, code: u32, language: u32, args: usize, wide: bool) -> Option<Vec<u16>> {
     let model = if flags & FROM_STRING != 0 {
         // SAFETY: contrato de `FormatMessage`.
         unsafe {
@@ -547,7 +411,7 @@ unsafe fn compose(flags: u32, source: usize, code: u32, args: usize, wide: bool)
     } else {
         // Um HRESULT de erro do Windows leva o código na metade baixa.
         let code = if code >> 16 == 0x8007 { code & 0xffff } else { code };
-        let t = (flags & FROM_SYSTEM != 0).then(|| message(code)).flatten();
+        let t = (flags & FROM_SYSTEM != 0).then(|| message(code, language)).flatten();
         let Some(t) = t else {
             SetLastError(317); // ERROR_MR_MID_NOT_FOUND
             return None;
@@ -581,26 +445,28 @@ pub unsafe extern "system" fn FormatMessageW(
     flags: u32,
     source: usize,
     code: u32,
-    _language: u32,
+    language: u32,
     out: *mut u16,
     cap: u32,
     args: usize,
 ) -> u32 {
     // SAFETY: contrato da função.
-    unsafe { compose(flags, source, code, args, true).map_or(0, |t| deliver(&t, flags, out, cap)) }
+    unsafe { compose(flags, source, code, language, args, true).map_or(0, |t| deliver(&t, flags, out, cap)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FormatMessageA(
     flags: u32,
     source: usize,
     code: u32,
-    _language: u32,
+    language: u32,
     out: *mut u8,
     cap: u32,
     args: usize,
 ) -> u32 {
     // SAFETY: idem.
-    unsafe { compose(flags, source, code, args, false).map_or(0, |t| deliver(&file::narrow(&t), flags, out, cap)) }
+    unsafe {
+        compose(flags, source, code, language, args, false).map_or(0, |t| deliver(&file::narrow(&t), flags, out, cap))
+    }
 }
 
 /// Sem depurador, as mensagens de depuração somem, como no Windows.

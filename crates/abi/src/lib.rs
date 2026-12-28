@@ -11,9 +11,12 @@ pub mod io;
 mod life;
 pub mod net;
 pub mod section;
+pub mod sound;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod transfer;
+mod video;
+pub mod window;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -22,6 +25,7 @@ use alloc::vec::Vec;
 pub use fs;
 use fs::{Files, FsError};
 pub use life::{Launch, LaunchError, Life, lethal};
+pub use video::{MAX_SUBMIT, Shared, Video, VideoError};
 
 /// A quem um processo pertence. Definida ao carregar o executável e imutável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +198,10 @@ pub trait Common {
 /// O que o kernel oferece a um processo durante uma chamada de sistema.
 pub trait Services: Host + Common {
     fn memory(&mut self) -> &mut dyn Memory;
+    /// Placa de vídeo, para quem tiver permissão.
+    fn video(&mut self) -> &mut dyn Video;
+    fn windows(&mut self) -> &mut dyn window::Windows;
+    fn sound(&mut self) -> &mut dyn sound::Sound;
     /// De onde vem a memória de uma `Section`.
     fn backing(&self) -> &'static dyn section::Backing;
     fn pid(&self) -> u32;
@@ -360,8 +368,6 @@ pub enum LoadError {
     /// Falta o carregador de bibliotecas que o programa pede.
     MissingLoader(String),
     Malformed,
-    /// Programa com janelas.
-    Graphical,
     /// Falta um arquivo do sistema no disco de boot.
     MissingSystemFile,
     Memory(MemError),

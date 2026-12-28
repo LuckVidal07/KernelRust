@@ -18,7 +18,9 @@ mod mapping;
 mod memory;
 mod module;
 mod process;
+mod regional;
 mod resource;
+mod shlwapi;
 mod sync;
 mod system;
 mod text;
@@ -70,6 +72,8 @@ mod nt {
         pub fn NtDelayExecution(alertable: u8, interval: *const i64) -> u32;
         pub fn NtYieldExecution() -> u32;
         pub fn NtQuerySystemTime(out: *mut u64) -> u32;
+        pub fn FusaoRam(out: *mut [u64; 2]) -> u32;
+        pub fn RtlVerifyVersionInfo(info: *const u32, fields: u32, mask: u64) -> u32;
         pub fn NtQueryPerformanceCounter(counter: *mut u64, frequency: *mut u64) -> u32;
         pub fn NtClose(h: u64) -> u32;
         pub fn NtCreateFile(
@@ -233,6 +237,7 @@ mod error {
     pub const INVALID_FUNCTION: u32 = 1;
     pub const FILE_NOT_FOUND: u32 = 2;
     pub const PATH_NOT_FOUND: u32 = 3;
+    pub const ACCESS_DENIED: u32 = 5;
     pub const INVALID_HANDLE: u32 = 6;
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const SHARING_VIOLATION: u32 = 32;

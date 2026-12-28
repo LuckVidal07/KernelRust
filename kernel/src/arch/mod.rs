@@ -5,6 +5,7 @@ pub mod cores;
 pub mod cpu;
 mod gdt;
 pub mod input;
+mod mouse;
 pub mod pci;
 pub mod power;
 pub mod serial;
@@ -27,6 +28,9 @@ pub fn start_interrupts(rsdp: u64) -> &'static str {
     apic::init();
     let reference = timer::init();
     input::init();
+    if !mouse::init() {
+        crate::log!("mouse PS/2: não encontrado");
+    }
     cpu::enable_interrupts();
     reference
 }

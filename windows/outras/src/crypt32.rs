@@ -13,7 +13,7 @@ unsafe extern "system" {
     fn CreateFileW(p: *const u16, a: u32, s: u32, sec: usize, d: u32, f: u32, t: usize) -> usize;
     fn GetFileSizeEx(h: usize, out: *mut i64) -> i32;
     fn ReadFile(h: usize, buf: *mut u8, len: u32, done: *mut u32, over: usize) -> i32;
-    fn CloseHandle(h: usize) -> i32;
+    pub fn CloseHandle(h: usize) -> i32;
 }
 
 const FILE: &str = "C:\\etc\\ssl\\certs\\ca-certificates.crt\0";
@@ -44,8 +44,11 @@ fn certificate(der: Vec<u8>) -> usize {
     Box::into_raw(Box::new(c)).expose_provenance()
 }
 
-fn read() -> Option<Vec<u8>> {
-    let name: Vec<u16> = FILE.encode_utf16().collect();
+/// Um arquivo inteiro, até `largest` bytes. O nome termina em zero.
+pub fn read(name: &[u16], largest: i64) -> Option<Vec<u8>> {
+    if name.last() != Some(&0) {
+        return None;
+    }
     // SAFETY: nome terminado em zero e áreas do tamanho informado.
     unsafe {
         let h = CreateFileW(name.as_ptr(), 0x8000_0000, 7, 0, 3, 0, 0);
@@ -54,7 +57,7 @@ fn read() -> Option<Vec<u8>> {
         }
         let mut size = 0;
         GetFileSizeEx(h, &mut size);
-        let mut b = alloc::vec![0; size.clamp(0, LARGEST) as usize];
+        let mut b = alloc::vec![0; size.clamp(0, largest) as usize];
         let mut done = 0;
         let ok = ReadFile(h, b.as_mut_ptr(), b.len() as u32, &mut done, 0) != 0;
         CloseHandle(h);
@@ -93,7 +96,8 @@ fn roots() -> &'static Store {
     let at = if known != 0 {
         known
     } else {
-        let text = read().unwrap_or_default();
+        let name: Vec<u16> = FILE.encode_utf16().collect();
+        let text = read(&name, LARGEST).unwrap_or_default();
         let find =
             |from: usize, what: &[u8]| text[from..].windows(what.len()).position(|w| w == what).map(|i| i + from);
         let mut all = Store::default();

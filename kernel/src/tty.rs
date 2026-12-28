@@ -22,9 +22,12 @@ struct Input {
     end: bool,
     /// O console do kernel está pedindo um comando: as teclas são dele.
     prompt: bool,
+    /// Comando que veio do menu, e a pasta em que vale.
+    given: Option<(String, String)>,
 }
 
-static INPUT: Lock<Input> = Lock::new(Input { partial: String::new(), ready: Vec::new(), end: false, prompt: false });
+static INPUT: Lock<Input> =
+    Lock::new(Input { partial: String::new(), ready: Vec::new(), end: false, prompt: false, given: None });
 
 enum Edited {
     Line,
@@ -59,15 +62,36 @@ fn edit(line: &mut String, echo: bool) -> Option<Edited> {
     None
 }
 
-/// Lê uma linha, sem o fim de linha. `wait` espera por mais teclas.
-pub fn read_line(mut wait: impl FnMut()) -> String {
+/// Lê uma linha, sem o fim de linha. `wait` espera por mais teclas. Uma que veio de `give`
+/// traz a pasta em que vale.
+pub fn read_line(mut wait: impl FnMut()) -> (String, Option<String>) {
     INPUT.lock().prompt = true;
     let mut line = String::new();
-    while !matches!(edit(&mut line, true), Some(Edited::Line)) {
+    let result = loop {
+        if matches!(edit(&mut line, true), Some(Edited::Line)) {
+            break (line, None);
+        }
+        let given = INPUT.lock().given.take();
+        if let Some((command, folder)) = given {
+            // Toma o lugar do que estava sendo digitado.
+            line.chars().for_each(|_| print!("\u{8} \u{8}"));
+            print!("{command}\n");
+            break (command, Some(folder));
+        }
         wait();
-    }
+    };
     INPUT.lock().prompt = false;
-    line
+    result
+}
+
+/// Entrega um comando ao console, como se fosse digitado. `false` se ele não está livre.
+pub fn give(line: &str, folder: &str) -> bool {
+    let mut i = INPUT.lock();
+    let free = i.prompt && i.given.is_none();
+    if free {
+        i.given = Some((line.into(), folder.into()));
+    }
+    free
 }
 
 impl Input {

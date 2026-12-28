@@ -6,11 +6,13 @@ extern crate alloc;
 
 mod ahci;
 mod arch;
+mod area;
 mod console;
 mod device;
 mod disk;
 mod dma;
 mod gpu;
+mod hda;
 mod mm;
 mod net;
 mod nvme;
@@ -20,13 +22,19 @@ mod realtek;
 mod sandbox;
 mod selftest;
 mod shell;
+mod sound;
 mod sync;
 mod tty;
 mod usb;
 mod virtio;
 mod vulkan;
+mod windows;
 
+use alloc::format;
 use base::bootinfo::{BootInfo, MAGIC};
+
+/// Versão e processador em que o autoteste passou por último.
+const TESTED: &str = "/sistema/autoteste.txt";
 
 /// Chamado pelo carregador já com as tabelas de páginas definitivas.
 #[unsafe(no_mangle)]
@@ -69,6 +77,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     if let Some(card) = net::init() {
         println!("Rede       {card}");
     }
+    if sound::init() {
+        println!("Som        HD Audio, 48 kHz");
+    }
     match (disk::init(info), fs::Files::space(&mut disk::Shared)) {
         (Some(model), Ok((total, free))) => {
             println!("Disco      {model}: {} MiB livres de {} MiB", free >> 20, total >> 20)
@@ -79,7 +90,9 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
         let vulkan = if gpu::has_vulkan() { "com Vulkan" } else { "sem Vulkan" };
         println!("Placa      virtio-gpu, {w}x{h}, {vulkan}");
     }
+    windows::init();
     device::load_layout();
+    device::load_volume();
     // Antes dos testes, para restar alguma pista se um deles parar a máquina.
     device::log_hardware();
     device::save_log();
@@ -88,8 +101,20 @@ extern "sysv64" fn kernel_entry(info: *const BootInfo) -> ! {
     let option = |name| info.cmdline().split_whitespace().any(|w| w == name);
     let exit = option("selftest-exit");
     // Sem isto, um teste que devia usar a placa passaria mesmo sem encontrá-la.
-    let expected = (!option("exigir-placa") || gpu::present()) && (!option("exigir-vulkan") || gpu::has_vulkan());
-    let ok = selftest::run(exit) && expected;
+    let expected = (!option("exigir-placa") || gpu::present())
+        && (!option("exigir-vulkan") || gpu::has_vulkan())
+        && (!option("exigir-som") || sound::present());
+    // Já passou neste computador: não precisa atrasar o início toda vez.
+    let known = format!("{} em {}\n", env!("CARGO_PKG_VERSION"), arch::cpu::brand());
+    let tested = |data: &[u8]| data == known.as_bytes();
+    let skip = !exit && disk::read_file(&mut disk::Shared, TESTED, 256).is_ok_and(|d| tested(&d));
+    let ok = skip || selftest::run(exit) && expected;
+    if skip {
+        println!("O autoteste já passou neste computador. Para repetir, digite \"testes\".");
+    } else if ok && !exit {
+        // Sem conseguir gravar, ele só roda de novo na próxima vez.
+        let _ = disk::write_file(TESTED, known.as_bytes());
+    }
     if exit {
         // Conferido depois, de fora da máquina, por `cargo xtask testar`.
         let ok = ok
