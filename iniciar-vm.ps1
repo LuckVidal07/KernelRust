@@ -10,6 +10,7 @@ foreach ($f in $exe, $firmware, $disco) {
 Push-Location (Split-Path $disco)
 try {
     & $exe -machine q35 -cpu max -m 512 -net none -vga virtio `
+        -netdev user,id=rede -device rtl8139,netdev=rede `
         -drive "if=pflash,format=raw,readonly=on,file=$firmware" `
         -drive "format=raw,file=fusao.img"
 } finally { Pop-Location }

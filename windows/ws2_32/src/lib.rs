@@ -1,13 +1,19 @@
-//! `ws2_32.dll` do Fusao. Ainda não há rede: a biblioteca inicia, converte endereços e
-//! diz que a rede está fora do ar a quem tentar abrir uma conexão.
+//! `ws2_32.dll` do Fusao: soquetes de TCP e UDP. Quem os guarda é o kernel, e aqui ficam os
+//! formatos e os códigos de erro do Windows.
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
+
+extern crate alloc;
+
+mod names;
+mod sockets;
 
 use apoio::{cstr, wstr};
 use core::fmt::Write;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::ptr::null_mut;
+use ntabi::status;
 
 apoio::no_cxx!();
 
@@ -19,16 +25,79 @@ unsafe extern "system" {
     fn ResetEvent(h: u64) -> i32;
     fn CloseHandle(h: u64) -> i32;
     fn CreateEventW(security: usize, manual: i32, state: i32, name: *const u16) -> u64;
+    fn WaitForMultipleObjectsEx(count: u32, handles: *const u64, all: i32, ms: u32, alertable: i32) -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn OpenProcess(access: u32, inherit: i32, id: u32) -> u64;
+    fn DuplicateHandle(source: u64, h: u64, target: u64, out: *mut u64, access: u32, inherit: i32, options: u32)
+    -> i32;
+    fn GetProcessHeap() -> u64;
+    fn HeapAlloc(heap: u64, flags: u32, n: usize) -> *mut u8;
+    fn HeapFree(heap: u64, flags: u32, p: *mut u8) -> i32;
 }
+
+mod nt {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        pub fn NtClose(h: u64) -> u32;
+        pub fn NtCreateFile(
+            out: *mut u64,
+            access: u32,
+            object: *const [usize; 6],
+            iosb: *mut [u64; 2],
+            size: *const u64,
+            attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea: usize,
+            ea_len: u32,
+        ) -> u32;
+        pub fn NtDeviceIoControlFile(
+            file: u64,
+            event: u64,
+            routine: usize,
+            context: usize,
+            iosb: *mut [u64; 2],
+            code: u32,
+            input: usize,
+            input_len: u32,
+            out: usize,
+            out_len: u32,
+        ) -> u32;
+        pub fn FusaoOpenSocket(out: *mut u64, flags: u32) -> u32;
+        pub fn FusaoWaitIo(iosb: usize, deadline: *const i64) -> u32;
+    }
+}
+
+struct Heap;
+// SAFETY: `HeapAlloc` devolve blocos exclusivos, alinhados a 16 bytes; pedidos com
+// alinhamento maior são recusados.
+unsafe impl core::alloc::GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        if l.align() > 16 {
+            return null_mut();
+        }
+        // SAFETY: chamada simples.
+        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: core::alloc::Layout) {
+        // SAFETY: contrato de GlobalAlloc.
+        unsafe { HeapFree(GetProcessHeap(), 0, p) };
+    }
+}
+#[global_allocator]
+static HEAP: Heap = Heap;
 
 const EFAULT: u32 = 10014;
 const EINVAL: u32 = 10022;
-const ENOTSOCK: u32 = 10038;
+const ENOPROTOOPT: u32 = 10042;
+const EOPNOTSUPP: u32 = 10045;
 const EAFNOSUPPORT: u32 = 10047;
 const ENETDOWN: u32 = 10050;
+const ENOBUFS: u32 = 10055;
 const TYPE_NOT_FOUND: u32 = 10109;
 const HOST_NOT_FOUND: u32 = 11001;
-const NO_RECOVERY: u32 = 11003;
+const NO_DATA: u32 = 11004;
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 23;
 
@@ -46,62 +115,10 @@ macro_rules! constant {
         }
     )*};
 }
-// Nenhum número é de um soquete, porque nenhum chega a ser criado.
 constant! {
     WSACleanup() -> i32 = 0;
-    socket(i32, i32, i32) -> u64 = fail(ENETDOWN) as i64 as u64;
-    WSASocketW(i32, i32, i32, usize, u32, u32) -> u64 = fail(ENETDOWN) as i64 as u64;
-    WSASocketA(i32, i32, i32, usize, u32, u32) -> u64 = fail(ENETDOWN) as i64 as u64;
-    accept(u64, usize, usize) -> u64 = fail(ENOTSOCK) as i64 as u64;
-    bind(u64, usize, i32) -> i32 = fail(ENOTSOCK);
-    closesocket(u64) -> i32 = fail(ENOTSOCK);
-    connect(u64, usize, i32) -> i32 = fail(ENOTSOCK);
-    getpeername(u64, usize, usize) -> i32 = fail(ENOTSOCK);
-    getsockname(u64, usize, usize) -> i32 = fail(ENOTSOCK);
-    getsockopt(u64, i32, i32, usize, usize) -> i32 = fail(ENOTSOCK);
-    setsockopt(u64, i32, i32, usize, i32) -> i32 = fail(ENOTSOCK);
-    ioctlsocket(u64, i32, usize) -> i32 = fail(ENOTSOCK);
-    listen(u64, i32) -> i32 = fail(ENOTSOCK);
-    recv(u64, usize, i32, i32) -> i32 = fail(ENOTSOCK);
-    recvfrom(u64, usize, i32, i32, usize, usize) -> i32 = fail(ENOTSOCK);
-    send(u64, usize, i32, i32) -> i32 = fail(ENOTSOCK);
-    sendto(u64, usize, i32, i32, usize, i32) -> i32 = fail(ENOTSOCK);
-    shutdown(u64, i32) -> i32 = fail(ENOTSOCK);
-    select(i32, usize, usize, usize, usize) -> i32 = fail(EINVAL);
-    WSAPoll(usize, u32, i32) -> i32 = fail(EINVAL);
-    WSAConnect(u64, usize, i32, usize, usize, usize, usize) -> i32 = fail(ENOTSOCK);
-    WSADuplicateSocketW(u64, u32, usize) -> i32 = fail(ENOTSOCK);
-    WSAEnumNetworkEvents(u64, u64, usize) -> i32 = fail(ENOTSOCK);
-    WSAEventSelect(u64, u64, i32) -> i32 = fail(ENOTSOCK);
-    WSAAsyncSelect(u64, usize, u32, i32) -> i32 = fail(ENOTSOCK);
-    WSAIoctl(u64, u32, usize, u32, usize, u32, usize, usize, usize) -> i32 = fail(ENOTSOCK);
-    WSAGetOverlappedResult(u64, usize, usize, i32, usize) -> i32 = { fail(ENOTSOCK); 0 };
-    WSARecv(u64, usize, u32, usize, usize, usize, usize) -> i32 = fail(ENOTSOCK);
-    WSARecvFrom(u64, usize, u32, usize, usize, usize, usize, usize, usize) -> i32 = fail(ENOTSOCK);
-    WSASend(u64, usize, u32, usize, u32, usize, usize) -> i32 = fail(ENOTSOCK);
-    WSASendTo(u64, usize, u32, usize, u32, usize, i32, usize, usize) -> i32 = fail(ENOTSOCK);
+    WSAAsyncSelect(u64, usize, u32, i32) -> i32 = fail(EOPNOTSUPP);
     WSAEnumProtocolsW(usize, usize, usize) -> i32 = fail(ENETDOWN);
-    gethostbyaddr(usize, i32, i32) -> usize = { fail(NO_RECOVERY); 0 };
-    gethostbyname(usize) -> usize = { fail(HOST_NOT_FOUND); 0 };
-    getprotobyname(usize) -> usize = { fail(NO_RECOVERY); 0 };
-    getprotobynumber(i32) -> usize = { fail(NO_RECOVERY); 0 };
-    getservbyname(usize, usize) -> usize = { fail(TYPE_NOT_FOUND); 0 };
-    getservbyport(i32, usize) -> usize = { fail(TYPE_NOT_FOUND); 0 };
-    getnameinfo(usize, i32, usize, u32, usize, u32, i32) -> i32 = NO_RECOVERY as i32;
-    freeaddrinfo(usize) -> () = ();
-    FreeAddrInfoW(usize) -> () = ();
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn getaddrinfo(_: usize, _: usize, _: usize, out: *mut usize) -> i32 {
-    // SAFETY: contrato da função.
-    unsafe { out.write(0) };
-    fail(HOST_NOT_FOUND);
-    HOST_NOT_FOUND as i32
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetAddrInfoW(node: usize, service: usize, hints: usize, out: *mut usize) -> i32 {
-    // SAFETY: idem.
-    unsafe { getaddrinfo(node, service, hints, out) }
 }
 
 #[unsafe(no_mangle)]
@@ -312,4 +329,15 @@ pub extern "system" fn WSAResetEvent(h: u64) -> i32 {
 pub extern "system" fn WSACloseEvent(h: u64) -> i32 {
     // SAFETY: idem.
     unsafe { CloseHandle(h) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WSAWaitForMultipleEvents(
+    count: u32,
+    handles: *const u64,
+    all: i32,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
+    // SAFETY: contrato da função.
+    unsafe { WaitForMultipleObjectsEx(count, handles, all, ms, alertable) }
 }

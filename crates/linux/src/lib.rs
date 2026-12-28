@@ -10,6 +10,7 @@ mod load;
 mod locks;
 mod processes;
 mod signals;
+mod sockets;
 mod syscall;
 mod threads;
 

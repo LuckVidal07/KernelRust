@@ -29,6 +29,7 @@ pub struct Fake {
     pub launched: Vec<(String, Vec<Vec<u8>>)>,
     pub forked: Vec<Box<dyn Process>>,
     pub notified: u32,
+    pub network: crate::net::Offline,
 }
 
 impl Default for Fake {
@@ -53,6 +54,7 @@ impl Default for Fake {
             launched: vec![],
             forked: vec![],
             notified: 0,
+            network: crate::net::Offline,
         }
     }
 }
@@ -147,6 +149,9 @@ impl Fake {
 impl Common for Fake {
     fn files(&mut self) -> &mut dyn Files {
         &mut self.volume
+    }
+    fn net(&mut self) -> &mut dyn crate::net::Network {
+        &mut self.network
     }
     fn wake(&mut self, thread: u32) {
         self.woken.push(thread);

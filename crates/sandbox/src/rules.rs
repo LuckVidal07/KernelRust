@@ -1,6 +1,6 @@
 //! Permissões dadas por quem usa o computador, em um arquivo de texto: uma por linha, com
 //! `ler` ou `gravar`, o programa e a pasta liberada, separados por tabulação. `usar`, o
-//! programa e `video` liberam a placa de vídeo.
+//! programa e `video` ou `rede` liberam a placa de vídeo ou a rede.
 
 use crate::{Access, same_path};
 use alloc::string::String;
@@ -19,6 +19,8 @@ pub struct Rules {
     pub paths: Vec<Rule>,
     /// Programas que podem usar a placa de vídeo. Sem isso, ela é negada.
     pub video: Vec<String>,
+    /// Programas que podem usar a rede.
+    pub network: Vec<String>,
 }
 
 fn valid(path: &str) -> bool {
@@ -43,6 +45,10 @@ impl Rules {
                     rules.allow_video(app);
                     continue;
                 }
+                "usar" if path == "rede" => {
+                    rules.allow_network(app);
+                    continue;
+                }
                 _ => continue,
             };
             rules.allow(app, access, path);
@@ -54,6 +60,9 @@ impl Rules {
         let mut out = String::new();
         for app in &self.video {
             let _ = writeln!(out, "usar\t{app}\tvideo");
+        }
+        for app in &self.network {
+            let _ = writeln!(out, "usar\t{app}\trede");
         }
         for r in &self.paths {
             let access = if r.access == Access::Write { "gravar" } else { "ler" };
@@ -95,6 +104,24 @@ impl Rules {
 
     pub fn video(&self, app: &str) -> bool {
         self.video.iter().any(|a| same_path(a, app))
+    }
+
+    pub fn allow_network(&mut self, app: &str) -> bool {
+        if valid(app) && !self.network(app) {
+            self.network.push(app.into());
+        }
+        valid(app)
+    }
+
+    /// Retira a permissão de rede. `false` se não havia.
+    pub fn block_network(&mut self, app: &str) -> bool {
+        let before = self.network.len();
+        self.network.retain(|a| !same_path(a, app));
+        self.network.len() < before
+    }
+
+    pub fn network(&self, app: &str) -> bool {
+        self.network.iter().any(|a| same_path(a, app))
     }
 
     pub fn of(&self, app: &str) -> impl Iterator<Item = &Rule> {

@@ -29,6 +29,10 @@ pub struct Sandbox {
     app: String,
     /// Pode usar a placa de vídeo.
     pub video: bool,
+    /// Pode usar a rede.
+    pub network: bool,
+    /// Tentou usá-la sem poder.
+    pub wanted_network: AtomicBool,
     space: Arc<Space>,
     refused: Lock<Vec<(String, Access)>>,
 }
@@ -57,7 +61,15 @@ impl Sandbox {
             }
         }
         let space = Arc::new(Space::new(&app, rules, &mut Shared));
-        Arc::new(Self { number, video: rules.video(&app), app, space, refused: Lock::new(Vec::new()) })
+        Arc::new(Self {
+            number,
+            video: rules.video(&app),
+            network: rules.network(&app),
+            wanted_network: AtomicBool::new(false),
+            app,
+            space,
+            refused: Lock::new(Vec::new()),
+        })
     }
 }
 
@@ -66,6 +78,10 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         if QUIET.load(Ordering::Relaxed) {
             return;
+        }
+        if self.wanted_network.load(Ordering::Relaxed) {
+            println!("Sandbox: {} tentou usar a rede e foi impedido.", self.app);
+            println!("  Para liberar: permitir \"{}\" usar rede", self.app);
         }
         // Consultar o disco pode ceder a vez, então a trava não pode ficar presa.
         let refused = core::mem::take(&mut *self.refused.lock());
