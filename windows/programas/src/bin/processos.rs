@@ -168,6 +168,53 @@ fn objetos_com_nome() -> bool {
     }
 }
 
+/// O filho soma na memória com nome criada aqui, e os dois veem o mesmo conteúdo.
+fn memoria_dividida() -> bool {
+    const TAMANHO: usize = 3 * 65_536;
+    let nome = w("Local\\fusao-memoria");
+    // SAFETY: a vista tem `TAMANHO` bytes, e o filho só mexe nela enquanto esperamos.
+    unsafe {
+        let secao = CreateFileMappingW(usize::MAX, 0, 4, 0, TAMANHO as u32, nome.as_ptr());
+        let novo = secao != 0 && GetLastError() == 0;
+        let vista = MapViewOfFile(secao, 6, 0, 0, 0);
+        if !novo || vista.is_null() {
+            return false;
+        }
+        let outra = MapViewOfFile(secao, 4, 0, 65_536, 4096);
+        let copia = MapViewOfFile(secao, 1, 0, 65_536, 4096);
+        copia.write_volatile(9);
+        vista.add(65_536).write_volatile(20);
+        let filho = rodar("processos.exe somar", b"") == Some((0, Vec::new()));
+        let somou = vista.add(65_536).read_volatile() == 21 && outra.read_volatile() == 21;
+        let separada = copia.read_volatile() == 9;
+        // Posição fora do múltiplo de 64 KiB.
+        let torta = MapViewOfFile(secao, 4, 0, 4096, 4096).is_null() && GetLastError() == 1132;
+        // Aberta só para leitura, não aceita vista para gravar.
+        let leitura = CreateFileMappingW(usize::MAX, 0, 2, 0, 4096, null());
+        let negada = MapViewOfFile(leitura, 2, 0, 0, 0).is_null() && GetLastError() == 5;
+        let repetida = CreateFileMappingW(usize::MAX, 0, 4, 0, 4096, nome.as_ptr());
+        let existia = GetLastError() == 183;
+        [secao, leitura, repetida].into_iter().for_each(fechar);
+        // A vista segura a memória, mas o nome some com o último handle.
+        let sumiu = OpenFileMappingW(4, 0, nome.as_ptr()) == 0 && GetLastError() == 2;
+        let desfez = [vista, outra, copia].into_iter().all(|v| UnmapViewOfFile(v) != 0);
+        let ok = filho && somou && separada && torta && negada && existia && sumiu && desfez;
+        ok && UnmapViewOfFile(vista) == 0
+    }
+}
+fn somar() -> bool {
+    // SAFETY: texto terminado em zero; o pai criou a seção com três blocos de 64 KiB.
+    unsafe {
+        let secao = OpenFileMappingW(6, 0, w("Local\\fusao-memoria").as_ptr());
+        let vista = MapViewOfFile(secao, 6, 0, 0, 0);
+        !vista.is_null() && {
+            let p = vista.add(65_536);
+            p.write_volatile(p.read_volatile() + 1);
+            p.read_volatile() == 21
+        }
+    }
+}
+
 /// Cano com nome e leitura em segundo plano, que termina em uma porta de conclusão.
 fn segundo_plano() -> bool {
     const OVERLAPPED: u32 = 0x4000_0000;
@@ -256,6 +303,7 @@ extern "system" fn mainCRTStartup() -> u32 {
             // SAFETY: sem requisitos.
             unsafe { Sleep(INFINITE) };
         }
+        ("somar", _) => return u32::from(!somar()),
         ("avisar", _) => {
             const MODIFY: u32 = 2;
             // SAFETY: texto terminado em zero.
@@ -263,12 +311,13 @@ extern "system" fn mainCRTStartup() -> u32 {
         }
         _ => {}
     }
-    let testes: [(&str, fn() -> bool); 9] = [
+    let testes: [(&str, fn() -> bool); 10] = [
         ("canos", canos),
         ("códigos de saída", codigos),
         ("processo parado e encerrado", parado_e_encerrado),
         ("grupo de processos", grupo),
         ("objetos com nome", objetos_com_nome),
+        ("memória dividida", memoria_dividida),
         ("operações em segundo plano", segundo_plano),
         ("relógios", relogio),
         ("cmd.exe", interpretador),

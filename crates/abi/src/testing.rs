@@ -1,17 +1,107 @@
 //! Kernel de mentira para testar as camadas no computador de desenvolvimento.
 
 use crate::io::Locked;
+use crate::section::{Backing, View};
 use crate::{
-    Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, MemError, Memory, Process, Prot, Services,
-    Start,
+    Common, ConsoleMode, Context, Fork, Host, Launch, LaunchError, Life, Mapping, MemError, Memory, Process, Prot,
+    Services, Start,
 };
 use base::layout::{PAGE, USER_MIN, USER_TOP};
-use fs::{Files, RamDisk, Volume};
+use fs::{FileId, Files, FsError, RamDisk, Volume};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Os arquivos mapeados são de todo o processo: só um teste por vez pode mexer neles.
+pub static FILES: Mutex<()> = Mutex::new(());
+
+/// Quadros e arquivos de mentira para `Section`.
+#[derive(Default)]
+pub struct Frames(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    used: usize,
+    limit: Option<usize>,
+    files: BTreeMap<u32, (Vec<u8>, usize)>,
+}
+
+#[repr(align(4096))]
+struct Frame(#[allow(dead_code)] [u8; PAGE as usize]);
+
+impl Frames {
+    pub fn leak() -> &'static Self {
+        Box::leak(Box::default())
+    }
+    pub fn used(&self) -> usize {
+        self.0.lock().unwrap().used
+    }
+    pub fn limit(&self, frames: usize) {
+        self.0.lock().unwrap().limit = Some(frames);
+    }
+    pub fn put(&self, file: FileId, data: Vec<u8>) {
+        self.0.lock().unwrap().files.insert(file.0, (data, 0));
+    }
+    pub fn get(&self, file: FileId) -> Vec<u8> {
+        self.0.lock().unwrap().files[&file.0].0.clone()
+    }
+    pub fn opens(&self, file: FileId) -> usize {
+        self.0.lock().unwrap().files[&file.0].1
+    }
+}
+
+impl Backing for Frames {
+    fn alloc(&self) -> Option<u64> {
+        let mut s = self.0.lock().unwrap();
+        if s.limit.is_some_and(|l| s.used >= l) {
+            return None;
+        }
+        s.used += 1;
+        Some(Box::into_raw(Box::new(Frame([0; PAGE as usize]))) as u64)
+    }
+    fn free(&self, frame: u64) {
+        self.0.lock().unwrap().used -= 1;
+        // SAFETY: veio de `alloc`, e quem devolve não o usa mais.
+        drop(unsafe { Box::from_raw(frame as *mut Frame) });
+    }
+    fn bytes(&self, frame: u64) -> *mut u8 {
+        frame as *mut u8
+    }
+    fn load(&self, file: FileId, at: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let s = self.0.lock().unwrap();
+        let data = s.files[&file.0].0.get(at as usize..).unwrap_or_default();
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+    fn store(&self, file: FileId, at: u64, data: &[u8]) -> Result<(), FsError> {
+        let mut s = self.0.lock().unwrap();
+        let f = &mut s.files.get_mut(&file.0).unwrap().0;
+        f.resize(f.len().max(at as usize + data.len()), 0);
+        f[at as usize..][..data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn open(&self, file: FileId) -> Result<u64, FsError> {
+        let mut s = self.0.lock().unwrap();
+        let f = s.files.get_mut(&file.0).ok_or(FsError::NotFound)?;
+        f.1 += 1;
+        Ok(f.0.len() as u64)
+    }
+    fn close(&self, file: FileId) {
+        self.0.lock().unwrap().files.get_mut(&file.0).unwrap().1 -= 1;
+    }
+}
+
+enum Page {
+    Own(Vec<u8>),
+    /// Divide a página desta posição.
+    Shown(Arc<View>, u64),
+    /// Copiará a desta posição no primeiro uso.
+    Copy(Arc<View>, u64),
+}
 
 pub struct Fake {
-    pages: BTreeMap<u64, (Prot, Vec<u8>)>,
+    pages: BTreeMap<u64, (Prot, Page)>,
+    pub backing: &'static Frames,
     next: u64,
     pub files: Vec<(&'static str, &'static [u8])>,
     pub output: Vec<u8>,
@@ -41,6 +131,7 @@ impl Default for Fake {
         let volume = Volume::mount(disk).unwrap();
         Self {
             pages: BTreeMap::new(),
+            backing: Frames::leak(),
             next: 0,
             files: vec![],
             output: vec![],
@@ -69,7 +160,61 @@ fn range(addr: u64, len: u64) -> Result<std::ops::Range<u64>, MemError> {
     if ok { Ok(addr / PAGE..end / PAGE) } else { Err(MemError::BadAddress) }
 }
 
+impl Fake {
+    /// Bytes de uma página, com a permissão conferida por `allowed`.
+    fn bytes(&mut self, addr: u64, allowed: impl FnOnce(Prot) -> bool) -> Result<*mut u8, MemError> {
+        let (prot, page) = self.pages.get_mut(&(addr / PAGE)).ok_or(MemError::BadAddress)?;
+        if !allowed(*prot) {
+            return Err(MemError::BadAddress);
+        }
+        if let Page::Copy(view, offset) = page {
+            let mut data = vec![0; PAGE as usize];
+            if view.read(*offset, &mut data).map_err(|_| MemError::Disk)? == 0 {
+                return Err(MemError::BadAddress);
+            }
+            *page = Page::Own(data);
+        }
+        let start = match page {
+            Page::Own(data) => data.as_mut_ptr(),
+            Page::Shown(view, offset) => {
+                self.backing.bytes(view.page(*offset / PAGE).map_err(|_| MemError::BadAddress)?)
+            }
+            Page::Copy(..) => unreachable!(),
+        };
+        Ok(start.wrapping_add((addr % PAGE) as usize))
+    }
+}
+
 impl Memory for Fake {
+    fn show(&mut self, addr: u64, len: u64, prot: Prot, m: Mapping) -> Result<(), MemError> {
+        let r = range(addr, len)?;
+        if self.pages.range(r.clone()).next().is_some() {
+            return Err(MemError::Overlap);
+        }
+        let view = Arc::new(m.view);
+        self.pages.extend(r.clone().map(|p| {
+            let at = m.offset + (p - r.start) * PAGE;
+            (p, (prot, if m.private { Page::Copy(view.clone(), at) } else { Page::Shown(view.clone(), at) }))
+        }));
+        Ok(())
+    }
+    fn flush(&mut self, _: u64, _: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+    fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
+        for p in range(addr, len)? {
+            if let Page::Own(data) = &mut self.pages.get_mut(&p).ok_or(MemError::BadAddress)?.1 {
+                data.fill(0);
+            }
+        }
+        Ok(())
+    }
+    fn shared(&mut self, addr: u64) -> Option<(u64, u64)> {
+        match self.pages.get(&(addr / PAGE)) {
+            Some((_, Page::Shown(view, offset))) => Some((view.id, offset + addr % PAGE)),
+            _ => None,
+        }
+    }
     fn map(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError> {
         let r = range(addr, len)?;
         if prot.write && prot.exec {
@@ -78,7 +223,7 @@ impl Memory for Fake {
         if self.pages.range(r.clone()).next().is_some() {
             return Err(MemError::Overlap);
         }
-        self.pages.extend(r.map(|p| (p, (prot, vec![0; PAGE as usize]))));
+        self.pages.extend(r.map(|p| (p, (prot, Page::Own(vec![0; PAGE as usize])))));
         Ok(())
     }
     fn reserve(&mut self, len: u64) -> Result<u64, MemError> {
@@ -112,22 +257,16 @@ impl Memory for Fake {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemError> {
         for (i, b) in buf.iter_mut().enumerate() {
             let a = addr.checked_add(i as u64).ok_or(MemError::BadAddress)?;
-            let (prot, data) = self.pages.get(&(a / PAGE)).ok_or(MemError::BadAddress)?;
-            if !prot.read {
-                return Err(MemError::BadAddress);
-            }
-            *b = data[(a % PAGE) as usize];
+            // SAFETY: byte dentro da página.
+            *b = unsafe { *self.bytes(a, |p| p.read)? };
         }
         Ok(())
     }
     fn write(&mut self, addr: u64, src: &[u8]) -> Result<(), MemError> {
         for (i, b) in src.iter().enumerate() {
             let a = addr.checked_add(i as u64).ok_or(MemError::BadAddress)?;
-            let (prot, data) = self.pages.get_mut(&(a / PAGE)).ok_or(MemError::BadAddress)?;
-            if !prot.write {
-                return Err(MemError::BadAddress);
-            }
-            data[(a % PAGE) as usize] = *b;
+            // SAFETY: byte dentro da página.
+            unsafe { *self.bytes(a, |p| p.write)? = *b };
         }
         Ok(())
     }
@@ -174,6 +313,9 @@ impl Common for Fake {
 impl Services for Fake {
     fn memory(&mut self) -> &mut dyn Memory {
         self
+    }
+    fn backing(&self) -> &'static dyn Backing {
+        self.backing
     }
     fn life(&self) -> Arc<Life> {
         self.life.clone()

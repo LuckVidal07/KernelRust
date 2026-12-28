@@ -64,6 +64,14 @@ pub fn alloc_frame() -> Option<u64> {
     Some(f)
 }
 
+/// Quadros que os programas nunca podem tomar, para o kernel seguir funcionando.
+const RESERVED_FRAMES: u64 = 1024;
+
+/// Quadro para um programa. `None` quando restam poucos.
+pub fn spare_frame() -> Option<u64> {
+    if (stats().free_frames as u64) < RESERVED_FRAMES { None } else { alloc_frame() }
+}
+
 pub fn free_frame(phys: u64) {
     FRAMES.lock().as_mut().expect("memória não iniciada").free(phys);
 }

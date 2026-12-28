@@ -1,25 +1,72 @@
 //! Espaço de endereços de um processo.
 
-use super::{Window, alloc_frame, free_frame, kernel_root, phys_to_virt, stats};
+use super::{RESERVED_FRAMES, Window, alloc_frame, free_frame, kernel_root, phys_to_virt, spare_frame, stats};
 use crate::arch::{cores, cpu};
-use abi::{MemError, Memory, Prot};
+use abi::section::{PageError, View};
+use abi::{Mapping, MemError, Memory, Prot};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use base::layout::{PAGE, USER_MIN, USER_TOP};
-use base::paging::{Mapper, NO_EXEC, Phys, USER, WRITE};
+use base::paging::{Mapper, NO_EXEC, Phys, SHARED, USER, WRITE};
+use fs::FsError;
 
 /// Onde começa a busca por espaço livre, para baixo.
 const MMAP_TOP: u64 = 0x7f00_0000_0000;
-/// Quadros que um programa nunca pode tomar, para o kernel seguir funcionando.
-const RESERVED_FRAMES: u64 = 1024;
+/// Páginas de um arquivo copiadas de uma vez para a memória de um programa.
+const AHEAD: u64 = 16;
+
+/// Uma faixa que mostra uma `Section`.
+#[derive(Clone)]
+struct Region {
+    end: u64,
+    view: View,
+    /// Posição do começo da faixa dentro dela.
+    offset: u64,
+    private: bool,
+    writable: bool,
+}
+
+impl Region {
+    /// Posição de `v` dentro da `Section`, na faixa que começa em `start`.
+    fn at(&self, start: u64, v: u64) -> u64 {
+        self.offset + (v - start)
+    }
+}
 
 pub struct AddressSpace {
-    /// Dono de toda a metade baixa; a alta é compartilhada com o kernel.
+    /// Dono de toda a metade baixa, menos dos quadros de páginas `SHARED`; a alta é
+    /// compartilhada com o kernel.
     tables: Mapper<Window>,
     next_map: u64,
+    /// Pelo endereço inicial. Os quadros delas só voltam ao alocador quando nenhuma página os
+    /// alcança.
+    regions: BTreeMap<u64, Region>,
 }
 
 pub enum PageFault {
     Denied,
     NoMemory,
+    Disk,
+}
+
+impl From<PageError> for PageFault {
+    fn from(e: PageError) -> Self {
+        match e {
+            PageError::Beyond => Self::Denied,
+            PageError::NoMemory => Self::NoMemory,
+            PageError::Disk(_) => Self::Disk,
+        }
+    }
+}
+
+impl From<PageFault> for MemError {
+    fn from(e: PageFault) -> Self {
+        match e {
+            PageFault::Denied => Self::BadAddress,
+            PageFault::NoMemory => Self::OutOfMemory,
+            PageFault::Disk => Self::Disk,
+        }
+    }
 }
 
 fn flags(p: Prot) -> Result<u64, MemError> {
@@ -96,49 +143,67 @@ impl AddressSpace {
         };
         let mut shift = [0; 4];
         cpu::random(&mut shift);
-        Some(Self { tables, next_map: MMAP_TOP - u64::from(u32::from_le_bytes(shift) >> 8) * PAGE })
+        let next_map = MMAP_TOP - u64::from(u32::from_le_bytes(shift) >> 8) * PAGE;
+        Some(Self { tables, next_map, regions: BTreeMap::new() })
     }
 
     pub fn root(&self) -> u64 {
         self.tables.root
     }
 
-    /// Cópia independente. As páginas prometidas e ainda não usadas continuam assim.
+    /// Cópia independente. As páginas prometidas e ainda não usadas continuam assim, e as
+    /// divididas são as mesmas nas duas.
     pub fn duplicate(&mut self) -> Option<Self> {
         let mut new = Self::new()?;
         new.next_map = self.next_map;
+        new.regions.clone_from(&self.regions);
         let mut at = 0;
         while let Some(v) = self.tables.next_mapped(at, USER_TOP) {
             let (from, bits) = match self.tables.lazy(v) {
                 Some(bits) => (None, bits),
-                None => self.tables.lookup(v).map(|(phys, bits)| (Some(phys), bits))?,
+                None => self.tables.lookup(v).map(|(phys, bits)| ((bits & SHARED == 0).then_some(phys), bits))?,
             };
             new.tables.map_lazy(v, bits & (USER | WRITE | NO_EXEC)).ok()?;
             if let Some(from) = from {
-                new.fill(v)?;
-                let (to, _) = new.tables.lookup(v)?;
+                let to = spare_frame()?;
                 // SAFETY: dois quadros inteiros e distintos; o segundo é só deste espaço.
                 unsafe { phys_to_virt(to).copy_from_nonoverlapping(phys_to_virt(from), PAGE as usize) };
+                new.tables.fill(v, to, 0);
             }
             at = v + PAGE;
         }
         Some(new)
     }
 
-    fn release(&mut self, addr: u64, end: u64) {
+    /// Faixa que contém `v`, e onde ela começa.
+    fn region(&self, v: u64) -> Option<(u64, &Region)> {
+        self.regions.range(..=v).next_back().filter(|(_, r)| v < r.end).map(|(s, r)| (*s, r))
+    }
+
+    /// Anota na `Section` que uma página dela foi escrita por aqui.
+    fn touched(&self, v: u64) {
+        if let Some((start, r)) = self.region(v) {
+            r.view.touched(r.at(start, v) / PAGE);
+        }
+    }
+
+    /// Tira os quadros das páginas de `addr..end`. Com `keep`, elas continuam prometidas.
+    fn clear(&mut self, addr: u64, end: u64, keep: bool) {
         let (mut at, mut more) = (addr, true);
         while more {
             // Sem tradução antiga em cache, em nenhum núcleo, antes de o quadro mudar de
             // dono. Avisar os outros é demorado, e por isso vai de muitos em muitos.
-            let (mut frames, mut n) = ([0; 64], 0);
+            let (mut frames, mut n) = ([None; 64], 0);
             more = false;
             while let Some(v) = self.tables.next_mapped(at, end) {
-                if let Some(f) = self.tables.unmap(v) {
-                    cpu::flush_page(v);
-                    frames[n] = f;
-                    n += 1;
-                }
                 at = v + PAGE;
+                let Some(old) = self.tables.clear(v, keep) else { continue };
+                cpu::flush_page(v);
+                if old.shared && old.dirty {
+                    self.touched(v);
+                }
+                frames[n] = (!old.shared).then_some(old.frame);
+                n += 1;
                 if n == frames.len() {
                     more = true;
                     break;
@@ -147,19 +212,65 @@ impl AddressSpace {
             if n > 0 {
                 cores::flush_others(self.root());
             }
-            frames[..n].iter().for_each(|&f| free_frame(f));
+            frames[..n].iter().flatten().for_each(|&f| free_frame(f));
         }
     }
 
-    /// Entrega o quadro de uma página prometida. `None` se ela não existe, já tem quadro
-    /// ou falta memória.
-    fn fill(&mut self, v: u64) -> Option<()> {
-        self.tables.lazy(v)?;
-        if (stats().free_frames as u64) < RESERVED_FRAMES {
-            return None;
+    fn release(&mut self, addr: u64, end: u64) {
+        self.clear(addr, end, false);
+        // Só agora as `Section` podem perder os quadros.
+        let inside = self.regions.range(..end).rev().take_while(|(_, r)| r.end > addr).map(|(s, _)| *s);
+        for start in inside.collect::<Vec<_>>() {
+            let Some(r) = self.regions.remove(&start) else { continue };
+            if r.end > end {
+                self.regions.insert(end, Region { offset: r.at(start, end), ..r.clone() });
+            }
+            if start < addr {
+                self.regions.insert(start, Region { end: addr, ..r });
+            }
         }
-        self.tables.fill(v, alloc_frame()?);
-        Some(())
+    }
+
+    /// Larga todas as `Section`, com o que foi escrito nelas já anotado. Para quando o
+    /// programa termina, ainda onde se pode esperar o disco.
+    pub fn close_sections(&mut self) {
+        for (start, end) in self.regions.iter().map(|(s, r)| (*s, r.end)).collect::<Vec<_>>() {
+            self.release(start, end);
+        }
+    }
+
+    /// Entrega o quadro de uma página prometida. Pode ceder a vez, se ela vier de um arquivo.
+    fn fill(&mut self, v: u64) -> Result<(), PageFault> {
+        self.tables.lazy(v).ok_or(PageFault::Denied)?;
+        let Some((start, r)) = self.region(v) else {
+            self.tables.fill(v, spare_frame().ok_or(PageFault::NoMemory)?, 0);
+            return Ok(());
+        };
+        let at = r.at(start, v);
+        if !r.private {
+            let frame = r.view.page(at / PAGE)?;
+            self.tables.fill(v, frame, SHARED);
+            return Ok(());
+        }
+        // Cópia própria. Quem usa uma página de um arquivo costuma usar as seguintes.
+        let mut data = alloc::vec![0; ((r.end - v) / PAGE).min(AHEAD) as usize * PAGE as usize];
+        let n = r.view.read(at, &mut data).map_err(|_| PageFault::Disk)?;
+        if n == 0 {
+            return Err(PageFault::Denied);
+        }
+        for (i, part) in data[..n].chunks(PAGE as usize).enumerate() {
+            let v = v + i as u64 * PAGE;
+            if self.tables.lazy(v).is_none() {
+                continue;
+            }
+            let Some(frame) = spare_frame() else {
+                return if i == 0 { Err(PageFault::NoMemory) } else { Ok(()) };
+            };
+            // SAFETY: quadro inteiro e ainda só nosso.
+            unsafe { phys_to_virt(frame).copy_from_nonoverlapping(part.as_ptr(), part.len()) };
+            self.tables.fill(v, frame, 0);
+        }
+        Ok(())
     }
 
     /// Falha de página do programa em `addr`: `Ok` se ele pode tentar de novo.
@@ -174,7 +285,22 @@ impl AddressSpace {
         if bits & USER == 0 || write && bits & WRITE == 0 || exec && bits & NO_EXEC != 0 {
             return Err(PageFault::Denied);
         }
-        if lazy.is_some() { self.fill(page).ok_or(PageFault::NoMemory) } else { Ok(()) }
+        if lazy.is_some() { self.fill(page) } else { Ok(()) }
+    }
+
+    /// Só promete: cada quadro é entregue no primeiro uso. Pilhas de thread pedem megabytes e
+    /// usam poucas páginas.
+    fn promise(&mut self, addr: u64, end: u64, flags: u64) -> Result<(), MemError> {
+        if self.tables.next_mapped(addr, end).is_some() {
+            return Err(MemError::Overlap);
+        }
+        for v in (addr..end).step_by(PAGE as usize) {
+            if self.tables.map_lazy(v, flags).is_err() {
+                self.release(addr, v);
+                return Err(MemError::OutOfMemory);
+            }
+        }
+        Ok(())
     }
 
     /// Percorre `addr..addr+len` em trechos dentro de uma página, entregando o
@@ -191,11 +317,14 @@ impl AddressSpace {
         while done < len {
             let v = addr.checked_add(done as u64).filter(|&v| v < USER_TOP).ok_or(MemError::BadAddress)?;
             if self.tables.lazy(v & !(PAGE - 1)).is_some() {
-                self.fill(v & !(PAGE - 1)).ok_or(MemError::OutOfMemory)?;
+                self.fill(v & !(PAGE - 1))?;
             }
             let (phys, bits) = self.tables.lookup(v).ok_or(MemError::BadAddress)?;
             if bits & need != need {
                 return Err(MemError::BadAddress);
+            }
+            if bits & SHARED != 0 && need & WRITE != 0 {
+                self.tables.touch(v);
             }
             let n = (len - done).min((PAGE - v % PAGE) as usize);
             f(phys_to_virt(phys), done, n);
@@ -212,18 +341,7 @@ impl Memory for AddressSpace {
         if len / PAGE + RESERVED_FRAMES > stats().free_frames as u64 {
             return Err(MemError::OutOfMemory);
         }
-        if self.tables.next_mapped(addr, end).is_some() {
-            return Err(MemError::Overlap);
-        }
-        // Só promete: cada quadro é entregue no primeiro uso. Pilhas de thread pedem
-        // megabytes e usam poucas páginas.
-        for v in (addr..end).step_by(PAGE as usize) {
-            if self.tables.map_lazy(v, flags).is_err() {
-                self.release(addr, v);
-                return Err(MemError::OutOfMemory);
-            }
-        }
-        Ok(())
+        self.promise(addr, end, flags)
     }
 
     fn reserve(&mut self, len: u64) -> Result<u64, MemError> {
@@ -249,6 +367,72 @@ impl Memory for AddressSpace {
         Some(Prot { read, write: read && bits & WRITE != 0, exec: read && bits & NO_EXEC == 0 })
     }
 
+    fn show(&mut self, addr: u64, len: u64, prot: Prot, m: Mapping) -> Result<(), MemError> {
+        let flags = flags(prot)?;
+        let end = check(addr, len)?;
+        if prot.write && !m.private && !m.writable {
+            return Err(MemError::ReadOnly);
+        }
+        if len == 0 || !m.offset.is_multiple_of(PAGE) || m.offset.checked_add(len).is_none() {
+            return Err(MemError::BadAddress);
+        }
+        // Só as tabelas ocupam memória agora: uma para cada 512 páginas.
+        if len / PAGE / 512 + RESERVED_FRAMES > stats().free_frames as u64 {
+            return Err(MemError::OutOfMemory);
+        }
+        self.promise(addr, end, flags)?;
+        let (offset, private, writable) = (m.offset, m.private, m.writable);
+        self.regions.insert(addr, Region { end, view: m.view, offset, private, writable });
+        Ok(())
+    }
+
+    fn flush(&mut self, addr: u64, len: u64) -> Result<(), FsError> {
+        let end = addr.saturating_add(len).min(USER_TOP);
+        let shared = |(s, r): (&u64, &Region)| (!r.private && r.writable && r.end > addr).then(|| (*s, r.clone()));
+        let regions: Vec<_> = self.regions.range(..end).filter_map(shared).collect();
+        let mut any = false;
+        for (start, r) in &regions {
+            let mut at = addr.max(*start);
+            while let Some(v) = self.tables.next_mapped(at, end.min(r.end)) {
+                at = v + PAGE;
+                if self.tables.take_dirty(v) {
+                    cpu::flush_page(v);
+                    r.view.touched(r.at(*start, v) / PAGE);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            // Escritas daqui em diante voltam a ligar a marca.
+            cores::flush_others(self.root());
+        }
+        regions.iter().map(|(_, r)| r.view.flush()).fold(Ok(()), Result::and)
+    }
+
+    fn discard(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
+        let end = check(addr, len)?;
+        self.clear(addr, end, true);
+        Ok(())
+    }
+
+    fn shared(&mut self, addr: u64) -> Option<(u64, u64)> {
+        let (start, r) = self.region(addr).filter(|(_, r)| !r.private)?;
+        Some((r.view.id, r.at(start, addr)))
+    }
+
+    fn prepare(&mut self, addr: u64, len: u64) {
+        let end = addr.saturating_add(len).min(USER_TOP);
+        if self.regions.is_empty() || addr >= end {
+            return;
+        }
+        for v in (addr & !(PAGE - 1)..end).step_by(PAGE as usize) {
+            // Se falhar, quem usar a página recebe o erro, que não cede a vez.
+            if self.tables.lazy(v).is_some() && self.fill(v).is_err() {
+                return;
+            }
+        }
+    }
+
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
         let end = check(addr, len)?;
         self.release(addr, end);
@@ -264,6 +448,10 @@ impl Memory for AddressSpace {
                 return Err(MemError::BadAddress);
             }
             v += PAGE;
+        }
+        let fixed = |(_, r): (&u64, &Region)| r.end > addr && !r.private && !r.writable;
+        if prot.write && self.regions.range(..end).any(fixed) {
+            return Err(MemError::ReadOnly);
         }
         for v in (addr..end).step_by(PAGE as usize) {
             self.tables.protect(v, flags);
@@ -290,6 +478,7 @@ impl Memory for AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         assert!(!cores::uses(self.root()), "espaço de endereços ainda em uso");
+        self.close_sections();
         self.tables.clear_low_half(&mut free_frame);
         free_frame(self.root());
     }

@@ -3,12 +3,12 @@
 Sistema operacional novo, em Rust, para PCs x86_64. O objetivo do projeto é
 executar programas de Windows e de Linux de forma nativa.
 
-**Situação (0.14.0):** o kernel inicia por UEFI, de um disco SATA ou NVMe ou de um pendrive, passa no
+**Situação (0.15.0):** o kernel inicia por UEFI, de um disco SATA ou NVMe ou de um pendrive, passa no
 próprio autoteste em máquinas virtuais e executa programas de console de 64 bits, de Linux e de Windows,
 isolados, ao mesmo tempo e em todos os núcleos do processador. Programas dos dois sistemas podem
 usar várias threads e
 leem e gravam os mesmos arquivos. Um programa pode iniciar outro, também
-do outro sistema, e trocar dados com ele por canos. Cada programa roda em uma sandbox, no
+do outro sistema, e trocar dados com ele por canos ou por memória dividida. Cada programa roda em uma sandbox, no
 estilo do Flatpak, e só alcança o que você permitir. Do lado Windows, rodam programas já
 compilados com o Visual C++ atual, como Python 3.13 (com numpy), ruff, uv, cmake e
 ninja. No Linux, rodam programas comuns do Ubuntu, com as bibliotecas dinâmicas

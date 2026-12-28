@@ -1,7 +1,7 @@
 //! Travas de arquivo: as de `fcntl`, que valem por processo ou por arquivo aberto, e as de
 //! `flock`. São só um combinado entre os programas: ninguém é impedido de gravar.
 
-use crate::files::Table;
+use crate::files::{Table, number};
 use crate::syscall::{Errno, Res};
 use Errno::*;
 use abi::Services;
@@ -101,8 +101,7 @@ impl Table {
     pub fn flock(&mut self, fd: u64, op: u64, sys: &mut dyn Services) -> Res {
         const NONBLOCKING: u64 = 4;
         let open = self.open(fd)?.clone();
-        let (Kind::File(id) | Kind::Directory(id)) = open.kind else { return Err(Inval) };
-        let file = sys.files().info(id)?.id;
+        let file = number(&open, sys)?;
         let owner = Owner::Open(Arc::downgrade(&open));
         let lock = |write| Lock { file, whole: true, owner, write, start: 0, end: u64::MAX };
         let new = match op & !NONBLOCKING {
@@ -127,12 +126,16 @@ impl Table {
         sys.memory().read(at, &mut b)?;
         let word = |o: usize| i64::from_le_bytes(core::array::from_fn(|i| b[o + i]));
         let (kind, whence) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
-        let Kind::File(id) = open.kind else { return Err(Inval) };
-        let info = sys.files().info(id)?;
+        let size = match &open.kind {
+            Kind::File(id) => sys.files().info(*id)?.size,
+            Kind::Memory(s) => s.size(),
+            _ => return Err(Inval),
+        };
+        let file = number(&open, sys)?;
         let base = match whence {
             0 => 0,
             1 => open.at.with(|p| p.offset),
-            2 => info.size,
+            2 => size,
             _ => return Err(Inval),
         };
         let (from, len) = (i64::try_from(base).ok().and_then(|b| b.checked_add(word(8))).ok_or(Inval)?, word(16));
@@ -147,7 +150,7 @@ impl Table {
         let by_open = op >= 36;
         let owner = if by_open { Owner::Open(Arc::downgrade(&open)) } else { Owner::Process(sys.pid()) };
         self.pid = sys.pid();
-        let new = Lock { file: info.id, whole: false, owner, write: kind == 1, start, end };
+        let new = Lock { file, whole: false, owner, write: kind == 1, start, end };
         if kind > UNLOCK {
             return Err(Inval);
         }
