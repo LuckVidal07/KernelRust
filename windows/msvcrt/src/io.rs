@@ -30,6 +30,7 @@ struct Stream {
     handle: u64,
     text: bool,
     console: bool,
+    pipe: bool,
     /// Fluxo.
     open: bool,
     read: bool,
@@ -49,6 +50,7 @@ const FREE: Stream = Stream {
     handle: 0,
     text: false,
     console: false,
+    pipe: false,
     open: false,
     read: false,
     write: false,
@@ -83,13 +85,12 @@ fn table() -> &'static mut Table {
     if t.0[0].handle == 0 && t.0[1].handle == 0 {
         for (i, which) in [-10i32, -11, -12].into_iter().enumerate() {
             // SAFETY: chamadas simples.
-            let (handle, console) = unsafe {
-                let h = k32::GetStdHandle(which as u32);
-                (h, k32::GetFileType(h) == 2)
-            };
+            let handle = unsafe { k32::GetStdHandle(which as u32) };
+            let (console, pipe) = kind(handle);
             t.0[i] = Stream {
                 handle,
                 console,
+                pipe,
                 text: true,
                 open: true,
                 read: i == 0,
@@ -100,6 +101,13 @@ fn table() -> &'static mut Table {
         }
     }
     t
+}
+
+/// Se um handle é um dispositivo, como o console, ou um cano.
+fn kind(handle: u64) -> (bool, bool) {
+    // SAFETY: chamada simples.
+    let kind = unsafe { k32::GetFileType(handle) };
+    (kind == 2, kind == 3)
 }
 
 fn descriptor(fd: i32) -> Option<&'static mut Stream> {
@@ -141,6 +149,8 @@ pub fn failed() -> bool {
         80 | 183 => 17,   // EEXIST
         112 => 28,        // ENOSPC
         145 => 41,        // ENOTEMPTY
+        109 | 232 => 32,  // EPIPE
+        193 => 8,         // ENOEXEC
         223 => 27,        // EFBIG
         267 => 20,        // ENOTDIR
         1117 | 1393 => 5, // EIO
@@ -156,16 +166,19 @@ fn write_all(handle: u64, data: &[u8]) -> bool {
         || unsafe { k32::WriteFile(handle, data.as_ptr(), data.len() as u32, &mut done, null_mut()) != 0 }
         || failed()
 }
-fn read_some(handle: u64, console: bool, p: *mut u8, len: usize) -> Option<usize> {
+/// `waits`: a leitura pode demorar, por ser do teclado ou de um cano.
+fn read_some(handle: u64, waits: bool, p: *mut u8, len: usize) -> Option<usize> {
     let mut done = 0;
     // SAFETY: quem chama garante a área.
     let mut read = || unsafe { k32::ReadFile(handle, p, len as u32, &mut done, null_mut()) };
-    // Quem espera o teclado não pode impedir as outras threads de escrever.
-    let ok = if console { LOCK.unlocked(read) } else { read() };
-    if ok == 0 {
+    // Quem espera não pode impedir as outras threads de escrever.
+    let ok = if waits { LOCK.unlocked(read) } else { read() };
+    // SAFETY: sem argumentos.
+    if ok == 0 && unsafe { k32::GetLastError() } != BROKEN_PIPE {
         failed();
         return None;
     }
+    // Sem ninguém do outro lado, o cano chegou ao fim.
     Some(done as usize)
 }
 fn seek_handle(handle: u64, distance: i64, method: u32) -> Option<i64> {
@@ -206,7 +219,7 @@ impl Stream {
         }
         (self.at, self.len, self.pushed, self.doing) = (0, 0, None, Doing::Nothing);
         self.pushed_wide = None;
-        ahead == 0 || self.console || seek_handle(self.handle, -(ahead as i64), 1).is_some()
+        ahead == 0 || self.console || self.pipe || seek_handle(self.handle, -(ahead as i64), 1).is_some()
     }
 
     fn prepare(&mut self, doing: Doing) -> bool {
@@ -261,7 +274,7 @@ impl Stream {
         if self.at == self.len {
             (self.at, self.len) = (0, 0);
             let limit = if self.console { 256 } else { BUFFER };
-            match read_some(self.handle, self.console, self.data, limit) {
+            match read_some(self.handle, self.console || self.pipe, self.data, limit) {
                 Some(0) => self.eof = true,
                 Some(n) => self.len = n,
                 None => self.error = true,
@@ -324,6 +337,9 @@ pub fn write(f: *mut File, data: &[u8]) -> bool {
     stream(f).is_some_and(|s| s.write(data))
 }
 
+/// ERROR_BROKEN_PIPE
+const BROKEN_PIPE: u32 = 109;
+
 fn status(ok: bool, value: i32) -> i32 {
     if ok { value } else { EOF }
 }
@@ -337,7 +353,20 @@ const O_TEMPORARY: i32 = 0x40;
 const O_CREAT: i32 = 0x100;
 const O_TRUNC: i32 = 0x200;
 const O_EXCL: i32 = 0x400;
-const O_BINARY: i32 = 0x8000;
+const O_NOINHERIT: i32 = 0x80;
+pub const O_BINARY: i32 = 0x8000;
+
+/// SECURITY_ATTRIBUTES: os programas novos recebem o handle, salvo pedido em contrário.
+#[repr(C)]
+struct Security([usize; 3]);
+impl Security {
+    fn new(flags: i32) -> Self {
+        Self([24, 0, usize::from(flags & O_NOINHERIT == 0)])
+    }
+    fn at(&self) -> usize {
+        (&raw const self.0).addr()
+    }
+}
 
 fn open_descriptor(flags: i32, create: impl FnOnce(u32, u32, u32) -> u64) -> i32 {
     let t = table();
@@ -367,26 +396,27 @@ fn open_descriptor(flags: i32, create: impl FnOnce(u32, u32, u32) -> u64) -> i32
         failed();
         return -1;
     }
-    // SAFETY: chamada simples.
-    let console = unsafe { k32::GetFileType(handle) == 2 };
-    t.0[i] = Stream { handle, console, text: flags & O_BINARY == 0, ..FREE };
+    let (console, pipe) = kind(handle);
+    t.0[i] = Stream { handle, console, pipe, text: flags & O_BINARY == 0, ..FREE };
     i as i32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _open(path: *const u8, flags: i32) -> i32 {
     let _guard = lock();
+    let security = Security::new(flags);
     // SAFETY: contrato da função.
     open_descriptor(flags, |access, how, attributes| unsafe {
-        k32::CreateFileA(path, access, 3, 0, how, attributes, 0)
+        k32::CreateFileA(path, access, 3, security.at(), how, attributes, 0)
     })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _wopen(path: *const u16, flags: i32) -> i32 {
     let _guard = lock();
+    let security = Security::new(flags);
     // SAFETY: idem.
     open_descriptor(flags, |access, how, attributes| unsafe {
-        k32::CreateFileW(path, access, 3, 0, how, attributes, 0)
+        k32::CreateFileW(path, access, 3, security.at(), how, attributes, 0)
     })
 }
 #[unsafe(no_mangle)]
@@ -414,6 +444,7 @@ fn mode(text: impl Iterator<Item = u8> + Clone) -> Option<i32> {
             b'+' => flags = flags & !3 | O_RDWR,
             b'b' => flags |= O_BINARY,
             b'x' => flags |= O_EXCL,
+            b'N' => flags |= O_NOINHERIT,
             b',' => break,
             _ => {}
         }
@@ -485,7 +516,7 @@ pub extern "C" fn fclose(f: *mut File) -> i32 {
 pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
     let _guard = lock();
     let Some(s) = descriptor(fd) else { return -1 };
-    let Some(n) = read_some(s.handle, s.console, out, len as usize) else { return -1 };
+    let Some(n) = read_some(s.handle, s.console || s.pipe, out, len as usize) else { return -1 };
     if !s.text || n == 0 {
         return n as i32;
     }
@@ -499,7 +530,7 @@ pub unsafe extern "C" fn _read(fd: i32, out: *mut u8, len: u32) -> i32 {
                 None => {
                     // O par pode estar partido entre duas leituras.
                     let mut b = 0;
-                    let got = read_some(s.handle, s.console, &mut b, 1) == Some(1);
+                    let got = !s.pipe && read_some(s.handle, s.console, &mut b, 1) == Some(1);
                     if got && !s.console {
                         seek_handle(s.handle, -1, 1);
                     }
@@ -527,6 +558,11 @@ pub unsafe extern "C" fn _write(fd: i32, p: *const u8, len: u32) -> i32 {
     }
     // SAFETY: contrato da função.
     let data = unsafe { core::slice::from_raw_parts(p, len as usize) };
+    if s.pipe && !s.text {
+        // Quem lê o cano pode ser outra thread deste programa, que também usa a tabela.
+        let handle = s.handle;
+        return status(LOCK.unlocked(|| write_all(handle, data)), len as i32);
+    }
     if !s.text {
         return status(write_all(s.handle, data), len as i32);
     }
@@ -1181,7 +1217,7 @@ fn duplicate(fd: i32) -> Option<Stream> {
     let mut handle = 0;
     // SAFETY: variável local; o processo é o atual, e o acesso, o mesmo.
     let ok = unsafe { k32::DuplicateHandle(u64::MAX, s.handle, u64::MAX, &mut handle, 0, 1, 2) };
-    (ok != 0 || failed()).then_some(Stream { handle, console: s.console, text: s.text, ..FREE })
+    (ok != 0 || failed()).then_some(Stream { handle, console: s.console, pipe: s.pipe, text: s.text, ..FREE })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _dup(fd: i32) -> i32 {
@@ -1218,7 +1254,7 @@ pub extern "C" fn _dup2(from: i32, to: i32) -> i32 {
         unsafe { k32::CloseHandle(slot.handle) };
     }
     let kept = *slot;
-    *slot = Stream { handle: new.handle, console: new.console, text: new.text, ..kept };
+    *slot = Stream { handle: new.handle, console: new.console, pipe: new.pipe, text: new.text, ..kept };
     if let -12..=-10 = -10 - to {
         // Os três primeiros são também os handles padrão do processo.
         // SAFETY: chamada simples.
@@ -1479,4 +1515,51 @@ pub extern "C" fn _putwch(c: u16) -> u16 {
 #[unsafe(no_mangle)]
 pub extern "C" fn _kbhit() -> i32 {
     0
+}
+
+/// Um cano simples: `fds[0]` lê e `fds[1]` escreve.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _pipe(fds: *mut [i32; 2], _size: u32, flags: i32) -> i32 {
+    let _guard = lock();
+    let (mut read, mut write) = (0, 0);
+    // SAFETY: variáveis locais; o resto é o contrato da função.
+    unsafe {
+        if k32::CreatePipe(&mut read, &mut write, Security::new(flags).at(), 0) == 0 {
+            failed();
+            return -1;
+        }
+        let a = open_descriptor(flags & O_BINARY, |_, _, _| read);
+        let b = if a < 0 { -1 } else { open_descriptor(flags & O_BINARY, |_, _, _| write) };
+        if b < 0 {
+            if a >= 0 { _close(a) } else { k32::CloseHandle(read) };
+            k32::CloseHandle(write);
+            return -1;
+        }
+        fds.write([a, b]);
+    }
+    0
+}
+
+/// Cano ligado à entrada ou à saída de outro programa, para `_popen`. Devolve o nosso fluxo
+/// e a ponta que vai para o programa, que não é herdada por mais ninguém.
+pub fn half_pipe(ours_reads: bool, text: bool) -> Option<(*mut File, u64)> {
+    let _guard = lock();
+    let (mut read, mut write) = (0, 0);
+    // SAFETY: variáveis locais.
+    if unsafe { k32::CreatePipe(&mut read, &mut write, 0, 0) } == 0 {
+        failed();
+        return None;
+    }
+    let (ours, theirs) = if ours_reads { (read, write) } else { (write, read) };
+    let fd = open_descriptor(if text { 0 } else { O_BINARY }, |_, _, _| ours);
+    if fd < 0 {
+        // SAFETY: handles criados acima.
+        unsafe { (k32::CloseHandle(ours), k32::CloseHandle(theirs)) };
+        return None;
+    }
+    Some((attach(fd, if ours_reads { 0 } else { O_WRONLY }), theirs))
+}
+pub fn text_default() -> bool {
+    // SAFETY: variável exportada; uma só thread.
+    unsafe { (&raw const start::_fmode).read() & O_BINARY == 0 }
 }

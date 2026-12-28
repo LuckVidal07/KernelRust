@@ -104,7 +104,8 @@ pub extern "system" fn CreateFileMappingW(
     }
     let copy = if h == INVALID { 0 } else { duplicate(h) };
     // Um evento empresta o seu handle, que vale para `CloseHandle` e `DuplicateHandle`.
-    let handle = sync::CreateEventW(0, 1, 0, 0);
+    // SAFETY: sem nome.
+    let handle = unsafe { sync::CreateEventW(0, 1, 0, core::ptr::null()) };
     if handle == 0 || (copy == 0 && h != INVALID) {
         return 0;
     }
@@ -158,10 +159,10 @@ pub extern "system" fn MapViewOfFileEx(h: u64, access: u32, high: u32, low: u32,
     while done < len {
         let at = (offset + done as u64) as i64;
         let part = (len - done).min(1 << 20) as u32;
-        match console::read(m.file, (base + done) as *mut u8, part, &at) {
-            Ok(0) | Err(status::END_OF_FILE) => break,
-            Ok(n) => done += n as usize,
-            Err(e) => {
+        match io::read(m.file, (base + done) as *mut u8, part, &at) {
+            (status::END_OF_FILE, _) | (0, 0) => break,
+            (0, n) => done += n as usize,
+            (e, _) => {
                 // SAFETY: área criada acima.
                 unsafe { memory::VirtualFree(base, 0, mem::RELEASE) };
                 return check(e) as usize;
@@ -184,16 +185,23 @@ pub extern "system" fn MapViewOfFile(h: u64, access: u32, high: u32, low: u32, l
     MapViewOfFileEx(h, access, high, low, len, 0)
 }
 
+/// Tamanho da vista que começa em `base`.
+pub fn length(base: usize) -> Option<usize> {
+    let _guard = LOCK.lock();
+    // SAFETY: trava presa.
+    unsafe { STATE.get() }.views.iter().find(|v| v.base == base).map(|v| v.len)
+}
+
 impl View {
     fn store(&self, from: usize, len: usize) -> i32 {
         let mut done = from;
         let end = (from + len).min(self.len);
         while self.file != 0 && done < end {
             let at = (self.offset + done as u64) as i64;
-            match console::write(self.file, (self.base + done) as *const u8, (end - done).min(1 << 20) as u32, &at) {
-                Ok(0) => break,
-                Ok(n) => done += n as usize,
-                Err(e) => return check(e),
+            match io::write(self.file, (self.base + done) as *const u8, (end - done).min(1 << 20) as u32, &at) {
+                (0, 0) => break,
+                (0, n) => done += n as usize,
+                (e, _) => return check(e),
             }
         }
         TRUE

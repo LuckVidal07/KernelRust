@@ -79,10 +79,12 @@ pub enum Call {
     QueueApc,
     NextApc,
     ConsoleMode,
+    CreateTimer,
+    SetTimer,
 }
 
 impl Call {
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 66] = [
         Self::TerminateProcess,
         Self::WriteFile,
         Self::ReadFile,
@@ -147,6 +149,8 @@ impl Call {
         Self::QueueApc,
         Self::NextApc,
         Self::ConsoleMode,
+        Self::CreateTimer,
+        Self::SetTimer,
     ];
 }
 
@@ -230,10 +234,12 @@ pub mod info {
     pub const BASIC: u32 = 4;
     pub const STANDARD: u32 = 5;
     pub const INTERNAL: u32 = 6;
+    pub const ACCESS: u32 = 8;
     pub const NAME: u32 = 9;
     pub const RENAME: u32 = 10;
     pub const DISPOSITION: u32 = 13;
     pub const POSITION: u32 = 14;
+    pub const MODE: u32 = 16;
     pub const ALLOCATION: u32 = 19;
     pub const END_OF_FILE: u32 = 20;
     pub const PIPE: u32 = 23;
@@ -419,6 +425,7 @@ pub mod kind {
     pub const MUTEX: u32 = 1;
     pub const SEMAPHORE: u32 = 2;
     pub const JOB: u32 = 3;
+    pub const TIMER: u32 = 4;
 }
 
 /// Operações de `Call::PipeControl`, com os números de `FSCTL_PIPE_*`.
@@ -427,6 +434,9 @@ pub mod pipe {
     pub const LISTEN: u32 = 0x11_0008;
     pub const PEEK: u32 = 0x11_400c;
 }
+
+/// Bytes que um cano guarda.
+pub const PIPE_CAPACITY: u32 = 64 * 1024;
 
 /// Atributo de OBJECT_ATTRIBUTES: processos novos recebem o handle.
 pub const OBJ_INHERIT: u32 = 2;

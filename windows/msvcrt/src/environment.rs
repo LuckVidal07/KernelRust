@@ -102,9 +102,31 @@ fn load() -> bool {
         let (Some(n), Some(w)) = (Table::new(&bytes), Table::new(&texts)) else { return false };
         *NARROW.get() = n;
         *WIDE.get() = w;
+        publish();
         true
     }
 }
+/// Programas ligados à `msvcrt.dll` antiga leem as listas nestas variáveis.
+#[unsafe(no_mangle)]
+pub static mut _environ: *mut *mut u8 = null_mut();
+#[unsafe(no_mangle)]
+pub static mut _wenviron: *mut *mut u16 = null_mut();
+#[unsafe(no_mangle)]
+pub static mut __argc: i32 = 0;
+#[unsafe(no_mangle)]
+pub static mut __argv: *mut *mut u8 = null_mut();
+#[unsafe(no_mangle)]
+pub static mut __wargv: *mut *mut u16 = null_mut();
+
+/// Atualiza `_environ` e `_wenviron`, com a trava presa.
+fn publish() {
+    // SAFETY: trava presa; o programa só lê.
+    unsafe {
+        _environ = NARROW.get().list;
+        _wenviron = WIDE.get().list;
+    }
+}
+
 /// Posição de uma variável; as duas listas têm a mesma ordem.
 fn find(name: &[u16]) -> Option<usize> {
     let lower = |c: u16| u8::try_from(c).map_or(c, |c| c.to_ascii_lowercase().into());
@@ -137,6 +159,7 @@ fn set(name: &[u16], value: &[u16]) -> i32 {
         k32::SetEnvironmentVariableW(name.as_ptr(), value);
         let bytes = entry.as_deref().map(narrow);
         let done = NARROW.get().set(at, bytes.as_deref()).and_then(|()| WIDE.get().set(at, entry.as_deref()));
+        publish();
         if done.is_none() { ENOMEM } else { 0 }
     }
 }
@@ -273,6 +296,9 @@ pub fn arguments() -> bool {
             *ARGC.get() = n.count as i32;
             *ARGV.get() = n;
             *WIDE_ARGV.get() = w;
+            __argc = *ARGC.get();
+            __argv = ARGV.get().list;
+            __wargv = WIDE_ARGV.get().list;
         }
     }
     true

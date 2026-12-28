@@ -119,6 +119,31 @@ impl NtProcess {
         self.publish(a.0.r10, a.0.r8, Object::Event { manual: kind == 0, set }, sys)
     }
 
+    /// (saída, tipo, atributos), com os tipos de `create_event`.
+    pub fn create_timer(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        let timer = Object::Timer { manual: a.0.rdx as u32 == 0, set: false, due: None, period: 0 };
+        self.publish(a.0.r10, a.0.r8, timer, sys)
+    }
+
+    /// (relógio, hora, repetição em ms, estado anterior). Sem hora, desliga.
+    pub fn set_timer(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
+        let id = self.object(a.0.r10, sys)?;
+        let at = if a.0.rdx == 0 { None } else { Some(deadline(a.0.rdx, sys)?.unwrap_or(u64::MAX)) };
+        let old = self.world.with(|w| {
+            let Object::Timer { set, due, period, .. } = w.get(id)? else { return Err(status::OBJECT_TYPE_MISMATCH) };
+            let old = *set;
+            if at.is_some() {
+                *set = false;
+            }
+            (*due, *period) = (at, u64::from(a.0.r8 as u32) * 1_000_000);
+            // Quem já espera precisa saber da nova hora.
+            let waits = |w: &&Waiter| matches!(&w.wait, Wait::Objects { ids, .. } if ids.contains(&id));
+            w.waiters.iter().filter(waits).for_each(|w| sys.wake(w.thread));
+            Ok(old)
+        })?;
+        Self::write_u32(a.0.r9, old.into(), sys)
+    }
+
     pub fn change_event(&mut self, a: &Args, value: bool, sys: &mut dyn Services) -> Res {
         let id = self.object(a.0.r10, sys)?;
         let old = self.world.with(|w| {
@@ -194,16 +219,16 @@ impl NtProcess {
         let (now, moving) = (sys.uptime_ns(), !self.pending.is_empty());
         self.world.with(|s| {
             let i = s.waiters.iter().position(|w| w.thread == me)?;
-            let (input, mut outside) = (keyboard(&s.waiters[i]), false);
+            let (input, mut outside, mut due) = (keyboard(&s.waiters[i]), false, None);
             if s.waiters[i].result.is_none()
                 && let Wait::Objects { ids, all } = &mut s.waiters[i].wait
             {
-                // Um processo que terminou, ou o teclado, não entrega nada a quem espera.
+                // Um processo que terminou, um relógio ou o teclado não entregam nada a quem
+                // espera.
                 let (ids, all) = (core::mem::take(ids), *all);
                 outside = s.outside(&ids);
-                if outside || input {
-                    s.waiters[i].result = s.satisfy(me, &ids, all, input && sys.console_ready());
-                }
+                due = s.tick(&ids, now);
+                s.waiters[i].result = s.satisfy(me, &ids, all, input && sys.console_ready());
                 s.waiters[i].wait = Wait::Objects { ids, all };
             }
             let w = &s.waiters[i];
@@ -214,7 +239,10 @@ impl NtProcess {
                 (None, Wait::Delay) if expired => status::SUCCESS,
                 (None, _) if expired => status::TIMEOUT,
                 // Uma operação deste processo que termine pode ser o que se espera.
-                _ => return Some(Outcome::Wait { until: w.until, input, shared: outside || moving }),
+                _ => {
+                    let until = [w.until, due].into_iter().flatten().min();
+                    return Some(Outcome::Wait { until, input, shared: outside || moving });
+                }
             };
             if let Wait::Objects { ids, .. } = s.waiters.remove(i).wait {
                 ids.into_iter().for_each(|id| s.collect(id, sys));
@@ -232,7 +260,11 @@ impl NtProcess {
         sys: &mut dyn Services,
     ) -> Result<Outcome, u32> {
         let keyboard = ids.contains(&KEYBOARD) && sys.console_ready();
-        if let Some(r) = self.world.with(|w| w.satisfy(sys.thread(), &ids, all, keyboard)) {
+        let ready = self.world.with(|w| {
+            w.tick(&ids, sys.uptime_ns());
+            w.satisfy(sys.thread(), &ids, all, keyboard)
+        });
+        if let Some(r) = ready {
             return Ok(Outcome::Return(r.into()));
         }
         Ok(self.block(Wait::Objects { ids, all }, until, alertable, sys))
@@ -256,6 +288,10 @@ impl NtProcess {
     pub fn wait_one(&mut self, a: &Args, sys: &mut dyn Services) -> Result<Outcome, u32> {
         let id = self.awaited(a.0.r10, sys)?;
         if id == ALWAYS && self.moving(a.0.r10) {
+            if a.0.rdx as u8 != 0 && self.apcs.get(&sys.thread()).is_some_and(|q| !q.is_empty()) {
+                self.tries.remove(&sys.thread());
+                return Ok(Outcome::Return(status::USER_APC.into()));
+            }
             return self.until_done(None, a.0.r8, a.0.r10, sys);
         }
         let until = deadline(a.0.r8, sys)?;

@@ -6,6 +6,7 @@ use crate::io::Action;
 use crate::syscall::{Args, NtProcess, Res, code, finish_io};
 use abi::io::{Channel, Ends, Kind, Locked, Open, Peek, Position};
 use abi::{Outcome, Services};
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use ntabi::{info, pipe, status};
@@ -42,6 +43,14 @@ fn is(weak: &Weak<Open>, open: &Arc<Open>) -> bool {
 }
 
 impl NtProcess {
+    /// Nome do cano a que uma ponta de servidor pertence.
+    pub fn pipe_name(&self, open: &Arc<Open>) -> Option<String> {
+        self.world.with(|w| {
+            let mine = |n: &Named| n.instances.iter().any(|i| is(&i.server, open));
+            w.pipes.iter().find(|(_, n)| mine(n)).map(|(name, _)| name.clone())
+        })
+    }
+
     /// Aplica `f` à instância a que uma ponta pertence. `None` em canos simples.
     fn instance<R>(&self, open: &Arc<Open>, f: impl FnOnce(&mut Instance, &About) -> R) -> Option<R> {
         self.world.with(|w| {
@@ -99,6 +108,13 @@ impl NtProcess {
         let pipe = Kind::Pipe(Locked::new(Ends::default()));
         let open = Open::new(pipe, directions & 1 != 0, directions & 2 != 0, at);
         self.world.with(|w| {
+            // Um cano sem nome recebe um que nenhum programa consegue pedir.
+            let name = if name.is_empty() {
+                w.unnamed += 1;
+                alloc::format!("\0{}", w.unnamed)
+            } else {
+                name
+            };
             w.pipes.values_mut().for_each(|n| n.instances.retain(|i| i.server.strong_count() > 0));
             w.pipes.retain(|_, n| !n.instances.is_empty());
             let existed = w.pipes.contains_key(&name);

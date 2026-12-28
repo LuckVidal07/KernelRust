@@ -270,6 +270,12 @@ pub unsafe extern "C" fn _seh_filter_dll(code: u32, p: *const Pointers) -> i32 {
     // SAFETY: idem.
     if code == cxx::CODE { unsafe { _seh_filter_exe(code, p) } } else { 0 }
 }
+/// O nome de `_seh_filter_exe` na `msvcrt.dll` antiga.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _XcptFilter(code: u32, p: *const Pointers) -> i32 {
+    // SAFETY: contrato da função.
+    unsafe { _seh_filter_exe(code, p) }
+}
 
 /// Saída por erro de uso da biblioteca (STATUS_STACK_BUFFER_OVERRUN, o código que o
 /// Windows usa nesses casos).
@@ -359,51 +365,4 @@ pub extern "C" fn _set_error_mode(_mode: i32) -> i32 {
 pub extern "C" fn _getpid() -> i32 {
     // SAFETY: sem argumentos.
     unsafe { k32::GetCurrentProcessId() as i32 }
-}
-
-/// Sem processos filhos: `system(NULL)` responde que não há interpretador de comandos.
-#[unsafe(no_mangle)]
-pub extern "C" fn system(command: usize) -> i32 {
-    if command == 0 {
-        return 0;
-    }
-    set_errno(ENOENT);
-    -1
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn _wsystem(command: usize) -> i32 {
-    system(command)
-}
-macro_rules! no_children {
-    ($($name:ident = $r:expr => $t:ty;)*) => {$(
-        /// O kernel ainda não cria processos a pedido de programas.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name() -> $t {
-            set_errno(40); // ENOSYS
-            $r
-        }
-    )*};
-}
-no_children! {
-    _popen = 0 => usize;
-    _wpopen = 0 => usize;
-    _pclose = -1 => i32;
-    _pipe = -1 => i32;
-    _cwait = -1 => i64;
-    _spawnv = -1 => i64;
-    _spawnve = -1 => i64;
-    _spawnvp = -1 => i64;
-    _spawnvpe = -1 => i64;
-    _wspawnv = -1 => i64;
-    _wspawnve = -1 => i64;
-    _wspawnvp = -1 => i64;
-    _wspawnvpe = -1 => i64;
-    _execv = -1 => i64;
-    _execve = -1 => i64;
-    _execvp = -1 => i64;
-    _execvpe = -1 => i64;
-    _wexecv = -1 => i64;
-    _wexecve = -1 => i64;
-    _wexecvp = -1 => i64;
-    _wexecvpe = -1 => i64;
 }

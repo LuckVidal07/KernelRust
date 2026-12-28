@@ -2,6 +2,8 @@
 //! publicado pela Microsoft em "x64 exception handling".
 
 use crate::loader;
+use apoio::Global;
+use apoio::lock::Section;
 use apoio::seh::{Context, Function, Handler, RSP, XMM};
 use core::arch::naked_asm;
 use core::ptr::{null, null_mut};
@@ -52,11 +54,61 @@ pub unsafe extern "system" fn RtlCaptureContext(_out: *mut Context) {
     )
 }
 
+/// Tabelas registradas por programas que geram código enquanto rodam: início, tabela e
+/// quantas entradas ela tem.
+static DYNAMIC: Global<[(u64, usize, usize); 1024]> = Global::new([(0, 0, 0); 1024]);
+static LOCK: Section = Section::new();
+
+/// Procura em todas porque a tabela não precisa estar em ordem.
+fn dynamic(pc: u64) -> Option<(u64, &'static Function)> {
+    let _guard = LOCK.lock();
+    // SAFETY: a trava protege a lista, e quem registrou mantém a tabela enquanto ela valer.
+    let list = unsafe { DYNAMIC.get() };
+    list.iter().filter(|t| t.1 != 0 && pc >= t.0 && pc - t.0 <= u32::MAX.into()).find_map(|&(base, table, len)| {
+        // SAFETY: idem.
+        let table = unsafe { core::slice::from_raw_parts(table as *const Function, len) };
+        let rva = (pc - base) as u32;
+        table.iter().find(|f| f.begin <= rva && rva < f.end).map(|f| (base, f))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlAddFunctionTable(table: usize, len: u32, base: u64) -> u8 {
+    let _guard = LOCK.lock();
+    // SAFETY: a trava protege a lista.
+    let free = unsafe { DYNAMIC.get() }.iter_mut().find(|t| t.1 == 0);
+    match free {
+        Some(t) if table != 0 => {
+            *t = (base, table, len as usize);
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlDeleteFunctionTable(table: usize) -> u8 {
+    let _guard = LOCK.lock();
+    // SAFETY: idem.
+    match unsafe { DYNAMIC.get() }.iter_mut().find(|t| table != 0 && t.1 == table) {
+        Some(t) => {
+            *t = (0, 0, 0);
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Entrada da tabela de funções que cobre `pc`, com o início da imagem. Função sem
 /// entrada é "folha": não mexe na pilha nem nos registradores preservados.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RtlLookupFunctionEntry(pc: u64, image: *mut u64, _history: usize) -> *const Function {
-    let Some((base, table)) = loader::function_table(pc) else { return null() };
+    let Some((base, table)) = loader::function_table(pc) else {
+        let Some((base, f)) = dynamic(pc) else { return null() };
+        // SAFETY: contrato da função.
+        unsafe { image.write(base) };
+        return f;
+    };
     // SAFETY: contrato da função; a tabela pertence a uma imagem mapeada.
     unsafe {
         image.write(base);

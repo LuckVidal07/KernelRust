@@ -96,6 +96,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmd"
+version = "0.7.0"
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -349,6 +353,7 @@ name = "programas-windows"
 version = "0.7.0"
 dependencies = [
  "apoio",
+ "cmd",
 ]
 
 [[package]]

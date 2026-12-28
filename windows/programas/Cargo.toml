@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 apoio = { path = "../apoio" }
+cmd = { path = "../../crates/cmd" }

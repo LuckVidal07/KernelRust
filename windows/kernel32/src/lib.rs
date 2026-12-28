@@ -12,11 +12,13 @@ mod console;
 mod exceptions;
 mod fiber;
 mod file;
+mod io;
 mod locale;
 mod mapping;
 mod memory;
 mod module;
-mod ports;
+mod process;
+mod resource;
 mod sync;
 mod system;
 mod text;
@@ -135,6 +137,48 @@ mod nt {
         pub fn NtReleaseMutant(h: u64, old: *mut i32) -> u32;
         pub fn NtCreateSemaphore(out: *mut u64, access: u32, object: usize, count: i32, max: i32) -> u32;
         pub fn NtReleaseSemaphore(h: u64, count: i32, old: *mut i32) -> u32;
+        pub fn NtCreateIoCompletion(out: *mut u64, access: u32, object: usize, threads: u32) -> u32;
+        pub fn NtSetIoCompletion(port: u64, key: usize, context: usize, status: u32, bytes: usize) -> u32;
+        pub fn NtRemoveIoCompletionEx(
+            port: u64,
+            out: *mut [usize; 4],
+            cap: u32,
+            count: *mut u32,
+            deadline: *const i64,
+            alertable: u8,
+        ) -> u32;
+        pub fn NtFsControlFile(
+            file: u64,
+            event: u64,
+            routine: usize,
+            context: usize,
+            iosb: *mut [u64; 2],
+            code: u32,
+            input: usize,
+            input_len: u32,
+            output: *mut u8,
+            output_len: u32,
+        ) -> u32;
+        pub fn NtTerminateJobObject(job: u64, code: u32) -> u32;
+        pub fn FusaoCreateProcess(out: *mut [u64; 3], new: *const ntabi::NewProcess) -> u32;
+        pub fn FusaoOpenProcess(out: *mut u64, id: u32, inherit: u32) -> u32;
+        pub fn FusaoQueryProcess(process: u64, out: *mut [u32; 3]) -> u32;
+        pub fn FusaoOpenNamed(out: *mut u64, object: *const [usize; 6], kind: u32) -> u32;
+        pub fn FusaoHandleFlags(h: u64, mask: u32, values: u32, old: *mut u32) -> u32;
+        pub fn FusaoCreatePipe(read: *mut u64, write: *mut u64, inherit: u32) -> u32;
+        pub fn FusaoCreateNamedPipe(out: *mut u64, object: *const [usize; 6], open: u32, pipe: u32, max: u32) -> u32;
+        pub fn FusaoWaitPipe(object: *const [usize; 6], deadline: *const i64) -> u32;
+        pub fn FusaoCancelIo(h: u64, iosb: usize, own: u32) -> u32;
+        pub fn FusaoWaitIo(iosb: usize, deadline: *const i64) -> u32;
+        pub fn FusaoCreateJob(out: *mut u64, object: *const [usize; 6]) -> u32;
+        pub fn FusaoAssignJob(job: u64, process: u64, query: u32) -> u32;
+        pub fn FusaoSetJob(job: u64, class: u32, data: *const u8, len: u32) -> u32;
+        pub fn FusaoQueryJob(job: u64, class: u32, out: *mut u8, len: u32, done: *mut u32) -> u32;
+        pub fn FusaoQueueApc(thread: u64, routine: usize, context: usize) -> u32;
+        pub fn FusaoNextApc(out: *mut [usize; 3]) -> u32;
+        pub fn FusaoCreateTimer(out: *mut u64, kind: u32, object: *const [usize; 6]) -> u32;
+        pub fn FusaoSetTimer(timer: u64, due: *const i64, period: u32, old: *mut u32) -> u32;
+        pub fn FusaoConsoleMode(mode: u32) -> u32;
         pub fn RtlExitUserThread(code: u32) -> !;
         pub fn FusaoClearTebField(offset: usize);
         pub fn FusaoFlsAlloc(cleanup: usize) -> u32;
@@ -236,12 +280,6 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn TerminateProcess(process: u64, code: u32) -> i32 {
-    // SAFETY: o kernel confere o processo.
-    check(unsafe { nt::NtTerminateProcess(process, code) })
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentProcess() -> u64 {
     CURRENT_PROCESS
 }
@@ -256,22 +294,6 @@ pub extern "system" fn GetCurrentProcessId() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentThreadId() -> u32 {
     teb(teb_at::THREAD_ID) as u32
-}
-
-/// STARTUPINFO tem o mesmo tamanho nas versões A e W: tudo zero, menos o tamanho.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetStartupInfoW(out: *mut u8) {
-    const SIZE: u32 = 104;
-    // SAFETY: contrato da função.
-    unsafe {
-        out.write_bytes(0, SIZE as usize);
-        out.cast::<u32>().write(SIZE);
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetStartupInfoA(out: *mut u8) {
-    // SAFETY: idem.
-    unsafe { GetStartupInfoW(out) }
 }
 
 /// SYSTEM_INFO.

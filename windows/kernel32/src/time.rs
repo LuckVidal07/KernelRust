@@ -13,9 +13,14 @@ pub extern "system" fn Sleep(ms: u32) {
     unsafe { nt::NtDelayExecution(0, &units) };
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn SleepEx(ms: u32, _alertable: i32) -> u32 {
-    Sleep(ms);
-    0
+pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
+    if alertable == 0 {
+        Sleep(ms);
+        return 0;
+    }
+    let units = if ms == u32::MAX { i64::MIN } else { -(i64::from(ms) * 10_000) };
+    // SAFETY: variável local.
+    sync::alerted(unsafe { nt::NtDelayExecution(1, &units) })
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn SwitchToThread() -> i32 {

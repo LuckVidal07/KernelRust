@@ -16,6 +16,7 @@ mod files;
 mod format;
 mod io;
 mod math;
+mod process;
 mod rtti;
 mod scan;
 mod start;
@@ -115,6 +116,21 @@ mod k32 {
         pub fn GetCommandLineA() -> *mut u8;
         pub fn GetTickCount64() -> u64;
         pub fn GetSystemTimeAsFileTime(out: *mut u64);
+        pub fn CreatePipe(read: *mut u64, write: *mut u64, security: usize, size: u32) -> i32;
+        pub fn CreateProcessW(
+            name: *const u16,
+            line: *const u16,
+            process: usize,
+            thread: usize,
+            inherit: i32,
+            flags: u32,
+            variables: *const u16,
+            folder: *const u16,
+            startup: *const [u64; 13],
+            out: *mut [u64; 3],
+        ) -> i32;
+        pub fn GetExitCodeProcess(h: u64, out: *mut u32) -> i32;
+        pub fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, cap: u32) -> u32;
         pub fn ExitProcess(code: u32) -> !;
         pub fn ExitThread(code: u32) -> !;
         pub fn CreateThread(sec: usize, stack: usize, f: usize, arg: usize, flags: u32, id: *mut u32) -> u64;

@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 
 pub const STD_INPUT: u32 = -10i32 as u32;
 pub const STD_OUTPUT: u32 = -11i32 as u32;
+pub const STD_ERROR: u32 = -12i32 as u32;
 
 apoio::no_cxx!();
 
@@ -79,7 +80,54 @@ unsafe extern "system" {
     pub fn ReleaseSRWLockExclusive(lock: *const AtomicUsize);
     pub fn SleepConditionVariableSRW(cv: *const AtomicUsize, lock: *const AtomicUsize, ms: u32, flags: u32) -> i32;
     pub fn WakeAllConditionVariable(cv: *const AtomicUsize);
+    pub fn SetStdHandle(which: u32, h: usize) -> i32;
+    pub fn ExitProcess(code: u32) -> !;
+    pub fn CreatePipe(read: *mut usize, write: *mut usize, security: usize, size: u32) -> i32;
+    pub fn CreateProcessW(
+        name: *const u16,
+        line: *const u16,
+        process: usize,
+        thread: usize,
+        inherit: i32,
+        flags: u32,
+        variables: usize,
+        folder: *const u16,
+        startup: *const [usize; 13],
+        out: *mut [usize; 3],
+    ) -> i32;
+    pub fn GetExitCodeProcess(h: usize, out: *mut u32) -> i32;
+    pub fn GetModuleFileNameW(base: usize, out: *mut u16, cap: u32) -> u32;
+    pub fn GetFullPathNameW(name: *const u16, cap: u32, out: *mut u16, part: usize) -> u32;
+    pub fn GetCurrentDirectoryW(cap: u32, out: *mut u16) -> u32;
+    pub fn SetCurrentDirectoryW(name: *const u16) -> i32;
+    pub fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, cap: u32) -> u32;
+    pub fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+    pub fn GetEnvironmentStringsW() -> *mut u16;
+    pub fn FreeEnvironmentStringsW(p: *mut u16) -> i32;
+    pub fn GetLocalTime(out: *mut [u16; 8]);
+    pub fn FileTimeToLocalFileTime(t: *const u64, out: *mut u64) -> i32;
+    pub fn FileTimeToSystemTime(t: *const u64, out: *mut [u16; 8]) -> i32;
 }
+
+/// Memória dos programas que usam `alloc`, no heap do processo.
+struct Heap;
+// SAFETY: o heap devolve blocos exclusivos, alinhados a 16 bytes; pedidos com alinhamento
+// maior são recusados.
+unsafe impl core::alloc::GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: chamada simples.
+        unsafe { HeapAlloc(GetProcessHeap(), 0, layout.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: core::alloc::Layout) {
+        // SAFETY: contrato de GlobalAlloc.
+        unsafe { HeapFree(GetProcessHeap(), 0, p) };
+    }
+}
+#[global_allocator]
+static HEAP: Heap = Heap;
 
 pub struct Console;
 impl Write for Console {

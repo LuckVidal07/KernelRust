@@ -23,6 +23,11 @@ const APPEND: u32 = 4;
 const DIRECTORY_FILE: u32 = 1;
 /// As operações terminam antes de voltar.
 const SYNCHRONOUS: u32 = 0x30;
+/// Qual dos dois modos síncronos a consulta informa.
+const NONALERT: u32 = 0x20;
+/// `FILE_GENERIC_READ` e `FILE_GENERIC_WRITE`.
+const GENERIC_READ: u32 = 0x12_0089;
+const GENERIC_WRITE: u32 = 0x12_0116;
 const NON_DIRECTORY_FILE: u32 = 0x40;
 const DELETE_ON_CLOSE: u32 = 0x1000;
 
@@ -129,13 +134,18 @@ pub fn position(a: &Args, sys: &mut dyn Services) -> Result<Option<i64>, u32> {
     }
 }
 
+/// Caminho de um handle da pasta dos canos.
+const PIPES: &str = "\\pipe";
+
 pub enum Target {
     /// Caminho interno e se ele exige uma pasta.
     Path(String, bool),
     /// Dispositivo, com leitura e escrita permitidas.
     Device(Kind, bool, bool),
-    /// Nome de um cano.
+    /// Nome de um cano; vazio, um cano sem nome.
     Pipe(String),
+    /// A própria pasta dos canos.
+    Pipes,
 }
 
 impl NtProcess {
@@ -180,9 +190,19 @@ impl NtProcess {
     }
 
     fn target_name(&mut self, root: u64, name: &str) -> Result<Target, u32> {
-        let base;
+        if name.contains('\0') {
+            return Err(status::OBJECT_NAME_INVALID);
+        }
+        let (base, pipes);
         let (base, rest) = if root != 0 {
             let o = self.file(root)?;
+            // Relativo à pasta dos canos, ou à ponta do servidor de um deles.
+            if matches!(o.kind, Kind::Null) && o.at.with(|p| p.path == PIPES) {
+                return Ok(Target::Pipe(name.to_lowercase()));
+            }
+            if matches!(o.kind, Kind::Pipe(_)) && name.is_empty() {
+                return self.pipe_name(&o).map(Target::Pipe).ok_or(status::OBJECT_NAME_NOT_FOUND);
+            }
             if !matches!(o.kind, Kind::Directory(_)) {
                 return Err(status::NOT_A_DIRECTORY);
             }
@@ -192,7 +212,13 @@ impl NtProcess {
             }
             (base.as_str(), name)
         } else {
-            let device = name.strip_prefix("\\??\\").ok_or(status::OBJECT_PATH_NOT_FOUND)?;
+            let device = match name.strip_prefix(r"\Device\NamedPipe\") {
+                Some(rest) => {
+                    pipes = alloc::format!("pipe\\{rest}");
+                    &pipes
+                }
+                None => name.strip_prefix(r"\??\").ok_or(status::OBJECT_PATH_NOT_FOUND)?,
+            };
             for (n, kind, read, write) in [
                 ("NUL", Kind::Null, true, true),
                 ("CONOUT$", Kind::Console, false, true),
@@ -204,9 +230,8 @@ impl NtProcess {
             }
             if let Some((folder, name)) = device.split_once('\\')
                 && folder.eq_ignore_ascii_case("pipe")
-                && !name.is_empty()
             {
-                return Ok(Target::Pipe(name.to_lowercase()));
+                return Ok(if name.is_empty() { Target::Pipes } else { Target::Pipe(name.to_lowercase()) });
             }
             let (drive, rest) = device.split_at_checked(2).ok_or(status::OBJECT_PATH_NOT_FOUND)?;
             if !drive.eq_ignore_ascii_case("c:") {
@@ -253,6 +278,7 @@ impl NtProcess {
         let special = match self.target(object, sys)? {
             Target::Path(p, slash) => Err((p, slash)),
             Target::Device(kind, r, w) => Ok(Open::new(kind, r && reads, w && writes, at_device(&at))),
+            Target::Pipes => Ok(Open::new(Kind::Null, false, false, Position { path: PIPES.into(), ..at_device(&at) })),
             Target::Pipe(name) => Ok(self.connect(&name, reads, writes, at_device(&at), sys)?),
         };
         let (path, slash) = match special {
@@ -353,8 +379,21 @@ impl NtProcess {
     pub fn query_file(&mut self, a: &Args, sys: &mut dyn Services) -> Res {
         let class = a.stack(0, sys)? as u32;
         let open = self.file(a.0.r10)?;
-        if let (Kind::Pipe(_), info::PIPE | info::PIPE_LOCAL) = (&open.kind, class) {
-            let b = self.pipe_info(&open, class);
+        let about = match (class, &open.kind) {
+            (info::PIPE | info::PIPE_LOCAL, Kind::Pipe(_)) => Some(self.pipe_info(&open, class)),
+            (info::ACCESS, _) => {
+                let bits = |on, bits: u32| if on { bits } else { 0 };
+                let access = bits(open.read, GENERIC_READ) | bits(open.write, GENERIC_WRITE);
+                Some(access.to_le_bytes().to_vec())
+            }
+            (info::MODE, _) => {
+                let mode = if open.at.with(|p| p.overlapped) { 0 } else { NONALERT };
+                Some(mode.to_le_bytes().to_vec())
+            }
+            (info::NAME, Kind::Pipe(_)) => Some(name_info(&open.at.with(|p| p.path.clone()))),
+            _ => None,
+        };
+        if let Some(b) = about {
             let n = b.len().min(a.0.r9 as u32 as usize);
             sys.memory().write(a.0.r8, &b[..n]).map_err(code)?;
             return finish_io(a.0.rdx, n as u32, sys);
@@ -389,10 +428,7 @@ impl NtProcess {
                 b.truncate(8);
             }
             info::NAME => {
-                b.truncate(4);
-                b.extend(path.replace('/', "\\").encode_utf16().flat_map(u16::to_le_bytes));
-                let n = b.len() as u32 - 4;
-                b[..4].copy_from_slice(&n.to_le_bytes());
+                b = name_info(&path);
             }
             _ => return Err(status::INVALID_INFO_CLASS),
         }
@@ -614,7 +650,9 @@ impl NtProcess {
                     Kind::Pipe(_) => 0x11,
                     _ => 7,
                 };
-                put(&mut b, 0, device.into());
+                // FILE_READ_ONLY_DEVICE distingue os dois lados do console.
+                let input = open.is_console() && open.read && !open.write;
+                put(&mut b, 0, u64::from(device) | u64::from(input) << 33);
                 b.truncate(8);
             }
             info::FS_SIZE => {
@@ -632,6 +670,14 @@ impl NtProcess {
         sys.memory().write(a.0.r8, &b).map_err(code)?;
         finish_io(a.0.rdx, b.len() as u32, sys)
     }
+}
+
+/// Tamanho do nome em bytes e o nome.
+fn name_info(path: &str) -> Vec<u8> {
+    let name: Vec<u8> = path.replace('/', "\\").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut b = (name.len() as u32).to_le_bytes().to_vec();
+    b.extend(name);
+    b
 }
 
 fn at_device(at: &Position) -> Position {

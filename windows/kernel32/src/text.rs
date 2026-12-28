@@ -252,11 +252,16 @@ fn set_variable(name: &[u16], value: Option<&[u16]>) -> i32 {
     })
 }
 
+/// Todas as variáveis, na forma de um bloco para outro processo.
+pub fn block() -> Vec<u16> {
+    let mut all: Vec<u16> = with_variables(|v| v.iter().flat_map(|e| e.iter().copied().chain([0])).collect());
+    all.push(0);
+    all
+}
 /// Cópia do ambiente, que `FreeEnvironmentStrings` libera.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetEnvironmentStringsW() -> *mut u16 {
-    let mut all: Vec<u16> = with_variables(|v| v.iter().flat_map(|e| e.iter().copied().chain([0])).collect());
-    all.push(0);
+    let all = block();
     // SAFETY: bloco novo do tamanho da cópia.
     unsafe {
         let p = nt::RtlAllocateHeap(memory::GetProcessHeap(), 0, all.len() * 2).cast::<u16>();

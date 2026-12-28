@@ -244,3 +244,26 @@ fn names_are_shared_between_processes() {
     assert_eq!(p.world.with(|w| w.objects().count()), 0);
     assert!(read_u64(&mut s, AREA).is_ok());
 }
+
+#[test]
+fn timers() {
+    let (mut p, mut s) = setup();
+    let until = |ns| Outcome::Wait { until: Some(ns), input: false, shared: false };
+    assert_eq!(go(&mut p, &mut s, Call::CreateTimer, &[AREA, 1, 0]), 0);
+    let t = handle(&mut s);
+    let due = s.after(1_000_000);
+    // 1 ms a partir de agora, e depois a cada 2 ms.
+    s.write(AREA + 64, &(-10_000i64).to_le_bytes()).unwrap();
+    assert_eq!(go(&mut p, &mut s, Call::SetTimer, &[t, AREA + 64, 2, 0]), 0);
+    let wait = [t, 0, 0];
+    assert_eq!(run(&mut p, &mut s, Call::WaitForSingleObject, &wait), until(due));
+    s.now = due + 500_000;
+    assert_eq!(again(&mut p, &mut s, Call::WaitForSingleObject, &wait), ret(0));
+    assert_eq!(run(&mut p, &mut s, Call::WaitForSingleObject, &wait), until(due + 2_000_000));
+    // Desligado durante a espera, não acorda mais ninguém.
+    s.thread = 1;
+    assert_eq!(go(&mut p, &mut s, Call::SetTimer, &[t, 0, 0, 0]), 0);
+    assert_eq!(s.woken, [7]);
+    s.thread = 7;
+    assert_eq!(again(&mut p, &mut s, Call::WaitForSingleObject, &wait), Outcome::wait(None));
+}

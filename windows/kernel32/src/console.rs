@@ -1,6 +1,7 @@
 use crate::*;
 use core::ptr::null;
-use ntabi::{STDERR, STDIN, STDOUT};
+use crate::io::{finish, read, write};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const UTF8: u32 = 65001;
 
@@ -16,7 +17,10 @@ fn std_slot(which: u32) -> Option<*mut u64> {
 }
 
 fn is_console(h: u64) -> bool {
-    matches!(h, STDIN | STDOUT | STDERR) || file::device(h) == Ok(0x50)
+    file::device(h).is_ok_and(|d| d.0 == 0x50)
+}
+fn is_input(h: u64) -> bool {
+    file::device(h) == Ok((0x50, true))
 }
 
 #[unsafe(no_mangle)]
@@ -43,66 +47,6 @@ pub extern "system" fn SetStdHandle(which: u32, h: u64) -> i32 {
     }
 }
 
-/// Escreve bytes, que o console interpreta como UTF-8. `at` nulo usa a posição atual.
-pub fn write(h: u64, buf: *const u8, len: u32, at: *const i64) -> Result<u32, u32> {
-    let mut io = [0; 2];
-    // SAFETY: o kernel confere os endereços.
-    match unsafe { nt::NtWriteFile(h, 0, 0, 0, &mut io, buf, len, at, core::ptr::null()) } {
-        status::SUCCESS => Ok(io[1] as u32),
-        s => Err(s),
-    }
-}
-
-pub fn read(h: u64, buf: *mut u8, len: u32, at: *const i64) -> Result<u32, u32> {
-    let mut io = [0; 2];
-    // SAFETY: idem.
-    match unsafe { nt::NtReadFile(h, 0, 0, 0, &mut io, buf, len, at, core::ptr::null()) } {
-        status::SUCCESS => Ok(io[1] as u32),
-        s => Err(s),
-    }
-}
-
-unsafe fn finish(r: Result<u32, u32>, done: *mut u32) -> i32 {
-    if !done.is_null() {
-        // SAFETY: contrato das funções que chamam esta.
-        unsafe { done.write(r.unwrap_or(0)) };
-    }
-    check(r.err().unwrap_or(status::SUCCESS))
-}
-
-/// Leitura ou escrita na posição pedida por OVERLAPPED, ou na atual se for nulo. As
-/// operações sempre terminam antes de voltar.
-unsafe fn transfer(h: u64, over: *mut u64, done: *mut u32, go: impl FnOnce(*const i64) -> Result<u32, u32>) -> i32 {
-    // SAFETY: contrato das funções que chamam esta.
-    unsafe {
-        if over.is_null() {
-            let r = go(null());
-            // Fim do arquivo é sucesso com zero bytes.
-            return finish(if r == Err(status::END_OF_FILE) { Ok(0) } else { r }, done);
-        }
-        let at = over.add(2).read() as i64;
-        let r = go(&at);
-        over.write(r.err().unwrap_or(0).into());
-        over.add(1).write(r.unwrap_or(0).into());
-        if r.is_ok() {
-            ports::finished(h, over.addr(), r.unwrap_or(0), 0);
-        }
-        finish(r, done)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn WriteFile(h: u64, buf: *const u8, len: u32, done: *mut u32, over: *mut u64) -> i32 {
-    // SAFETY: contrato da função.
-    unsafe { transfer(h, over, done, |at| write(h, buf, len, at)) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn ReadFile(h: u64, buf: *mut u8, len: u32, done: *mut u32, over: *mut u64) -> i32 {
-    // SAFETY: idem.
-    unsafe { transfer(h, over, done, |at| read(h, buf, len, at)) }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WriteConsoleA(h: u64, buf: *const u8, len: u32, done: *mut u32, _: usize) -> i32 {
     // SAFETY: idem.
@@ -113,21 +57,24 @@ pub unsafe extern "system" fn WriteConsoleA(h: u64, buf: *const u8, len: u32, do
 pub unsafe extern "system" fn WriteConsoleW(h: u64, buf: *const u16, len: u32, done: *mut u32, _: usize) -> i32 {
     let mut out = [0u8; 512];
     let mut n = 0;
-    let mut result = Ok(len);
+    let mut result = 0;
     // SAFETY: contrato da função.
     let wide = unsafe { core::slice::from_raw_parts(buf, len as usize) };
     for c in char::decode_utf16(wide.iter().copied()) {
         if n + 4 > out.len() {
-            result = result.and(write(h, out.as_ptr(), n as u32, null()).map(|_| len));
+            result = write(h, out.as_ptr(), n as u32, null()).0;
             n = 0;
+            if result != 0 {
+                break;
+            }
         }
         n += c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut out[n..]).len();
     }
-    if n > 0 || len == 0 {
-        result = result.and(write(h, out.as_ptr(), n as u32, null()).map(|_| len));
+    if result == 0 && (n > 0 || len == 0) {
+        result = write(h, out.as_ptr(), n as u32, null()).0;
     }
     // SAFETY: idem.
-    unsafe { finish(result, done) }
+    unsafe { finish((result, if result == 0 { len } else { 0 }), done) }
 }
 
 /// O teclado só produz ASCII por enquanto, então cada byte vira um caractere.
@@ -135,7 +82,7 @@ pub unsafe extern "system" fn WriteConsoleW(h: u64, buf: *const u16, len: u32, d
 pub unsafe extern "system" fn ReadConsoleW(h: u64, buf: *mut u16, len: u32, done: *mut u32, _: usize) -> i32 {
     let mut bytes = [0u8; 256];
     let r = read(h, bytes.as_mut_ptr(), len.min(256), null());
-    for (i, &b) in bytes[..r.unwrap_or(0) as usize].iter().enumerate() {
+    for (i, &b) in bytes[..r.1 as usize].iter().enumerate() {
         // SAFETY: nunca passa de `len`.
         unsafe { buf.add(i).write(b.into()) };
     }
@@ -143,19 +90,38 @@ pub unsafe extern "system" fn ReadConsoleW(h: u64, buf: *mut u16, len: u32, done
     unsafe { finish(r, done) }
 }
 
+/// Entrada: linha, eco e Ctrl+C. Saída: processada, com quebra de linha.
+static INPUT_MODE: AtomicU32 = AtomicU32::new(7);
+static OUTPUT_MODE: AtomicU32 = AtomicU32::new(3);
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetConsoleMode(h: u64, mode: *mut u32) -> i32 {
     if !is_console(h) {
         return fail(error::INVALID_HANDLE);
     }
-    // Entrada: linha, eco e Ctrl+C. Saída: processada, com quebra de linha.
+    let which = if is_input(h) { &INPUT_MODE } else { &OUTPUT_MODE };
     // SAFETY: contrato da função.
-    unsafe { mode.write(if h == STDIN { 7 } else { 3 }) };
+    unsafe { mode.write(which.load(Ordering::Relaxed)) };
     TRUE
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn SetConsoleMode(h: u64, _mode: u32) -> i32 {
-    if is_console(h) { TRUE } else { fail(error::INVALID_HANDLE) }
+pub extern "system" fn SetConsoleMode(h: u64, mode: u32) -> i32 {
+    const LINES: u32 = 2;
+    const ECHO: u32 = 4;
+    if is_input(h) {
+        if mode & (LINES | ECHO) == ECHO {
+            return fail(error::INVALID_PARAMETER);
+        }
+        INPUT_MODE.store(mode, Ordering::Relaxed);
+        let bits = u32::from(mode & LINES != 0) | u32::from(mode & ECHO != 0) << 1;
+        // SAFETY: só valores.
+        return check(unsafe { nt::FusaoConsoleMode(bits) });
+    }
+    if !is_console(h) {
+        return fail(error::INVALID_HANDLE);
+    }
+    OUTPUT_MODE.store(mode, Ordering::Relaxed);
+    TRUE
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn GetConsoleOutputCP() -> u32 {
@@ -177,7 +143,7 @@ pub extern "system" fn SetConsoleCP(cp: u32) -> i32 {
 /// CONSOLE_SCREEN_BUFFER_INFO.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetConsoleScreenBufferInfo(h: u64, out: *mut [u16; 11]) -> i32 {
-    if h != STDOUT && h != STDERR {
+    if !is_console(h) || is_input(h) {
         return fail(error::INVALID_HANDLE);
     }
     let mut size = 0;
@@ -203,12 +169,12 @@ pub extern "system" fn SetConsoleTextAttribute(h: u64, attributes: u16) -> i32 {
     s[2] = if a & 8 != 0 { b'9' } else { b'3' };
     s[3] = b'0' + color as u8;
     let s: &[u8] = if a == 7 { b"\x1b[0m" } else { &s };
-    check(write(h, s.as_ptr(), s.len() as u32, null()).err().unwrap_or(status::SUCCESS))
+    check(write(h, s.as_ptr(), s.len() as u32, null()).0)
 }
 /// Ainda não há eventos de teclado à parte das linhas digitadas.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetNumberOfConsoleInputEvents(h: u64, out: *mut u32) -> i32 {
-    if h != STDIN {
+    if !is_input(h) {
         return fail(error::INVALID_HANDLE);
     }
     // SAFETY: contrato da função.

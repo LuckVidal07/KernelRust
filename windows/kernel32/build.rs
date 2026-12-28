@@ -3,6 +3,8 @@
 
 fn main() {
     let same = [
+        "RtlAddFunctionTable",
+        "RtlDeleteFunctionTable",
         "RtlCaptureContext",
         "RtlLookupFunctionEntry",
         "RtlPcToFileHeader",

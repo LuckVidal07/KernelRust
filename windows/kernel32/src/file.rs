@@ -1,5 +1,6 @@
 //! Arquivos e pastas, sobre as chamadas `Nt*File`.
 
+use crate::io::code;
 use crate::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -27,11 +28,6 @@ const DELETE_ON_CLOSE: u32 = 0x1000;
 
 pub type Res<T> = Result<T, u32>;
 
-/// Código do Windows para um NTSTATUS.
-fn code(s: u32) -> u32 {
-    // SAFETY: função pura.
-    unsafe { nt::RtlNtStatusToDosError(s) }
-}
 fn ok(s: u32) -> Res<()> {
     if s == status::SUCCESS { Ok(()) } else { Err(code(s)) }
 }
@@ -142,7 +138,7 @@ pub fn full(p: &[u16]) -> Res<Vec<u16>> {
 }
 
 /// Nome no formato do kernel: `\??\C:\pasta\arquivo`.
-fn nt_path(p: &[u16]) -> Res<Vec<u16>> {
+pub fn nt_path(p: &[u16]) -> Res<Vec<u16>> {
     let mut out: Vec<u16> = r"\??\".encode_utf16().collect();
     if verbatim(p) {
         out.extend(p[4..].iter().map(|&c| if p[2] == DOT && is_slash(c) { SLASH } else { c }));
@@ -169,21 +165,25 @@ fn unicode(text: &[u16]) -> Res<[usize; 2]> {
     Ok([usize::from(bytes) << 16 | usize::from(bytes), text.as_ptr().addr()])
 }
 
-/// OBJECT_ATTRIBUTES para um caminho já no formato do kernel.
-fn with_object<R>(path: &[u16], f: impl FnOnce(*const [usize; 6]) -> R) -> Res<R> {
-    let name = unicode(path)?;
-    let object = [48, 0, (&raw const name).addr(), 0x40, 0, 0];
-    Ok(f(&object))
+/// Handles que os programas novos recebem, e operações que voltam antes de terminar.
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    inherit: bool,
+    overlapped: bool,
 }
 
 /// Abre e devolve o handle e o que aconteceu (1 aberto, 2 criado, 3 recomeçado).
-fn open(path: &[u16], access: u32, share: u32, disposition: u32, options: u32) -> Result<(u64, u64), u32> {
+fn open(path: &[u16], access: u32, share: u32, disposition: u32, options: u32) -> Res<(u64, u64)> {
+    open_with(path, access, share, disposition, options, Extra::default())
+}
+fn open_with(path: &[u16], access: u32, share: u32, disposition: u32, options: u32, extra: Extra) -> Res<(u64, u64)> {
+    let options = options | if extra.overlapped { 0 } else { SYNC };
     let path = nt_path(path)?;
     let (mut h, mut io) = (0, [0; 2]);
     // SAFETY: estruturas locais, válidas durante a chamada.
-    let s = with_object(&path, |object| unsafe {
+    let s = io::with_attributes(&path, extra.inherit, |object| unsafe {
         let access = access | SYNCHRONIZE | READ_ATTRIBUTES;
-        nt::NtCreateFile(&mut h, access, object, &mut io, null(), 0x80, share, disposition, options | SYNC, 0, 0)
+        nt::NtCreateFile(&mut h, access, object, &mut io, null(), 0x80, share, disposition, options, 0, 0)
     })?;
     ok(s).map(|()| (h, io[1]))
 }
@@ -218,7 +218,7 @@ fn stat(path: &[u16]) -> Res<[u8; 56]> {
     let path = nt_path(path)?;
     let mut b = [0; 56];
     // SAFETY: estruturas locais.
-    ok(with_object(&path, |object| unsafe { nt::NtQueryFullAttributesFile(object, b.as_mut_ptr()) })?)?;
+    ok(io::with_attributes(&path, false, |object| unsafe { nt::NtQueryFullAttributesFile(object, b.as_mut_ptr()) })?)?;
     Ok(b)
 }
 
@@ -233,13 +233,14 @@ pub unsafe extern "system" fn CreateFileW(
     name: *const u16,
     access: u32,
     share: u32,
-    _security: usize,
+    security: usize,
     disposition: u32,
     flags: u32,
     _template: u64,
 ) -> u64 {
     const BACKUP: u32 = 0x0200_0000;
     const DELETE_ON_CLOSE_FLAG: u32 = 0x0400_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
     let nt_disposition = match disposition {
         1 => 2, // CREATE_NEW
         2 => 5, // CREATE_ALWAYS
@@ -259,7 +260,9 @@ pub unsafe extern "system" fn CreateFileW(
         access |= DELETE;
     }
     // SAFETY: contrato da função.
-    match open(unsafe { wstr(name) }, access, share, nt_disposition, options) {
+    let (name, inherit) = unsafe { (wstr(name), io::inherits(security)) };
+    let extra = Extra { inherit, overlapped: flags & OVERLAPPED != 0 };
+    match open_with(name, access, share, nt_disposition, options, extra) {
         Ok((h, action)) => {
             let existed = matches!(disposition, 2 | 4) && action != 2;
             SetLastError(if existed { error::ALREADY_EXISTS } else { 0 });
@@ -292,7 +295,6 @@ pub extern "system" fn CloseHandle(h: u64) -> i32 {
         return TRUE;
     }
     mapping::closed(h);
-    ports::closed(h);
     // SAFETY: o kernel confere o handle.
     check(unsafe { nt::NtClose(h) })
 }
@@ -304,48 +306,38 @@ pub unsafe extern "system" fn DuplicateHandle(
     target_process: u64,
     out: *mut u64,
     access: u32,
-    _inherit: i32,
+    inherit: i32,
     options: u32,
 ) -> i32 {
-    if h == CURRENT_PROCESS {
-        // SAFETY: contrato da função.
-        unsafe { out.write(h) };
-        return TRUE;
-    }
+    let attributes = if inherit != 0 { ntabi::OBJ_INHERIT } else { 0 };
     // SAFETY: o kernel confere os endereços.
-    check(unsafe { nt::NtDuplicateObject(source_process, h, target_process, out, access, 0, options) })
+    check(unsafe { nt::NtDuplicateObject(source_process, h, target_process, out, access, attributes, options) })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetHandleInformation(h: u64, flags: *mut u32) -> i32 {
-    // Um handle de thread ou evento não tem tipo de arquivo, mas pode ser duplicado.
-    let mut copy = 0;
     // SAFETY: contrato da função.
-    unsafe {
-        if DuplicateHandle(CURRENT_PROCESS, h, CURRENT_PROCESS, &mut copy, 0, 0, 2) == 0 {
-            return FALSE;
-        }
-        CloseHandle(copy);
-        flags.write(0);
-    }
-    TRUE
+    check(unsafe { nt::FusaoHandleFlags(h, 0, 0, flags) })
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn SetHandleInformation(h: u64, _mask: u32, _flags: u32) -> i32 {
-    if GetFileType(h) != 0 { TRUE } else { FALSE }
+pub extern "system" fn SetHandleInformation(h: u64, mask: u32, flags: u32) -> i32 {
+    // SAFETY: sem saída.
+    check(unsafe { nt::FusaoHandleFlags(h, mask, flags, null_mut()) })
 }
 
-/// Tipo de dispositivo de um handle: 7 disco, 0x15 nulo, 0x50 console.
-pub fn device(h: u64) -> Res<u32> {
+/// Tipo de dispositivo de um handle (7 disco, 0x11 cano, 0x15 nulo, 0x50 console) e se ele
+/// só permite ler.
+pub fn device(h: u64) -> Res<(u32, bool)> {
     let (mut b, mut io) = ([0u8; 8], [0; 2]);
     // SAFETY: área local.
     ok(unsafe { nt::NtQueryVolumeInformationFile(h, &mut io, b.as_mut_ptr(), 8, info::FS_DEVICE) })?;
-    Ok(half(&b, 0))
+    Ok((half(&b, 0), half(&b, 4) & 2 != 0))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetFileType(h: u64) -> u32 {
     match device(h) {
-        Ok(7) => 1, // FILE_TYPE_DISK
+        Ok((7, _)) => 1, // FILE_TYPE_DISK
+        Ok((0x11, _)) => 3, // FILE_TYPE_PIPE
         Ok(_) => 2, // FILE_TYPE_CHAR
         Err(e) => fail(e) as u32,
     }
@@ -723,12 +715,12 @@ fn copy(from: &[u16], to: &[u16], only_new: bool, mut report: impl FnMut(u64, u6
                 return Err(ABORTED);
             }
             loop {
-                let n = console::read(source, buf.as_mut_ptr(), buf.len() as u32, null())
-                    .or_else(|s| if s == status::END_OF_FILE { Ok(0) } else { Err(code(s)) })?;
-                if n == 0 {
-                    break;
-                }
-                console::write(target, buf.as_ptr(), n, null()).map_err(code)?;
+                let n = match io::read(source, buf.as_mut_ptr(), buf.len() as u32, null()) {
+                    (status::END_OF_FILE, _) | (0, 0) => break,
+                    (0, n) => n,
+                    (s, _) => return Err(code(s)),
+                };
+                ok(io::write(target, buf.as_ptr(), n, null()).0)?;
                 done += u64::from(n);
                 if !report(size, done, source, target) {
                     return Err(ABORTED);
@@ -777,6 +769,33 @@ pub unsafe extern "system" fn CopyFileW(from: *const u16, to: *const u16, only_n
 pub unsafe extern "system" fn CopyFileA(from: *const u8, to: *const u8, only_new: i32) -> i32 {
     // SAFETY: idem.
     unsafe { CopyFileW(widen(from).as_ptr(), widen(to).as_ptr(), only_new) }
+}
+/// Devolve um HRESULT. Os avisos de andamento desta versão ainda não existem.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CopyFile2(from: *const u16, to: *const u16, options: *const CopyOptions) -> u32 {
+    // SAFETY: idem.
+    unsafe {
+        let (mut flags, mut cancel) = (0, null());
+        if let Some(o) = options.as_ref() {
+            if o.progress != 0 {
+                return 0x8000_4001; // E_NOTIMPL
+            }
+            (flags, cancel) = (o.flags, o.cancel);
+        }
+        match CopyFileExW(from, to, None, 0, cancel, flags) {
+            0 => 0x8007_0000 | GetLastError(),
+            _ => 0,
+        }
+    }
+}
+/// COPYFILE2_EXTENDED_PARAMETERS.
+#[repr(C)]
+pub struct CopyOptions {
+    size: u32,
+    flags: u32,
+    cancel: *const i32,
+    progress: usize,
+    data: usize,
 }
 
 // ---- listar pastas ----

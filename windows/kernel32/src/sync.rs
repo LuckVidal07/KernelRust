@@ -1,7 +1,6 @@
 //! Threads, sincronização e dados por thread.
 //!
-//! Limites: nomes de eventos, mutex e semáforos são ignorados, porque ainda não há
-//! como outro processo abri-los, e uma thread só pode ser encerrada por ela mesma.
+//! Limite: uma thread só pode ser encerrada por ela mesma.
 
 use crate::*;
 use apoio::lock::{Deadline, Section, Shared, notify_condition, wait_condition, wait_on_address, wake_address};
@@ -309,7 +308,7 @@ fn information(h: u64) -> Option<[u64; 6]> {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateThread(
-    _security: usize,
+    security: usize,
     stack: usize,
     start: usize,
     argument: usize,
@@ -319,11 +318,13 @@ pub unsafe extern "system" fn CreateThread(
     const SUSPENDED: u32 = 4;
     let mut h = 0;
     let suspended = u32::from(flags & SUSPENDED != 0);
-    // SAFETY: o kernel confere tudo; `id` segue o contrato da função.
+    // SAFETY: o kernel confere tudo; `security` e `id` seguem o contrato da função.
     unsafe {
-        let s =
-            nt::NtCreateThreadEx(&mut h, 0x1f_ffff, 0, CURRENT_PROCESS, start, argument, suspended, 0, stack, stack, 0);
-        if check(s) == 0 {
+        let s = io::with_attributes(&[], io::inherits(security), |o| {
+            let (all, me) = (0x1f_ffff, CURRENT_PROCESS);
+            nt::NtCreateThreadEx(&mut h, all, o.addr(), me, start, argument, suspended, 0, stack, stack, 0)
+        });
+        if s.map_or_else(fail, check) == 0 {
             return 0;
         }
         if !id.is_null() {
@@ -407,7 +408,7 @@ pub unsafe extern "system" fn GetProcessAffinityMask(_h: u64, process: *mut usiz
 
 const FAILED: u32 = u32::MAX;
 
-fn waited(s: u32) -> u32 {
+pub fn waited(s: u32) -> u32 {
     if s >> 30 == 3 {
         check(s);
         FAILED
@@ -415,71 +416,116 @@ fn waited(s: u32) -> u32 {
         s
     }
 }
-#[unsafe(no_mangle)]
-pub extern "system" fn WaitForSingleObject(h: u64, ms: u32) -> u32 {
-    let deadline = Deadline::new(ms);
-    // SAFETY: variável local.
-    waited(unsafe { nt::NtWaitForSingleObject(h, 0, deadline.ptr(ms)) })
+/// Chama as rotinas que interromperam uma espera, se for o caso.
+pub fn alerted(s: u32) -> u32 {
+    if s == status::USER_APC {
+        io::run_routines();
+    }
+    s
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn WaitForSingleObjectEx(h: u64, ms: u32, _alertable: i32) -> u32 {
-    WaitForSingleObject(h, ms)
+pub extern "system" fn WaitForSingleObject(h: u64, ms: u32) -> u32 {
+    WaitForSingleObjectEx(h, ms, 0)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn WaitForSingleObjectEx(h: u64, ms: u32, alertable: i32) -> u32 {
+    let deadline = Deadline::new(ms);
+    // SAFETY: variável local.
+    waited(alerted(unsafe { nt::NtWaitForSingleObject(h, (alertable != 0).into(), deadline.ptr(ms)) }))
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn WaitForMultipleObjects(n: u32, handles: *const u64, all: i32, ms: u32) -> u32 {
+    WaitForMultipleObjectsEx(n, handles, all, ms, 0)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn WaitForMultipleObjectsEx(
+    n: u32,
+    handles: *const u64,
+    all: i32,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
     let deadline = Deadline::new(ms);
+    let any = u32::from(all == 0);
     // SAFETY: o kernel confere a lista.
-    waited(unsafe { nt::NtWaitForMultipleObjects(n, handles, u32::from(all == 0), 0, deadline.ptr(ms)) })
+    let s = unsafe { nt::NtWaitForMultipleObjects(n, handles, any, (alertable != 0).into(), deadline.ptr(ms)) };
+    waited(alerted(s))
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn WaitForMultipleObjectsEx(n: u32, handles: *const u64, all: i32, ms: u32, _: i32) -> u32 {
-    WaitForMultipleObjects(n, handles, all, ms)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn SignalObjectAndWait(signal: u64, wait: u64, ms: u32, _alertable: i32) -> u32 {
+pub extern "system" fn SignalObjectAndWait(signal: u64, wait: u64, ms: u32, alertable: i32) -> u32 {
     // Não é atômico; o kernel guarda o sinal até a espera começar.
-    if SetEvent(signal) != 0 || ReleaseMutex(signal) != 0 {
-        return WaitForSingleObject(wait, ms);
-    }
     // SAFETY: variável local.
-    match check(unsafe { nt::NtReleaseSemaphore(signal, 1, null_mut()) }) {
-        FALSE => FAILED,
-        _ => WaitForSingleObject(wait, ms),
+    if SetEvent(signal) != 0
+        || ReleaseMutex(signal) != 0
+        || check(unsafe { nt::NtReleaseSemaphore(signal, 1, null_mut()) }) != 0
+    {
+        return WaitForSingleObjectEx(wait, ms, alertable);
     }
+    FAILED
 }
 
 // ---- objetos ----
 
-/// Trata o resultado de uma criação: o handle, ou zero com o erro registrado.
-fn created(s: u32, h: u64) -> u64 {
-    if check(s) == 0 {
-        return 0;
+/// Cria um objeto, com o nome e a herança pedidos. Se já houver um com o nome, devolve o
+/// existente e registra ERROR_ALREADY_EXISTS.
+pub unsafe fn create(security: usize, name: *const u16, go: impl FnOnce(*mut u64, *const [usize; 6]) -> u32) -> u64 {
+    let mut h = 0;
+    // SAFETY: contrato das funções que chamam esta.
+    let r = unsafe {
+        let name = if name.is_null() { &[][..] } else { apoio::wstr(name) };
+        io::with_attributes(name, io::inherits(security), |o| go(&mut h, o))
+    };
+    match r {
+        Ok(s @ (0 | status::OBJECT_NAME_EXISTS)) => {
+            SetLastError(if s == 0 { 0 } else { error::ALREADY_EXISTS });
+            h
+        }
+        Ok(s) => check(s) as u64,
+        Err(e) => fail(e) as u64,
     }
-    SetLastError(0); // nunca ERROR_ALREADY_EXISTS
-    h
+}
+/// Abre um objeto de um tipo de `ntabi::kind` pelo nome.
+pub unsafe fn open(kind: u32, inherit: i32, name: *const u16) -> u64 {
+    let mut h = 0;
+    // SAFETY: contrato das funções que chamam esta.
+    let r = unsafe {
+        io::with_attributes(apoio::wstr(name), inherit != 0, |o| nt::FusaoOpenNamed(&mut h, o, kind))
+    };
+    if r.map_or_else(fail, check) != 0 { h } else { 0 }
+}
+/// Nome em UTF-16 de uma função `A`, que pode faltar.
+pub unsafe fn optional(name: *const u8) -> Option<alloc::vec::Vec<u16>> {
+    // SAFETY: idem.
+    (!name.is_null()).then(|| unsafe { file::widen(name) })
+}
+fn pointer(name: &Option<alloc::vec::Vec<u16>>) -> *const u16 {
+    name.as_ref().map_or(core::ptr::null(), |n| n.as_ptr())
 }
 
-fn event(manual: bool, set: bool) -> u64 {
-    let mut h = 0;
-    // SAFETY: variável local.
-    let s = unsafe { nt::NtCreateEvent(&mut h, 0x1f_0003, 0, u32::from(!manual), set.into()) };
-    created(s, h)
+/// `flags`: 1 = manual, 2 = já sinalizado.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateEventExW(security: usize, name: *const u16, flags: u32, _access: u32) -> u64 {
+    // SAFETY: contrato da função.
+    unsafe {
+        create(security, name, |h, o| {
+            nt::NtCreateEvent(h, 0x1f_0003, o.addr(), u32::from(flags & 1 == 0), u8::from(flags & 2 != 0))
+        })
+    }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateEventW(_security: usize, manual: i32, set: i32, _name: usize) -> u64 {
-    event(manual != 0, set != 0)
+pub unsafe extern "system" fn CreateEventExA(security: usize, name: *const u8, flags: u32, access: u32) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateEventExW(security, pointer(&optional(name)), flags, access) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateEventA(_security: usize, manual: i32, set: i32, _name: usize) -> u64 {
-    event(manual != 0, set != 0)
+pub unsafe extern "system" fn CreateEventW(security: usize, manual: i32, set: i32, name: *const u16) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateEventExW(security, name, u32::from(manual != 0) | u32::from(set != 0) << 1, 0) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateEventExW(_security: usize, _name: usize, flags: u32, _access: u32) -> u64 {
-    event(flags & 1 != 0, flags & 2 != 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateEventExA(_security: usize, _name: usize, flags: u32, _access: u32) -> u64 {
-    event(flags & 1 != 0, flags & 2 != 0)
+pub unsafe extern "system" fn CreateEventA(security: usize, manual: i32, set: i32, name: *const u8) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateEventW(security, manual, set, pointer(&optional(name))) }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn SetEvent(h: u64) -> i32 {
@@ -492,23 +538,20 @@ pub extern "system" fn ResetEvent(h: u64) -> i32 {
     check(unsafe { nt::NtResetEvent(h, null_mut()) })
 }
 
-fn mutex(owned: bool) -> u64 {
-    let mut h = 0;
-    // SAFETY: variável local.
-    let s = unsafe { nt::NtCreateMutant(&mut h, 0x1f_0001, 0, owned.into()) };
-    created(s, h)
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateMutexExW(security: usize, name: *const u16, flags: u32, _access: u32) -> u64 {
+    // SAFETY: idem.
+    unsafe { create(security, name, |h, o| nt::NtCreateMutant(h, 0x1f_0001, o.addr(), u8::from(flags & 1 != 0))) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateMutexW(_security: usize, owned: i32, _name: usize) -> u64 {
-    mutex(owned != 0)
+pub unsafe extern "system" fn CreateMutexW(security: usize, owned: i32, name: *const u16) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateMutexExW(security, name, u32::from(owned != 0), 0) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateMutexA(_security: usize, owned: i32, _name: usize) -> u64 {
-    mutex(owned != 0)
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateMutexExW(_security: usize, _name: usize, flags: u32, _access: u32) -> u64 {
-    mutex(flags & 1 != 0)
+pub unsafe extern "system" fn CreateMutexA(security: usize, owned: i32, name: *const u8) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateMutexW(security, owned, pointer(&optional(name))) }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn ReleaseMutex(h: u64) -> i32 {
@@ -517,37 +560,108 @@ pub extern "system" fn ReleaseMutex(h: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateSemaphoreW(_security: usize, count: i32, max: i32, _name: usize) -> u64 {
-    let mut h = 0;
-    // SAFETY: variável local.
-    let s = unsafe { nt::NtCreateSemaphore(&mut h, 0x1f_0003, 0, count, max) };
-    created(s, h)
+pub unsafe extern "system" fn CreateSemaphoreW(security: usize, count: i32, max: i32, name: *const u16) -> u64 {
+    // SAFETY: idem.
+    unsafe { create(security, name, |h, o| nt::NtCreateSemaphore(h, 0x1f_0003, o.addr(), count, max)) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateSemaphoreA(security: usize, count: i32, max: i32, name: usize) -> u64 {
-    CreateSemaphoreW(security, count, max, name)
+pub unsafe extern "system" fn CreateSemaphoreA(security: usize, count: i32, max: i32, name: *const u8) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateSemaphoreW(security, count, max, pointer(&optional(name))) }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateSemaphoreExW(
+pub unsafe extern "system" fn CreateSemaphoreExW(
     security: usize,
     count: i32,
     max: i32,
-    name: usize,
+    name: *const u16,
     _flags: u32,
     _access: u32,
 ) -> u64 {
-    CreateSemaphoreW(security, count, max, name)
+    // SAFETY: idem.
+    unsafe { CreateSemaphoreW(security, count, max, name) }
 }
+
+macro_rules! open_named {
+    ($($wide:ident $narrow:ident $kind:ident;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $wide(_access: u32, inherit: i32, name: *const u16) -> u64 {
+            // SAFETY: contrato da função.
+            unsafe { open(ntabi::kind::$kind, inherit, name) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $narrow(_access: u32, inherit: i32, name: *const u8) -> u64 {
+            // SAFETY: idem.
+            unsafe { open(ntabi::kind::$kind, inherit, file::widen(name).as_ptr()) }
+        }
+    )*};
+}
+open_named! {
+    OpenEventW OpenEventA EVENT;
+    OpenMutexW OpenMutexA MUTEX;
+    OpenSemaphoreW OpenSemaphoreA SEMAPHORE;
+    OpenJobObjectW OpenJobObjectA JOB;
+    OpenWaitableTimerW OpenWaitableTimerA TIMER;
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ReleaseSemaphore(h: u64, count: i32, old: *mut i32) -> i32 {
     // SAFETY: idem; `old` pode ser nulo.
     check(unsafe { nt::NtReleaseSemaphore(h, count, old) })
 }
 
-/// Ainda não existe. Quem pede tem alternativa: `Sleep` ou uma espera com prazo.
+/// `flags`: 1 = manual. A precisão é sempre a melhor que há.
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateWaitableTimerExW(_: usize, _: *const u16, _: u32, _: u32) -> u64 {
-    fail(error::NOT_SUPPORTED) as u64
+pub unsafe extern "system" fn CreateWaitableTimerExW(security: usize, name: *const u16, flags: u32, _: u32) -> u64 {
+    // SAFETY: contrato da função.
+    unsafe { create(security, name, |h, o| nt::FusaoCreateTimer(h, u32::from(flags & 1 == 0), o)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateWaitableTimerW(security: usize, manual: i32, name: *const u16) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateWaitableTimerExW(security, name, u32::from(manual != 0), 0) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateWaitableTimerA(security: usize, manual: i32, name: *const u8) -> u64 {
+    // SAFETY: idem.
+    unsafe { CreateWaitableTimerW(security, manual, pointer(&optional(name))) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetWaitableTimerEx(
+    h: u64,
+    due: *const i64,
+    period: i32,
+    routine: usize,
+    _data: usize,
+    _wake: usize,
+    _delay: u32,
+) -> i32 {
+    if period < 0 {
+        return fail(error::INVALID_PARAMETER);
+    }
+    // Avisar por rotina ainda não existe.
+    if routine != 0 {
+        return fail(error::NOT_SUPPORTED);
+    }
+    // SAFETY: idem.
+    check(unsafe { nt::FusaoSetTimer(h, due, period as u32, null_mut()) })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetWaitableTimer(
+    h: u64,
+    due: *const i64,
+    period: i32,
+    routine: usize,
+    data: usize,
+    _resume: i32,
+) -> i32 {
+    // SAFETY: idem.
+    unsafe { SetWaitableTimerEx(h, due, period, routine, data, 0, 0) }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn CancelWaitableTimer(h: u64) -> i32 {
+    // SAFETY: sem hora, o relógio para.
+    check(unsafe { nt::FusaoSetTimer(h, core::ptr::null(), 0, null_mut()) })
 }
 
 /// Uma thread nova para cada pedido, em vez de um grupo delas.
@@ -559,4 +673,111 @@ pub unsafe extern "system" fn QueueUserWorkItem(f: usize, context: usize, _flags
         return FALSE;
     }
     crate::file::CloseHandle(h)
+}
+
+/// Uma espera registrada: roda em uma thread só dela.
+pub struct Registered {
+    object: u64,
+    /// Pedido de fim, e o fim de fato.
+    stop: u64,
+    thread: u64,
+    callback: unsafe extern "system" fn(usize, u8),
+    context: usize,
+    ms: u32,
+    once: bool,
+    /// Quem solta a memória é o segundo a terminar: a thread ou `UnregisterWait`.
+    left: AtomicU64,
+}
+unsafe fn release(r: *const Registered) {
+    // SAFETY: o contador garante que só o último chega ao fim.
+    unsafe {
+        if (*r).left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            nt::NtClose((*r).stop);
+            nt::NtClose((*r).thread);
+            drop(alloc::boxed::Box::from_raw(r.cast_mut()));
+        }
+    }
+}
+unsafe extern "system" fn watch(r: *const Registered) -> u32 {
+    // SAFETY: a estrutura vive até os dois lados a soltarem.
+    unsafe {
+        let handles = [(*r).stop, (*r).object];
+        loop {
+            match WaitForMultipleObjects(2, handles.as_ptr(), 0, (*r).ms) {
+                1 => ((*r).callback)((*r).context, 0),
+                status::TIMEOUT => ((*r).callback)((*r).context, 1),
+                _ => break,
+            }
+            if (*r).once {
+                break;
+            }
+        }
+        release(r);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RegisterWaitForSingleObject(
+    out: *mut *const Registered,
+    object: u64,
+    callback: unsafe extern "system" fn(usize, u8),
+    context: usize,
+    ms: u32,
+    flags: u32,
+) -> i32 {
+    const ONCE: u32 = 8;
+    const SUSPENDED: u32 = 4;
+    // SAFETY: contrato da função.
+    unsafe {
+        let stop = CreateEventW(0, 1, 0, core::ptr::null());
+        let left = AtomicU64::new(2);
+        let once = flags & ONCE != 0;
+        let r = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Registered {
+            object,
+            stop,
+            thread: 0,
+            callback,
+            context,
+            ms,
+            once,
+            left,
+        }));
+        let start = watch as unsafe extern "system" fn(*const Registered) -> u32 as usize;
+        (*r).thread = CreateThread(0, 0, start, r.addr(), SUSPENDED, null_mut());
+        if stop == 0 || (*r).thread == 0 {
+            nt::NtClose(stop);
+            drop(alloc::boxed::Box::from_raw(r));
+            return fail(error::NOT_ENOUGH_MEMORY);
+        }
+        out.write(r);
+        ResumeThread((*r).thread);
+    }
+    TRUE
+}
+/// `event` = INVALID_HANDLE_VALUE espera a rotina em andamento; outro valor é sinalizado
+/// quando ela terminar.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UnregisterWaitEx(r: *const Registered, event: u64) -> i32 {
+    if r.is_null() {
+        return fail(error::INVALID_HANDLE);
+    }
+    // SAFETY: contrato da função: `r` veio de `RegisterWaitForSingleObject`.
+    unsafe {
+        SetEvent((*r).stop);
+        let own = information((*r).thread).is_some_and(|b| b[3] as u32 == GetCurrentThreadId());
+        // Da própria rotina, esperar por ela não terminaria nunca.
+        if event != 0 && !own {
+            WaitForSingleObject((*r).thread, u32::MAX);
+        }
+        if event != 0 && event != u64::MAX {
+            SetEvent(event);
+        }
+        release(r);
+    }
+    TRUE
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UnregisterWait(r: *const Registered) -> i32 {
+    // SAFETY: idem.
+    unsafe { UnregisterWaitEx(r, 0) }
 }

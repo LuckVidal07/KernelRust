@@ -18,39 +18,14 @@ macro_rules! constant {
     )*};
 }
 
-const NOT_FOUND: u32 = 1168;
-
 // Uma falha: a função existe, mas o recurso ainda não.
 constant! {
-    CreateProcessW(usize, usize, usize, usize, i32, u32, usize, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    CreateProcessA(usize, usize, usize, usize, i32, u32, usize, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    CreateNamedPipeA(usize, u32, u32, u32, u32, u32, u32, usize) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
-    CreateNamedPipeW(usize, u32, u32, u32, u32, u32, u32, usize) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
-    WaitNamedPipeW(usize, u32) -> i32 = fail(error::FILE_NOT_FOUND);
-    GetNamedPipeHandleStateA(u64, usize, usize, usize, usize, usize, u32) -> i32 = fail(error::INVALID_FUNCTION);
-    GetNamedPipeHandleStateW(u64, usize, usize, usize, usize, usize, u32) -> i32 = fail(error::INVALID_FUNCTION);
-    GetNamedPipeClientProcessId(u64, usize) -> i32 = fail(error::INVALID_FUNCTION);
-    GetNamedPipeServerProcessId(u64, usize) -> i32 = fail(error::INVALID_FUNCTION);
-    OpenSemaphoreA(u32, i32, usize) -> u64 = fail(error::FILE_NOT_FOUND) as u64;
     GetBinaryTypeW(usize, usize) -> i32 = fail(193);
     QueryDosDeviceW(usize, usize, u32) -> u32 = fail(error::NOT_SUPPORTED) as u32;
     FindNextVolumeW(u64, usize, u32) -> i32 = fail(18);
     FindVolumeClose(u64) -> i32 = fail(error::INVALID_HANDLE);
     FindFirstChangeNotificationW(usize, i32, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
     WriteConsoleInputW(u64, usize, u32, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    ReadFileEx(u64, usize, u32, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    WriteFileEx(u64, usize, u32, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    SetWaitableTimer(u64, usize, i32, usize, usize, i32) -> i32 = fail(error::INVALID_HANDLE);
-    UnregisterWait(u64) -> i32 = fail(error::INVALID_HANDLE);
-    UnregisterWaitEx(u64, u64) -> i32 = fail(error::INVALID_HANDLE);
-    CreatePipe(usize, usize, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
-    PeekNamedPipe(u64, usize, u32, usize, usize, usize) -> i32 = fail(error::INVALID_FUNCTION);
-    ConnectNamedPipe(u64, usize) -> i32 = fail(error::INVALID_FUNCTION);
-    SetNamedPipeHandleState(u64, usize, usize, usize) -> i32 = fail(error::INVALID_FUNCTION);
-    CreateJobObjectW(usize, usize) -> u64 = fail(error::NOT_SUPPORTED) as u64;
-    AssignProcessToJobObject(u64, u64) -> i32 = fail(error::NOT_SUPPORTED);
-    QueryInformationJobObject(u64, u32, usize, u32, usize) -> i32 = fail(error::NOT_SUPPORTED);
-    SetInformationJobObject(u64, u32, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
     CreateHardLinkW(usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
     CreateSymbolicLinkW(usize, usize, u32) -> u8 = fail(error::NOT_SUPPORTED) as u8;
     ReadDirectoryChangesW(u64, usize, u32, i32, u32, usize, usize, usize) -> i32 = fail(error::NOT_SUPPORTED);
@@ -58,23 +33,10 @@ constant! {
     GlobalMemoryStatusEx(usize) -> i32 = fail(error::NOT_SUPPORTED);
     K32GetProcessMemoryInfo(u64, usize, u32) -> i32 = fail(error::NOT_SUPPORTED);
     FindFirstVolumeW(usize, u32) -> u64 = { fail(error::NOT_SUPPORTED); u64::MAX };
-    FindResourceW(usize, usize, usize) -> usize = fail(1812) as usize;
-    FindResourceExW(usize, usize, usize, u16) -> usize = fail(1812) as usize;
-    LoadResource(usize, usize) -> usize = fail(1812) as usize;
-    SizeofResource(usize, usize) -> u32 = fail(1812) as u32;
-    LockResource(usize) -> usize = 0;
-    OpenEventW(u32, i32, usize) -> u64 = fail(error::FILE_NOT_FOUND) as u64;
-    OpenMutexW(u32, i32, usize) -> u64 = fail(error::FILE_NOT_FOUND) as u64;
-    OpenSemaphoreW(u32, i32, usize) -> u64 = fail(error::FILE_NOT_FOUND) as u64;
-    CancelIo(u64) -> i32 = TRUE;
-    CancelIoEx(u64, usize) -> i32 = fail(NOT_FOUND);
-    CancelSynchronousIo(u64) -> i32 = fail(NOT_FOUND);
     CreateThreadpoolWork(usize, usize, usize) -> usize = fail(error::NOT_SUPPORTED) as usize;
-    RegisterWaitForSingleObject(usize, u64, usize, usize, u32, u32) -> i32 = fail(error::NOT_SUPPORTED);
 }
 // Respostas fixas, verdadeiras neste sistema.
 constant! {
-    GetProcessId(u64) -> u32 = GetCurrentProcessId();
     GetActiveProcessorCount(u16) -> u32 = 1;
     GetMaximumProcessorCount(u16) -> u32 = 1;
     GetActiveProcessorGroupCount() -> u16 = 1;
@@ -92,33 +54,8 @@ constant! {
     GetConsoleWindow() -> usize = 0;
     FlushInstructionCache(u64, usize, usize) -> i32 = TRUE;
     FlushProcessWriteBuffers() -> () = ();
-    SetFileCompletionNotificationModes(u64, u8) -> i32 = fail(error::NOT_SUPPORTED);
     NeedCurrentDirectoryForExePathW(usize) -> i32 = TRUE;
 }
-
-/// Lista de atributos que só serve a `CreateProcess`.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn InitializeProcThreadAttributeList(list: usize, _: u32, _: u32, size: *mut usize) -> i32 {
-    const SIZE: usize = 48;
-    // SAFETY: contrato da função.
-    let given = unsafe { size.replace(SIZE) };
-    if list == 0 || given < SIZE { fail(error::INSUFFICIENT_BUFFER) } else { TRUE }
-}
-/// Os atributos não são guardados: `CreateProcess`, que os usaria, sempre falha.
-#[unsafe(no_mangle)]
-pub extern "system" fn UpdateProcThreadAttribute(
-    _list: usize,
-    _flags: u32,
-    _attribute: usize,
-    _value: usize,
-    _size: usize,
-    _old: usize,
-    _done: usize,
-) -> i32 {
-    TRUE
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn DeleteProcThreadAttributeList(_list: usize) {}
 
 static MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[unsafe(no_mangle)]
@@ -211,20 +148,6 @@ pub unsafe extern "system" fn IsWow64Process2(_: u64, process: *mut u16, native:
             native.write(0x8664);
         }
     }
-    TRUE
-}
-/// Só existe o próprio processo.
-#[unsafe(no_mangle)]
-pub extern "system" fn OpenProcess(_access: u32, _inherit: i32, id: u32) -> u64 {
-    if id == GetCurrentProcessId() { CURRENT_PROCESS } else { fail(error::INVALID_PARAMETER) as u64 }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetExitCodeProcess(h: u64, out: *mut u32) -> i32 {
-    if h != CURRENT_PROCESS {
-        return fail(error::INVALID_HANDLE);
-    }
-    // SAFETY: contrato da função.
-    unsafe { out.write(ntabi::STILL_ACTIVE) };
     TRUE
 }
 #[unsafe(no_mangle)]
@@ -341,21 +264,6 @@ pub extern "system" fn LockFileEx(h: u64, _: u32, _: u32, _: u32, _: u32, _: usi
 #[unsafe(no_mangle)]
 pub extern "system" fn UnlockFileEx(h: u64, _: u32, _: u32, _: u32, _: usize) -> i32 {
     LockFile(h, 0, 0, 0, 0)
-}
-
-/// As operações terminam antes de voltar: o resultado já está em OVERLAPPED.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetOverlappedResult(_: u64, over: *const u64, bytes: *mut u32, _wait: i32) -> i32 {
-    // SAFETY: contrato da função.
-    unsafe {
-        bytes.write(over.add(1).read() as u32);
-        check(over.read() as u32)
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetOverlappedResultEx(h: u64, over: *const u64, bytes: *mut u32, _: u32, _: i32) -> i32 {
-    // SAFETY: idem.
-    unsafe { GetOverlappedResult(h, over, bytes, 1) }
 }
 
 /// CREATEFILE2_EXTENDED_PARAMETERS: tamanho, atributos e opções.
@@ -623,6 +531,22 @@ pub unsafe extern "system" fn PathCchCombineEx(
             return 0x8007_007a;
         }
         copy_out(&p, out, cap as u32);
+    }
+    0
+}
+/// Tira o último nome do caminho. Devolve 1 (S_FALSE) se só havia a raiz.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathCchRemoveFileSpec(p: *mut u16, _cap: usize) -> u32 {
+    // SAFETY: contrato da função; o texto só encolhe.
+    unsafe {
+        let text = wstr(p);
+        let mut end = p.cast_const();
+        let root = if PathCchSkipRoot(p, &mut end) == 0 { (end.addr() - p.addr()) / 2 } else { 0 };
+        let keep = text.iter().rposition(|&c| c == 92).unwrap_or(0).max(root);
+        if keep >= text.len() {
+            return 1;
+        }
+        p.add(keep).write(0);
     }
     0
 }

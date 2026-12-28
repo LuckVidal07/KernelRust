@@ -37,6 +37,13 @@ pub enum Object {
         count: u32,
         max: u32,
     },
+    Timer {
+        manual: bool,
+        set: bool,
+        /// Próximo sinal, em tempo ligado, e de quanto em quanto se repete (0 = uma vez).
+        due: Option<u64>,
+        period: u64,
+    },
     Thread {
         id: u32,
         teb: u64,
@@ -83,6 +90,8 @@ pub struct State {
     pub waiters: Vec<Waiter>,
     pub tables: BTreeMap<u32, Arc<Locked<Table>>>,
     pub pipes: BTreeMap<String, Named>,
+    /// Quantos canos sem nome já foram criados.
+    pub unnamed: u64,
 }
 
 pub type World = Locked<State>;
@@ -90,7 +99,7 @@ pub type World = Locked<State>;
 impl Object {
     fn ready(&self, me: u32) -> bool {
         match self {
-            Self::Event { set, .. } => *set,
+            Self::Event { set, .. } | Self::Timer { set, .. } => *set,
             Self::Mutex { owner, .. } => *owner == 0 || *owner == me,
             Self::Semaphore { count, .. } => *count > 0,
             Self::Thread { code, life, .. } => code.is_some() || life.code().is_some(),
@@ -103,7 +112,7 @@ impl Object {
     /// Consome o sinal. `true` se era um mutex cujo dono terminou sem soltá-lo.
     fn take(&mut self, me: u32) -> bool {
         match self {
-            Self::Event { manual, set } => *set = *manual,
+            Self::Event { manual, set } | Self::Timer { manual, set, .. } => *set = *manual,
             Self::Mutex { owner, count, abandoned } => {
                 *owner = me;
                 *count += 1;
@@ -121,6 +130,7 @@ impl Object {
             Self::Mutex { .. } => Some(kind::MUTEX),
             Self::Semaphore { .. } => Some(kind::SEMAPHORE),
             Self::Job { .. } => Some(kind::JOB),
+            Self::Timer { .. } => Some(kind::TIMER),
             _ => None,
         }
     }
@@ -128,7 +138,14 @@ impl Object {
 
 impl State {
     pub const fn new() -> Self {
-        Self { objects: BTreeMap::new(), last: 0, waiters: Vec::new(), tables: BTreeMap::new(), pipes: BTreeMap::new() }
+        Self {
+            objects: BTreeMap::new(),
+            last: 0,
+            waiters: Vec::new(),
+            tables: BTreeMap::new(),
+            pipes: BTreeMap::new(),
+            unnamed: 0,
+        }
     }
 
     /// Guarda um objeto, ainda sem handles.
@@ -230,6 +247,24 @@ impl State {
             abandoned |= self.objects.get_mut(id).is_some_and(|e| e.object.take(me));
         }
         Some(first as u32 + if abandoned { status::ABANDONED_WAIT_0 } else { status::WAIT_0 })
+    }
+
+    /// Sinaliza os relógios que chegaram à hora. Devolve a próxima hora de algum destes.
+    pub fn tick(&mut self, ids: &[u32], now: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        for id in ids {
+            let Some(Entry { object: Object::Timer { set, due, period, .. }, .. }) = self.objects.get_mut(id) else {
+                continue;
+            };
+            if let Some(d) = *due
+                && d <= now
+            {
+                *set = true;
+                *due = (*period > 0).then(|| now + *period - (now - d) % *period);
+            }
+            next = [next, *due].into_iter().flatten().min();
+        }
+        next
     }
 
     /// Alguma destas condições muda sem passar por aqui?

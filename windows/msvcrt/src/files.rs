@@ -172,8 +172,10 @@ impl Info {
         let mut b = [0u32; 13];
         // SAFETY: área local do tamanho da estrutura.
         unsafe {
-            if k32::GetFileType(h as u64) == 2 {
-                return Ok(Self { mode: 0o20666, size: 0, times: [0; 3] }); // dispositivo de caracteres
+            match k32::GetFileType(h as u64) {
+                2 => return Ok(Self { mode: 0o20666, size: 0, times: [0; 3] }), // dispositivo de caracteres
+                3 => return Ok(Self { mode: 0o10666, size: 0, times: [0; 3] }), // cano
+                _ => {}
             }
             if k32::GetFileInformationByHandle(h as u64, b.as_mut_ptr().cast()) == 0 {
                 return Err(result(0));

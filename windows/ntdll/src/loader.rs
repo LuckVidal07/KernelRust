@@ -130,6 +130,8 @@ fn system_name(file: &[u8]) -> Option<Name> {
         || own_cxx.iter().any(|n| same(n, file))
     {
         b"msvcrt.dll"
+    } else if starts(b"api-ms-win-security-") || starts(b"api-ms-win-core-com-") {
+        b"outras.dll"
     } else if starts(b"api-ms-win-") || starts(b"ext-ms-win-") || starts(b"kernelbase") {
         b"kernel32.dll"
     } else if OTHERS.iter().any(|o| same(o, file)) {
@@ -594,9 +596,12 @@ unsafe fn notify(i: usize, reason: u32) {
                 list = list.add(1);
             }
         }
-        // O item 0 é o próprio programa, que não tem `DllMain`.
+        // Só uma DLL tem `DllMain`. O item 0 é o próprio programa, e outro programa também
+        // pode ser carregado, por exemplo para ler seus recursos.
+        const IS_DLL: u16 = 0x2000;
         let entry = entry_point(m.base);
-        if i != 0 && entry != 0 {
+        let kind = at::<u16>(m.base, at::<u32>(m.base, 0x3c) as usize + 22);
+        if i != 0 && entry != 0 && kind & IS_DLL != 0 {
             let f: Entry = core::mem::transmute(m.base.add(entry));
             f(m.base.cast(), reason, null_mut());
         }

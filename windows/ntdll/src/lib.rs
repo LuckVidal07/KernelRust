@@ -15,7 +15,7 @@ use apoio::lock::Section;
 use apoio::seh::{Context, Record};
 use apoio::teb;
 use core::arch::naked_asm;
-use ntabi::{CURRENT_PROCESS, Call, STDERR, VERSION, status, teb as teb_at};
+use ntabi::{CURRENT_PROCESS, Call, NewProcess, VERSION, params, peb, status, teb as teb_at};
 
 apoio::no_cxx!();
 
@@ -73,6 +73,33 @@ calls! {
     NtReleaseSemaphore = ReleaseSemaphore(h: u64, count: i32, old: *mut i32);
     NtContinue = Continue(context: *mut Context, alertable: u8);
     NtRaiseException = RaiseException(record: *mut Record, context: *mut Context, first: u8);
+    NtCreateIoCompletion = CreatePort(out: *mut u64, access: u32, object: usize, threads: u32);
+    NtSetIoCompletion = PostPort(port: u64, key: usize, context: usize, status: u32, bytes: usize);
+    NtRemoveIoCompletionEx = RemovePort(port: u64, out: *mut [usize; 4], cap: u32, count: *mut u32,
+        deadline: *const i64, alertable: u8);
+    NtFsControlFile = PipeControl(file: u64, event: u64, routine: usize, context: usize, iosb: *mut [u64; 2],
+        code: u32, input: usize, input_len: u32, output: *mut u8, output_len: u32);
+    NtTerminateJobObject = TerminateJob(job: u64, code: u32);
+    FusaoCreateProcess = CreateProcess(out: *mut [u64; 3], new: *const NewProcess);
+    FusaoOpenProcess = OpenProcess(out: *mut u64, id: u32, inherit: u32);
+    FusaoQueryProcess = QueryProcess(process: u64, out: *mut [u32; 3]);
+    FusaoOpenNamed = OpenNamed(out: *mut u64, object: *const [usize; 6], kind: u32);
+    FusaoHandleFlags = HandleFlags(h: u64, mask: u32, values: u32, old: *mut u32);
+    FusaoCreatePipe = CreatePipe(read: *mut u64, write: *mut u64, inherit: u32);
+    FusaoCreateNamedPipe = CreateNamedPipe(out: *mut u64, object: *const [usize; 6], open_mode: u32,
+        pipe_mode: u32, max: u32);
+    FusaoWaitPipe = WaitPipe(object: *const [usize; 6], deadline: *const i64);
+    FusaoCancelIo = CancelIo(h: u64, iosb: usize, own: u32);
+    FusaoWaitIo = WaitIo(iosb: usize, deadline: *const i64);
+    FusaoCreateJob = CreateJob(out: *mut u64, object: *const [usize; 6]);
+    FusaoAssignJob = AssignJob(job: u64, process: u64, query: u32);
+    FusaoSetJob = SetJob(job: u64, class: u32, data: *const u8, len: u32);
+    FusaoQueryJob = QueryJob(job: u64, class: u32, out: *mut u8, len: u32, done: *mut u32);
+    FusaoQueueApc = QueueApc(thread: u64, routine: usize, context: usize);
+    FusaoNextApc = NextApc(out: *mut [usize; 3]);
+    FusaoConsoleMode = ConsoleMode(mode: u32);
+    FusaoCreateTimer = CreateTimer(out: *mut u64, kind: u32, object: *const [usize; 6]);
+    FusaoSetTimer = SetTimer(timer: u64, due: *const i64, period: u32, old: *mut u32);
     FusaoSetDispatcher = SetDispatcher(function: usize);
     FusaoMapImage = MapImage(name: *const u8, len: usize, base: *mut usize);
     FusaoRandom = Random(buffer: *mut u8, len: usize);
@@ -85,11 +112,16 @@ fn peb() -> *mut u8 {
 
 /// Mensagem do sistema para o usuário, pela saída de erro.
 fn message(parts: &[&[u8]]) {
+    // SAFETY: o kernel preencheu PEB e parâmetros antes de o processo começar.
+    let output = unsafe {
+        let parameters = peb().add(peb::PARAMETERS).cast::<*const u8>().read();
+        parameters.add(params::STDERR).cast::<u64>().read()
+    };
     for p in parts {
         let mut iosb = [0; 2];
         let nul = core::ptr::null();
         // SAFETY: ponteiros válidos durante a chamada.
-        unsafe { NtWriteFile(STDERR, 0, 0, 0, &mut iosb, p.as_ptr(), p.len() as u32, nul, nul.cast()) };
+        unsafe { NtWriteFile(output, 0, 0, 0, &mut iosb, p.as_ptr(), p.len() as u32, nul, nul.cast()) };
     }
 }
 
@@ -140,6 +172,19 @@ pub extern "system" fn RtlNtStatusToDosError(s: u32) -> u32 {
         status::FILE_TOO_LARGE => 223,
         status::IO_DEVICE_ERROR => 1117,
         status::DISK_CORRUPT_ERROR => 1393,
+        status::PIPE_BROKEN => 109,
+        status::IO_TIMEOUT => 121,
+        status::INVALID_PIPE_STATE => 230,
+        status::INSTANCE_NOT_AVAILABLE | status::PIPE_NOT_AVAILABLE | status::PIPE_BUSY => 231,
+        status::PIPE_CLOSING | status::PIPE_EMPTY => 232,
+        status::PIPE_DISCONNECTED => 233,
+        status::PIPE_CONNECTED => 535,
+        status::PIPE_LISTENING => 536,
+        status::ABANDONED => 735,
+        status::CANCELLED => 995,
+        status::PENDING => 997,
+        status::OBJECT_NAME_EXISTS => 183,
+        status::PROCESS_IS_TERMINATING => 5,
         _ => 317,
     }
 }
@@ -191,15 +236,20 @@ pub unsafe extern "system" fn NtQueryInformationProcess(
     if class != 0 {
         return status::INVALID_INFO_CLASS;
     }
-    if process != u64::MAX {
-        return status::INVALID_HANDLE;
-    }
     if len != 48 {
         return status::INFO_LENGTH_MISMATCH;
     }
+    let mut about = [0; 3];
     // SAFETY: contrato da função: 48 bytes.
     unsafe {
-        let info = [0x103, teb(teb_at::PEB) as u64, 1, 8, teb(teb_at::PROCESS_ID) as u64, 0];
+        match FusaoQueryProcess(process, &mut about) {
+            0 => {}
+            s => return s,
+        }
+        let [exit, id, parent] = about.map(u64::from);
+        // O PEB de outro processo não pode ser lido daqui.
+        let peb = if id == teb(teb_at::PROCESS_ID) as u64 { teb(teb_at::PEB) as u64 } else { 0 };
+        let info = [exit, peb, 1, 8, id, parent];
         out.cast::<[u64; 6]>().write_unaligned(info);
         if !done.is_null() {
             done.write(len);
@@ -226,4 +276,43 @@ pub extern "system" fn NtDeviceIoControlFile(
     _output_len: u32,
 ) -> u32 {
     status::INVALID_DEVICE_REQUEST
+}
+
+/// Cano com nome, ou sem nome quando o objeto é relativo à pasta dos canos.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn NtCreateNamedPipeFile(
+    out: *mut u64,
+    _access: u32,
+    object: *const [usize; 6],
+    iosb: *mut [u64; 2],
+    share: u32,
+    disposition: u32,
+    options: u32,
+    messages: u32,
+    read_messages: u32,
+    no_wait: u32,
+    max: u32,
+    _in_quota: u32,
+    _out_quota: u32,
+    _timeout: *const i64,
+) -> u32 {
+    const CREATE: u32 = 2;
+    const SYNCHRONOUS: u32 = 0x30;
+    // Quem pode escrever do outro lado é o cliente: isso é a entrada do servidor.
+    let mut mode = share >> 1 & 1 | (share & 1) << 1;
+    if disposition == CREATE {
+        mode |= 0x8_0000; // FILE_FLAG_FIRST_PIPE_INSTANCE
+    }
+    if options & SYNCHRONOUS == 0 {
+        mode |= 0x4000_0000; // FILE_FLAG_OVERLAPPED
+    }
+    let kind = (messages & 1) << 2 | (read_messages & 1) << 1 | no_wait & 1;
+    // SAFETY: contrato da função; o kernel confere os endereços.
+    unsafe {
+        let s = FusaoCreateNamedPipe(out, object, mode, kind, max.min(255));
+        if s == 0 {
+            iosb.write([0, CREATE.into()]);
+        }
+        s
+    }
 }

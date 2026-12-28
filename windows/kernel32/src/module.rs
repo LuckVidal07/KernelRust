@@ -2,7 +2,7 @@ use crate::*;
 use alloc::vec::Vec;
 use apoio::{cstr, wstr};
 
-fn program_base() -> usize {
+pub fn program_base() -> usize {
     // SAFETY: campo do PEB preenchido pelo kernel.
     unsafe { ((teb(teb_at::PEB) + peb::IMAGE_BASE) as *const usize).read() }
 }
@@ -85,20 +85,28 @@ pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> usize {
     // SAFETY: idem.
     load(unsafe { wstr(name) })
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn LoadLibraryExA(name: *const u8, _: u64, _flags: u32) -> usize {
-    // SAFETY: idem.
-    unsafe { LoadLibraryA(name) }
+/// Qualquer um destes pede só os dados do arquivo.
+const ONLY_DATA: u32 = 0x02 | 0x20 | 0x40;
+
+fn load_with(name: &[u16], flags: u32) -> usize {
+    if flags & ONLY_DATA != 0 { resource::open(name) } else { load(name) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _: u64, _flags: u32) -> usize {
+pub unsafe extern "system" fn LoadLibraryExA(name: *const u8, _: u64, flags: u32) -> usize {
     // SAFETY: idem.
-    unsafe { LoadLibraryW(name) }
+    let wide = unsafe { file::widen(name) };
+    load_with(&wide[..wide.len() - 1], flags)
 }
-/// As DLLs ficam carregadas até o fim do processo.
 #[unsafe(no_mangle)]
-pub extern "system" fn FreeLibrary(_base: usize) -> i32 {
-    TRUE
+pub unsafe extern "system" fn LoadLibraryExW(name: *const u16, _: u64, flags: u32) -> usize {
+    // SAFETY: idem.
+    load_with(unsafe { wstr(name) }, flags)
+}
+/// As DLLs ficam carregadas até o fim do processo. Um arquivo aberto só como dados é
+/// mesmo fechado.
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeLibrary(base: usize) -> i32 {
+    if base & 1 != 0 { mapping::UnmapViewOfFile(base & !3) } else { TRUE }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetProcAddress(base: usize, name: *const u8) -> usize {
