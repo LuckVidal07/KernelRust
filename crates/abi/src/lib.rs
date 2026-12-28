@@ -14,6 +14,7 @@ pub mod testing;
 mod video;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use fs;
@@ -188,6 +189,8 @@ pub trait Services: Host + Common {
     fn console_mode(&mut self) -> &'static io::Locked<ConsoleMode>;
     /// (linhas, colunas)
     fn console_size(&self) -> (u16, u16);
+    /// Memória do computador e quanto está livre, em bytes. Uma sandbox não a esconde.
+    fn ram(&self) -> (u64, u64);
     /// Tempo desde o início do kernel.
     fn uptime_ns(&self) -> u64;
     /// Segundos desde 1970 no início do kernel.
@@ -307,11 +310,11 @@ pub struct Program {
     pub process: Box<dyn Process>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     Unsupported,
-    /// Precisa de bibliotecas compartilhadas.
-    Dynamic,
+    /// Falta o carregador de bibliotecas que o programa pede.
+    MissingLoader(String),
     Malformed,
     /// Programa com janelas.
     Graphical,
@@ -332,10 +335,16 @@ pub trait Subsystem: Sync {
     fn name(&self) -> &'static str;
     /// Já consegue executar programas?
     fn ready(&self) -> bool;
+    /// Caminho de outro executável que precisa ser carregado junto com `image`.
+    fn interpreter(&self, _image: &[u8]) -> Result<Option<String>, LoadError> {
+        Ok(None)
+    }
     /// Prepara `memory`, um espaço vazio, para executar `image` como pedido.
+    /// `interpreter` é o conteúdo do arquivo pedido pela função de mesmo nome.
     fn load(
         &self,
         image: &[u8],
+        interpreter: Option<&[u8]>,
         launch: &mut Launch,
         memory: &mut dyn Memory,
         host: &mut dyn Host,

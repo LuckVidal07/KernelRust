@@ -66,6 +66,7 @@ const TESTS: &[Test] = &[
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
+    ("esperas e travas em programa Linux", || run_program("eventos") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
     ("programa Windows inicia outros, também de Linux", || run_program("processos.exe") == Some(0)),
@@ -75,15 +76,23 @@ const TESTS: &[Test] = &[
     ("processos encerrados devolvem toda a memória", process_leaks),
 ];
 
-/// Roda os testes. Sem disco, os que precisam dele são pulados, e com `complete` isso
-/// conta como falha.
+/// Só com as bibliotecas do Linux no disco.
+const LIBRARY_TESTS: &[Test] = &[
+    ("programa Linux com as bibliotecas do disco", || run_program("dinamico") == Some(0)),
+    ("programas dinâmicos devolvem toda a memória", library_leaks),
+];
+
+/// Roda os testes. Sem disco ou sem bibliotecas, os que precisam deles são pulados, e com
+/// `complete` isso conta como falha.
 pub fn run(complete: bool) -> bool {
     crate::sandbox::QUIET.store(true, Ordering::Relaxed);
     let disk = Shared.space().is_ok();
     let disk_tests = if disk { DISK_TESTS } else { &[] };
+    let libraries = Shared.stat("/lib64/ld-linux-x86-64.so.2").is_ok();
+    let library_tests = if libraries { LIBRARY_TESTS } else { &[] };
     let screen_tests = if gpu::present() { SCREEN_TESTS } else { &[] };
     let vulkan_tests = if gpu::has_vulkan() { VULKAN_TESTS } else { &[] };
-    let tests = || TESTS.iter().chain(disk_tests).chain(screen_tests).chain(vulkan_tests);
+    let tests = || TESTS.iter().chain(disk_tests).chain(library_tests).chain(screen_tests).chain(vulkan_tests);
     let mut passed = 0;
     for (name, test) in tests() {
         let ok = test();
@@ -99,7 +108,10 @@ pub fn run(complete: bool) -> bool {
     if !disk {
         println!("Sem disco de dados: {} testes de arquivos foram pulados", DISK_TESTS.len());
     }
-    passed == total && (disk || !complete)
+    if disk && !libraries {
+        println!("Sem as bibliotecas do Linux: programas dinâmicos não vão abrir");
+    }
+    passed == total && (libraries || !complete)
 }
 
 fn exceptions() -> bool {
@@ -322,6 +334,7 @@ fn process_leaks() -> bool {
             run_program("excecoes.exe cxx");
             run_program("biblioteca.exe");
             run_program("processos");
+            run_program("eventos");
             run_program("processos.exe");
         }
         true
@@ -358,6 +371,11 @@ fn keeps_memory(work: impl Fn() -> bool) -> bool {
         (clean, needed) = (0, 2);
     }
     false
+}
+
+fn library_leaks() -> bool {
+    run_program("dinamico");
+    keeps_memory(|| (0..3).all(|_| run_program("dinamico") == Some(0)))
 }
 
 fn triangle() -> bool {

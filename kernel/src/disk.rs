@@ -76,8 +76,18 @@ fn with<R>(f: impl FnOnce(&mut Volume<Slice<Disk>>) -> Res<R>) -> Res<R> {
     f(v)
 }
 
+/// No Linux, `/bin` é um atalho para `/usr/bin`. Aqui ela tem os programas do disco de
+/// boot, e o que não estiver neles nem no volume é procurado lá.
+fn merged(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix("/bin/") else { return Cow::Borrowed(path) };
+    let full = String::from("/usr/bin/") + rest;
+    let elsewhere = boot(path).is_none() && with(|v| v.stat(path)).is_err_and(missing);
+    if elsewhere && with(|v| v.stat(&full)).is_ok() { Cow::Owned(full) } else { Cow::Borrowed(path) }
+}
+
 impl Files for Shared {
     fn open(&mut self, path: &str, options: OpenOptions) -> Res<FileId> {
+        let path = &*merged(path);
         if let Some((i, _)) = boot(path)
             && with(|v| v.stat(path)).is_err_and(missing)
         {
@@ -120,6 +130,7 @@ impl Files for Shared {
         with(|v| v.info(id))
     }
     fn stat(&mut self, path: &str) -> Res<Info> {
+        let path = &*merged(path);
         with(|v| v.stat(path)).or_else(|e| {
             if !missing(e) {
                 return Err(e);

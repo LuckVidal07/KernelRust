@@ -28,7 +28,7 @@ pub const PRIVATE: &str = "/sandbox";
 pub const SYSTEM: &str = "/sistema";
 pub const RULES: &str = "/sistema/permissoes.txt";
 /// Pastas do sistema, que todos leem e ninguém altera.
-pub const SHARED: [&str; 2] = ["/bin", "/windows"];
+pub const SHARED: [&str; 5] = ["/bin", "/windows", "/lib", "/lib64", "/usr"];
 /// Pastas de uso geral: o programa que estiver em uma delas não a recebe.
 const LOOSE: [&str; 3] = ["/documentos", "/tmp", "/users/usuario"];
 /// Pastas que cada programa tem só para si, com o nome delas em `PRIVATE`.

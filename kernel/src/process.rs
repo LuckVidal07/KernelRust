@@ -15,15 +15,15 @@ use crate::{console, disk, log, mm, tty};
 use ::sandbox::Rules;
 use abi::io::{Kind, Locked, Open};
 use abi::{
-    Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, Memory, Outcome, Personality,
-    Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
+    Attempt, Common, ConsoleMode, Context, Fault, Fork, Host, Launch, LaunchError, Life, LoadError, Memory, Outcome,
+    Personality, Process, Services, Shared as SharedVideo, Start, Subsystem, Video, VideoError,
 };
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base::bootinfo::{BootInfo, Program};
-use base::layout::USER_TOP;
+use base::layout::{PAGE, USER_TOP};
 use core::sync::atomic::{AtomicU64, Ordering};
 use fs::Files;
 
@@ -476,7 +476,7 @@ pub fn fault(f: &mut trap::Frame, addr: u64) {
 }
 
 /// Maior programa aceito do disco de dados.
-const MAX_IMAGE: u64 = 64 << 20;
+const MAX_IMAGE: u64 = 256 << 20;
 
 /// Caminho digitado, em qualquer dos dois estilos, no formato interno.
 pub fn resolve(cwd: &str, typed: &str) -> String {
@@ -508,22 +508,22 @@ pub fn words(line: &str) -> Vec<String> {
 }
 
 /// Caminho de um programa pelo nome digitado: no disco de boot e depois, a partir de `cwd`,
-/// no disco de dados. `.exe` pode ser omitido.
+/// no disco de dados. `.exe` pode ser omitido. Por último, em `/usr/bin`.
 pub fn locate(name: &str, cwd: &str) -> String {
-    let find = |name: &str| programs().find(|p| p.0.eq_ignore_ascii_case(name));
+    let boot = |name: &str| {
+        let p = programs().find(|p| p.0.eq_ignore_ascii_case(name))?;
+        Some(disk::boot_path(p.0, p.1))
+    };
+    let on_disk = |path: String| Files::stat(&mut disk::Shared, &path).is_ok().then_some(path);
     let path = resolve(cwd, name);
-    let mut found = find(name).ok_or(path);
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    if let Err(path) = &mut found
-        && !last.contains('.')
-        && Files::stat(&mut disk::Shared, path).is_err()
-    {
-        path.push_str(".exe");
-        if let Some(p) = find(&(String::from(name) + ".exe")) {
-            found = Ok(p);
-        }
-    }
-    found.map_or_else(|path| path, |(name, image)| disk::boot_path(name, image))
+    let exe = (!last.contains('.')).then_some(".exe");
+    let simple = !name.contains(['/', '\\']);
+    None.or_else(|| boot(name))
+        .or_else(|| on_disk(path.clone()))
+        .or_else(|| exe.and_then(|e| boot(&(String::from(name) + e)).or_else(|| on_disk(path.clone() + e))))
+        .or_else(|| simple.then(|| on_disk(resolve("/usr/bin", name))).flatten())
+        .unwrap_or(path)
 }
 
 /// Executa uma linha como `ola um dois`, a pedido do console.
@@ -583,8 +583,16 @@ impl Prepared {
         }
         let (personality, _) = abi::identify(&image).ok_or(LaunchError::Format)?;
         let subsystem = SUBSYSTEMS.iter().find(|s| s.personality() == personality).ok_or(LaunchError::Format)?;
+        let interpreter = match subsystem.interpreter(&image).map_err(LaunchError::Load)? {
+            Some(path) => match disk::image(&mut files, &resolve("/", &path), MAX_IMAGE) {
+                Err(LaunchError::NotFound) => return Err(LaunchError::Load(LoadError::MissingLoader(path))),
+                r => Some(r?),
+            },
+            None => None,
+        };
         let mut space = AddressSpace::new().ok_or(LaunchError::NoMemory)?;
-        let program = subsystem.load(&image, launch, &mut space, &mut Boot).map_err(LaunchError::Load)?;
+        let program =
+            subsystem.load(&image, interpreter.as_deref(), launch, &mut space, &mut Boot).map_err(LaunchError::Load)?;
         assert!(program.entry < USER_TOP && program.stack < USER_TOP && program.gs_base < USER_TOP);
         let name = String::from(launch.program.rsplit('/').next().unwrap_or_default());
         Ok(Self { name, personality, space, program })
@@ -1077,6 +1085,10 @@ impl Services for Sys<'_> {
     }
     fn console_size(&self) -> (u16, u16) {
         console::size()
+    }
+    fn ram(&self) -> (u64, u64) {
+        let s = mm::stats();
+        (s.usable_frames as u64 * PAGE, s.free_frames as u64 * PAGE)
     }
     fn uptime_ns(&self) -> u64 {
         timer::uptime_ns()

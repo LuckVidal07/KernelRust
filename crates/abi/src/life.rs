@@ -96,7 +96,7 @@ pub struct Launch {
     pub suspended: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchError {
     NotFound,
     /// Não é um programa conhecido.
