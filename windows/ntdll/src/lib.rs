@@ -93,6 +93,7 @@ calls! {
         pipe_mode: u32, max: u32);
     FusaoWaitPipe = WaitPipe(object: *const [usize; 6], deadline: *const i64);
     FusaoCancelIo = CancelIo(h: u64, iosb: usize, own: u32);
+    FusaoBarrier = Barrier();
     FusaoAffinity = Affinity(thread: u64, mask: u64, out: *mut [u64; 3]);
     FusaoWaitIo = WaitIo(iosb: usize, deadline: *const i64);
     FusaoCreateJob = CreateJob(out: *mut u64, object: *const [usize; 6]);

@@ -169,6 +169,7 @@ mod nt {
         pub fn FusaoCreateNamedPipe(out: *mut u64, object: *const [usize; 6], open: u32, pipe: u32, max: u32) -> u32;
         pub fn FusaoWaitPipe(object: *const [usize; 6], deadline: *const i64) -> u32;
         pub fn FusaoCancelIo(h: u64, iosb: usize, own: u32) -> u32;
+        pub fn FusaoBarrier() -> u32;
         pub fn FusaoAffinity(thread: u64, mask: u64, out: *mut [u64; 3]) -> u32;
         pub fn FusaoWaitIo(iosb: usize, deadline: *const i64) -> u32;
         pub fn FusaoCreateJob(out: *mut u64, object: *const [usize; 6]) -> u32;

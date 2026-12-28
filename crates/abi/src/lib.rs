@@ -214,6 +214,9 @@ pub trait Services: Host + Common {
     /// Escolhe os núcleos em que uma thread deste processo pode rodar; os que não existem
     /// são ignorados. `false` se não restar nenhum ou se ela não existir.
     fn set_affinity(&mut self, thread: u32, mask: u64) -> bool;
+    /// Ao voltar, tudo o que este processo gravou antes já é visto pelas threads dele que
+    /// rodam em outros núcleos, e o que elas gravaram, por esta.
+    fn barrier(&mut self);
     /// Cria uma thread neste processo. Ela só começa depois desta chamada.
     fn spawn(&mut self, start: Start) -> Option<u32>;
     /// Base do segmento FS, usada para dados locais de thread.

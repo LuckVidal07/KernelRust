@@ -31,6 +31,7 @@ pub struct Fake {
     pub notified: u32,
     pub network: crate::net::Offline,
     pub affinity: u64,
+    pub barriers: u32,
 }
 
 impl Default for Fake {
@@ -57,6 +58,7 @@ impl Default for Fake {
             notified: 0,
             network: crate::net::Offline,
             affinity: 0xf,
+            barriers: 0,
         }
     }
 }
@@ -238,6 +240,9 @@ impl Services for Fake {
             self.affinity = mask & 0xf;
         }
         ok
+    }
+    fn barrier(&mut self) {
+        self.barriers += 1;
     }
     /// A primeira thread criada é a 100.
     fn spawn(&mut self, start: Start) -> Option<u32> {

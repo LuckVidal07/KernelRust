@@ -1236,6 +1236,11 @@ impl Services for Sys<'_> {
         let pid = self.pid();
         SCHEDULER.lock().threads(pid).find(|t| t.tid == thread).map(|t| t.cores & existing())
     }
+    fn barrier(&mut self) {
+        // A interrupção que limpa as traduções de endereços serve de barreira. Quem não está
+        // rodando passa por uma ao entrar no kernel e ao sair.
+        cores::flush_others(self.space.root());
+    }
     fn set_affinity(&mut self, thread: u32, mask: u64) -> bool {
         let pid = self.pid();
         let mut s = SCHEDULER.lock();

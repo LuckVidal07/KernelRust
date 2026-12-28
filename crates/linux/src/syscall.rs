@@ -461,6 +461,17 @@ impl LinuxProcess {
                 optional(sys.memory(), a, &core.to_le_bytes())?;
                 optional(sys.memory(), b, &[0; 4])
             }
+            // membarrier: consulta, e a versão que vale só para este processo, com o registro
+            // que a antecede.
+            324 => match (a, b) {
+                (0, 0) => Ok(0x18),
+                (0x10, 0) => Ok(0),
+                (8, 0) => {
+                    sys.barrier();
+                    Ok(0)
+                }
+                _ => Err(Inval),
+            },
             137 => {
                 self.files.exists(CWD, a, sys)?;
                 self.files.statfs(b, sys)
@@ -521,7 +532,7 @@ impl LinuxProcess {
             // splice, tee e vmsplice: quem chama volta a ler e escrever.
             275 | 276 | 278 => Err(Inval),
             // Conhecidas e propositalmente ausentes: capacidades, NUMA, memfd_create, io_uring,
-            // landlock, timer_create, inotify, signalfd, mremap, sendfile, membarrier,
+            // landlock, timer_create, inotify, signalfd, mremap, sendfile,
             // copy_file_range, statx, rseq e clone3. Os programas têm alternativa.
             125
             | 126
@@ -536,7 +547,6 @@ impl LinuxProcess {
             | 289
             | 25
             | 40
-            | 324
             | 326
             | 332
             | 334

@@ -50,6 +50,9 @@ unsafe fn take(user: *const u8, to: *mut u8, n: usize) {
             4 if user.cast::<u32>().is_aligned() => {
                 to.cast::<u32>().write_unaligned(user.cast::<u32>().read_volatile());
             }
+            2 if user.cast::<u16>().is_aligned() => {
+                to.cast::<u16>().write_unaligned(user.cast::<u16>().read_volatile());
+            }
             8 if user.cast::<u64>().is_aligned() => {
                 to.cast::<u64>().write_unaligned(user.cast::<u64>().read_volatile());
             }
@@ -68,6 +71,9 @@ unsafe fn put(from: *const u8, user: *mut u8, n: usize) {
         match n {
             4 if user.cast::<u32>().is_aligned() => {
                 user.cast::<u32>().write_volatile(from.cast::<u32>().read_unaligned());
+            }
+            2 if user.cast::<u16>().is_aligned() => {
+                user.cast::<u16>().write_volatile(from.cast::<u16>().read_unaligned());
             }
             8 if user.cast::<u64>().is_aligned() => {
                 user.cast::<u64>().write_volatile(from.cast::<u64>().read_unaligned());

@@ -50,7 +50,6 @@ constant! {
     RtlCaptureStackBackTrace(u32, u32, usize, usize) -> u16 = 0;
     GetConsoleWindow() -> usize = 0;
     FlushInstructionCache(u64, usize, usize) -> i32 = TRUE;
-    FlushProcessWriteBuffers() -> () = ();
     NeedCurrentDirectoryForExePathW(usize) -> i32 = TRUE;
 }
 

@@ -404,6 +404,11 @@ pub extern "system" fn SetThreadAffinityMask(h: u64, mask: usize) -> usize {
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
     affinity(CURRENT_THREAD, 0).map_or(0, |a| a[2] as u32)
 }
+#[unsafe(no_mangle)]
+pub extern "system" fn FlushProcessWriteBuffers() {
+    // SAFETY: sem parâmetros; não falha.
+    unsafe { nt::FusaoBarrier() };
+}
 /// O processo atual? Dos outros não dá para saber nem mudar.
 fn own(process: u64) -> bool {
     crate::process::GetProcessId(process) == crate::GetCurrentProcessId()
