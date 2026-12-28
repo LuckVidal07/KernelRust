@@ -74,6 +74,7 @@ const TESTS: &[Test] = &[
     ("programa em laço infinito não trava os outros", preemption),
     ("registradores SSE não se misturam entre programas", fpu),
     ("threads em programa Linux", || run_program("threads") == Some(0)),
+    ("núcleos trabalham juntos e não veem memória devolvida", || run_program("nucleos") == Some(0)),
     ("esperas e travas em programa Linux", || run_program("eventos") == Some(0)),
     ("threads em programa Windows", || run_program("threads.exe") == Some(0)),
     ("programa Linux inicia outros, também de Windows", || run_program("processos") == Some(0)),
@@ -259,7 +260,7 @@ fn executables() -> bool {
         && identify(b"texto").is_none()
 }
 
-/// Roda um programa com limite de 20 segundos e só com as permissões padrão.
+/// Roda um programa com limite de um minuto e só com as permissões padrão.
 fn run_program(line: &str) -> Option<i32> {
     run_with(line, &Rules::default())
 }
@@ -291,7 +292,7 @@ fn spawn_video(line: &str) -> Option<Arc<Life>> {
 }
 
 fn finish(life: &Life) -> Option<i32> {
-    let code = process::wait_until(life, timer::ticks() + 20 * timer::HZ);
+    let code = process::wait_until(life, timer::ticks() + 60 * timer::HZ);
     if code.is_none() {
         process::kill(life);
         process::wait(life);
@@ -358,15 +359,8 @@ fn exception_program() -> bool {
 }
 
 /// Espera, por até 10 segundos, algo que o programa deve fazer.
-fn until(mut done: impl FnMut() -> bool) -> bool {
-    let limit = timer::ticks() + 10 * timer::HZ;
-    while !done() {
-        if timer::ticks() >= limit {
-            return false;
-        }
-        process::idle();
-    }
-    true
+fn until(done: impl FnMut() -> bool) -> bool {
+    process::pause(10 * timer::HZ, done)
 }
 
 fn press(keys: &[(u16, bool)]) {

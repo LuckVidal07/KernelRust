@@ -40,7 +40,7 @@ const DLLS: [(&str, &str); 7] = [
     ("vulkan", "vulkan-1"),
     ("janelas", "janelas"),
 ];
-const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+const TEST_TIMEOUT: Duration = Duration::from_secs(180);
 /// `isa-debug-exit` devolve (valor << 1) | 1; o kernel escreve 0x10 em sucesso.
 const EXIT_OK: i32 = 0x10 << 1 | 1;
 
@@ -61,8 +61,8 @@ const VULKAN: &[&str] = &[
     "memory-backend=ram",
 ];
 
-/// Nome, processador, MiB de memória, onde está o disco, opções do QEMU e do kernel.
-type Config = (&'static str, &'static str, &'static str, Bus, &'static [&'static str], &'static str);
+/// Nome, processador, MiB de memória, núcleos, onde está o disco, opções do QEMU e do kernel.
+type Config = (&'static str, &'static str, &'static str, &'static str, Bus, &'static [&'static str], &'static str);
 
 fn main() -> Res<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -73,20 +73,21 @@ fn main() -> Res<()> {
         ["rodar"] => run(SCREEN),
         ["rodar", "vulkan"] => run(VULKAN),
         ["testar"] => test(&[
-            ("basica", "qemu64", "128", Bus::Sata, &["-display", "none"], ""),
-            ("completa", "max", "512", Bus::Sata, &["-display", "none"], ""),
-            ("6gib", "max", "6144", Bus::Nvme, &["-display", "none"], ""),
+            ("basica", "qemu64", "128", "1", Bus::Sata, &["-display", "none"], ""),
+            ("completa", "max", "512", "4", Bus::Sata, &["-display", "none"], ""),
+            ("6gib", "max", "6144", "2", Bus::Nvme, &["-display", "none"], ""),
             (
                 "placa",
                 "max",
                 "512",
+                "4",
                 Bus::Sata,
                 &["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"],
                 "exigir-placa",
             ),
-            ("pendrive", "max", "512", Bus::Usb, &["-display", "none"], ""),
+            ("pendrive", "max", "512", "16", Bus::Usb, &["-display", "none"], ""),
         ]),
-        ["testar", "vulkan"] => test(&[("vulkan", "max", "512", Bus::Sata, VULKAN, "exigir-placa exigir-vulkan")]),
+        ["testar", "vulkan"] => test(&[("vulkan", "max", "512", "4", Bus::Sata, VULKAN, "exigir-placa exigir-vulkan")]),
         _ => Err("uso: cargo xtask <imagem|rodar [vulkan]|testar [vulkan]>".into()),
     }
 }
@@ -465,10 +466,8 @@ fn firmware_variables() -> Res<PathBuf> {
 }
 
 /// Um PC atual que inicia por pendrive: nada de 8254, 8259, HPET nem PS/2, e o pendrive e o
-/// teclado atrás de um hub, com 16 núcleos e placa de rede.
-const MODERN: [&str; 16] = [
-    "-smp",
-    "16",
+/// teclado atrás de um hub, com placa de rede.
+const MODERN: [&str; 14] = [
     "-machine",
     "i8042=off,pit=off,pic=off,hpet=off",
     "-device",
@@ -538,7 +537,7 @@ fn qemu(disk: &Path, variables: Option<&Path>, bus: Bus) -> Res<Command> {
 fn run(video: &[&str]) -> Res<()> {
     image()?;
     qemu(Path::new("dist/fusao.img"), None, Bus::Sata)?
-        .args(["-cpu", "max", "-m", "512", "-serial", "stdio"])
+        .args(["-cpu", "max", "-m", "512", "-smp", "4", "-serial", "stdio"])
         .args(video)
         .args(NETWORK)
         .status()?;
@@ -550,7 +549,7 @@ fn run(video: &[&str]) -> Res<()> {
 fn test(configs: &[Config]) -> Res<()> {
     let programs = build()?;
     let mut running = vec![];
-    for (name, cpu, mem, bus, video, options) in configs {
+    for (name, cpu, mem, cores, bus, video, options) in configs {
         let disk = PathBuf::from(format!("target/teste-{name}.img"));
         let log = PathBuf::from(format!("target/teste-{name}.log"));
         write_disk(&disk, &programs, &format!("selftest-exit {options}"))?;
@@ -584,7 +583,7 @@ fn test(configs: &[Config]) -> Res<()> {
             machine.arg("-drive").arg(format!("format=raw,index=0,media=disk,file={}", foreign[0].display()));
         }
         let child = machine
-            .args(["-cpu", cpu, "-m", mem, "-no-reboot"])
+            .args(["-cpu", cpu, "-m", mem, "-smp", cores, "-no-reboot"])
             .args(*video)
             .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .arg("-serial")

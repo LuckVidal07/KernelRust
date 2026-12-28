@@ -71,7 +71,8 @@ fn write16(r: Register, v: u16) {
     }
 }
 
-/// Desliga a máquina. Volta se ela não souber fazer isso.
+/// Desliga a máquina. Volta se ela não souber fazer isso, e então o que rodava nos outros
+/// núcleos não continua.
 pub fn off() {
     const ACPI_ON: u16 = 1;
     const SLEEP: u16 = 1 << 13;
@@ -85,6 +86,7 @@ pub fn off() {
         unsafe { outb(port, v) };
         wait(3 * timer::HZ, || read16(first) & ACPI_ON != 0);
     }
+    super::cores::stop_others();
     cpu::disable_interrupts();
     for (r, kind) in control.into_iter().zip(p.off) {
         if let Some(r) = r {
@@ -96,6 +98,7 @@ pub fn off() {
 }
 
 pub fn restart() -> ! {
+    super::cores::stop_others();
     if let Some((r, v)) = acpi().reset
         && let Some(r) = reach(r, 1)
     {

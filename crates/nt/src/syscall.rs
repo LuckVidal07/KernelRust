@@ -259,6 +259,11 @@ impl NtProcess {
             Call::CreatePipe => self.create_pipe(a, sys),
             Call::CreateNamedPipe => self.create_named_pipe(a, sys),
             Call::CancelIo => self.cancel_io(a, sys),
+            Call::Affinity => self.affinity(a, sys),
+            Call::Barrier => {
+                sys.barrier();
+                Ok(())
+            }
             Call::CreatePort => self.publish(r.r10, 0, Object::Port(VecDeque::new()), sys),
             Call::PostPort => self.post(a, sys),
             Call::OpenSocket => self.open_socket(a, sys),

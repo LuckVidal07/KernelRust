@@ -419,22 +419,55 @@ pub extern "system" fn SetThreadDescription(_h: u64, _name: *const u16) -> i32 {
 pub extern "system" fn DisableThreadLibraryCalls(_module: usize) -> i32 {
     TRUE
 }
+/// [máscara anterior, de todos os núcleos, núcleo atual] de uma thread ou, com zero, das
+/// deste processo.
+fn affinity(thread: u64, mask: usize) -> Option<[u64; 3]> {
+    let mut out = [0; 3];
+    // SAFETY: saída válida.
+    (check(unsafe { nt::FusaoAffinity(thread, mask as u64, &mut out) }) != 0).then_some(out)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn SetThreadAffinityMask(h: u64, mask: usize) -> usize {
+    if mask == 0 {
+        return fail(error::INVALID_PARAMETER) as usize;
+    }
+    affinity(h, mask).map_or(0, |a| a[0] as usize)
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
-    0
+    affinity(CURRENT_THREAD, 0).map_or(0, |a| a[2] as u32)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn SetThreadAffinityMask(_h: u64, mask: usize) -> usize {
-    if mask & 1 != 0 { 1 } else { fail(error::INVALID_PARAMETER) as usize }
+pub extern "system" fn FlushProcessWriteBuffers() {
+    // SAFETY: sem parâmetros; não falha.
+    unsafe { nt::FusaoBarrier() };
+}
+/// O processo atual? Dos outros não dá para saber nem mudar.
+fn own(process: u64) -> bool {
+    crate::process::GetProcessId(process) == crate::GetCurrentProcessId()
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetProcessAffinityMask(_h: u64, process: *mut usize, system: *mut usize) -> i32 {
+pub extern "system" fn SetProcessAffinityMask(process: u64, mask: usize) -> i32 {
+    if mask == 0 {
+        return fail(error::INVALID_PARAMETER);
+    }
+    if !own(process) {
+        return fail(error::NOT_SUPPORTED);
+    }
+    affinity(0, mask).is_some().into()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProcessAffinityMask(process: u64, mask: *mut usize, system: *mut usize) -> i32 {
+    if !own(process) {
+        return fail(error::NOT_SUPPORTED);
+    }
+    let Some([mine, all, _]) = affinity(0, 0) else { return 0 };
     // SAFETY: contrato da função.
     unsafe {
-        process.write(1);
-        system.write(1);
+        mask.write(mine as usize);
+        system.write(all as usize);
     }
-    TRUE
+    1
 }
 
 // ---- esperas ----

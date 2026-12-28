@@ -3,7 +3,7 @@
 //! Enquanto há janelas, a tela é montada em memória comum e só o que mudou vai ao vídeo,
 //! seja o do firmware ou o da placa virtual. Quem monta é a tarefa 0, quando está à toa.
 
-use crate::arch::{input, timer};
+use crate::arch::{cores, input, timer};
 use crate::mm::space::AddressSpace;
 use crate::sync::Mutex;
 use crate::{console, process};
@@ -53,6 +53,11 @@ pub fn with<R>(f: impl FnOnce(&mut Desktop) -> Res<R>) -> Res<R> {
         let result = f(desktop);
         if desktop.is_dirty() || desktop.visible() != active() {
             WAITING.store(true, Ordering::Relaxed);
+            // Quem monta a tela roda no primeiro núcleo. Se ele não dorme, vê isto no próximo
+            // tique.
+            if cores::me() != 0 {
+                cores::wake(0);
+            }
         }
         (result, desktop.take_awake())
     };
