@@ -22,12 +22,7 @@ pub struct AllocateInfo {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkAllocateMemory(
-    device: u64,
-    info: *const AllocateInfo,
-    _: u64,
-    out: *mut u64,
-) -> i32 {
+pub unsafe extern "system" fn vkAllocateMemory(device: u64, info: *const AllocateInfo, _: u64, out: *mut u64) -> i32 {
     // SAFETY: contrato do Vulkan.
     unsafe {
         let r = ask(&table::ALLOCATE_MEMORY, &[device, info as u64, 0, out as u64]) as i32;

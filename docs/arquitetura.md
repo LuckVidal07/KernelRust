@@ -134,6 +134,7 @@ Um mesmo arquivo atende vários nomes, porque no Windows eles também são facha
 | `kernel32` | `kernel32`, `kernelbase`, `api-ms-win-*`, `ext-ms-win-*` |
 | `msvcrt` | `msvcrt`, `ucrtbase`, `api-ms-win-crt-*`, `vcruntime140*`, `msvcp140*` (parte) |
 | `ws2_32` | `ws2_32` |
+| `vulkan` | `vulkan-1` |
 | `outras` | `advapi32`, `bcrypt`, `bcryptprimitives`, `combase`, `ole32`, `oleaut32`, `powrprof`, `rpcrt4`, `shell32`, `user32`, `userenv`, `version` |
 
 Uma DLL é procurada, nesta ordem: entre as do sistema, na pasta de quem a pediu, na pasta

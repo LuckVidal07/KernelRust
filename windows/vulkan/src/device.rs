@@ -24,6 +24,8 @@ pub struct Queue {
 #[repr(C)]
 pub struct Device {
     id: u64,
+    /// Cada uma em um lugar fixo, que o programa guarda.
+    #[allow(clippy::vec_box)]
     pub queues: Vec<Box<Queue>>,
 }
 
@@ -132,17 +134,12 @@ pub unsafe extern "system" fn vkDestroyDevice(device: *mut Device, _: u64) {
 unsafe fn find(device: *const Device, flags: u32, family: u32, index: u32) -> *const Queue {
     // SAFETY: garantido por quem chama.
     let queues = unsafe { &(*device).queues };
-    let same = |q: &&Box<Queue>| (q.flags, q.family, q.index) == (flags, family, index);
-    queues.iter().find(same).map_or(core::ptr::null(), |q| &raw const **q)
+    let same = |q: &&Queue| (q.flags, q.family, q.index) == (flags, family, index);
+    queues.iter().map(|q| &**q).find(same).map_or(core::ptr::null(), core::ptr::from_ref)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkGetDeviceQueue(
-    device: *const Device,
-    family: u32,
-    index: u32,
-    out: *mut *const Queue,
-) {
+pub unsafe extern "system" fn vkGetDeviceQueue(device: *const Device, family: u32, index: u32, out: *mut *const Queue) {
     // SAFETY: contrato do Vulkan.
     unsafe { out.write(find(device, 0, family, index)) }
 }

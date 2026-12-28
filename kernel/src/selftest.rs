@@ -324,7 +324,11 @@ fn process_leaks() -> bool {
         run_program("processos");
         run_program("processos.exe");
     }
-    before == (mm::stats().free_frames, mm::stats().heap_free)
+    let after = (mm::stats().free_frames, mm::stats().heap_free);
+    if before != after {
+        println!("         antes {before:?}, depois {after:?}");
+    }
+    before == after
 }
 
 fn triangle() -> bool {

@@ -606,7 +606,10 @@ mod tests {
         let (queue, commands) = (Id(3), Id(4));
         let list = [at(&commands)];
         let info = Submit(head(4), 0, null(), null(), 1, list.as_ptr(), 0, null());
-        assert_eq!(encode(&table::QUEUE_SUBMIT, &[at(&queue), 1, at(&info), 9]), by_hand(venus::submit(queue, commands, Id(9))));
+        assert_eq!(
+            encode(&table::QUEUE_SUBMIT, &[at(&queue), 1, at(&info), 9]),
+            by_hand(venus::submit(queue, commands, Id(9)))
+        );
 
         assert_eq!(encode(&table::GET_FENCE_STATUS, &[device, 9]), by_hand(venus::fence_status(DEVICE, Id(9))));
         assert_eq!(new.get(), 50);

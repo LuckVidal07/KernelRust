@@ -184,8 +184,7 @@ fn desenhar(p: &Placa) -> Res<bool> {
             .samples(vk::SampleCountFlags::TYPE_1)
             .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
         let imagem = d.create_image(&info, None)?;
-        let memoria =
-            p.reservar(d.get_image_memory_requirements(imagem), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memoria = p.reservar(d.get_image_memory_requirements(imagem), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
         d.bind_image_memory(imagem, memoria, 0)?;
         let info = vk::ImageViewCreateInfo::default()
             .image(imagem)
@@ -199,8 +198,7 @@ fn desenhar(p: &Placa) -> Res<bool> {
         let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&constantes);
         let formato = d.create_pipeline_layout(&info, None)?;
         let etapa = |s, m| vk::PipelineShaderStageCreateInfo::default().stage(s).module(m).name(c"main");
-        let etapas =
-            [etapa(vk::ShaderStageFlags::VERTEX, vertices), etapa(vk::ShaderStageFlags::FRAGMENT, cores)];
+        let etapas = [etapa(vk::ShaderStageFlags::VERTEX, vertices), etapa(vk::ShaderStageFlags::FRAGMENT, cores)];
         let (entrada, montagem) = (
             vk::PipelineVertexInputStateCreateInfo::default(),
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST),
@@ -211,8 +209,8 @@ fn desenhar(p: &Placa) -> Res<bool> {
         let estados = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dinamico = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&estados);
         let preencher = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
-        let amostras = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let amostras =
+            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let alvo = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
         let mistura = vk::PipelineColorBlendStateCreateInfo::default().attachments(&alvo);
         let formatos = [FORMATO];
@@ -228,8 +226,7 @@ fn desenhar(p: &Placa) -> Res<bool> {
             .dynamic_state(&dinamico)
             .layout(formato)
             .push_next(&mut sem_passo);
-        let desenho =
-            d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+        let desenho = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
         let copia = p.buffer((LADO * LADO) as usize, vk::BufferUsageFlags::TRANSFER_DST)?;
 
         p.executar(|d, c| {
@@ -256,7 +253,11 @@ fn desenhar(p: &Placa) -> Res<bool> {
             d.cmd_begin_rendering(c, &info);
             d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, desenho);
             let lado = LADO as f32;
-            d.cmd_set_viewport(c, 0, &[vk::Viewport { width: lado, height: lado, max_depth: 1.0, ..Default::default() }]);
+            d.cmd_set_viewport(
+                c,
+                0,
+                &[vk::Viewport { width: lado, height: lado, max_depth: 1.0, ..Default::default() }],
+            );
             d.cmd_set_scissor(c, 0, &[area]);
             let giro: Vec<u8> = [0.0f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
             d.cmd_push_constants(c, formato, vk::ShaderStageFlags::VERTEX, 0, &giro);
@@ -265,7 +266,11 @@ fn desenhar(p: &Placa) -> Res<bool> {
             let copiando = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             mudar(desenhando, copiando);
             let regiao = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: COR.aspect_mask, layer_count: 1, ..Default::default() })
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: COR.aspect_mask,
+                    layer_count: 1,
+                    ..Default::default()
+                })
                 .image_extent(vk::Extent3D { width: LADO, height: LADO, depth: 1 });
             d.cmd_copy_image_to_buffer(c, imagem, copiando, copia.b, &[regiao]);
         })?;
@@ -295,8 +300,7 @@ fn contar(p: &Placa) -> Res<bool> {
             .stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let lugares =
             [d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lugar), None)?];
-        let tamanhos =
-            [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+        let tamanhos = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&tamanhos);
         let reserva = d.create_descriptor_pool(&info, None)?;
         let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(reserva).set_layouts(&lugares);
@@ -379,6 +383,18 @@ fn esperar(p: &Placa) -> Res<bool> {
         ok &= exigir(d.get_semaphore_counter_value(contador[0])? == 7, "semáforo com contador");
         d.queue_wait_idle(p.fila)?;
         d.destroy_semaphore(contador[0], None);
+
+        // Uma resposta maior que a área que normalmente as recebe.
+        const MUITAS: u32 = 100_000;
+        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(MUITAS);
+        let consultas = d.create_query_pool(&info, None)?;
+        p.executar(|d, c| d.cmd_reset_query_pool(c, consultas, 0, MUITAS))?;
+        let mut valores = alloc::vec![[7u64; 2]; MUITAS as usize];
+        let opcoes = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
+        let r = d.get_query_pool_results(consultas, 0, &mut valores, opcoes);
+        // Nenhuma foi feita: o que chega é que nenhuma está disponível.
+        ok &= exigir(r == Err(vk::Result::NOT_READY) && valores.iter().all(|v| v[1] == 0), "resposta grande");
+        d.destroy_query_pool(consultas, None);
         Ok(ok)
     }
 }

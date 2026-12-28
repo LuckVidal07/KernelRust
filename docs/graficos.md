@@ -23,7 +23,7 @@ DirectX 12 para Vulkan continua existindo.
 |---|---|---|
 | 1 | **Pronta.** Driver virtio-gpu: console na placa, contexto Venus, memória compartilhada, sombreadores e desenho feitos pelo kernel | `cargo xtask testar` e `cargo xtask testar vulkan` |
 | 2 | **Pronta**, para programas Windows. Um contexto por processo, com limites, atrás da permissão de vídeo da sandbox | `cargo xtask testar vulkan`: `video.exe` desenha, e outra cópia dele tenta invadir o contexto alheio |
-| 3 | `vulkan-1.dll` própria sobre o Venus, começando pelo que a etapa 1 usa | o mesmo triângulo, desenhado por um `.exe` |
+| 3 | **Pronta**, sem janelas. `vulkan-1.dll` própria sobre o Venus, até o Vulkan 1.4 | `cargo xtask testar vulkan`: `triangulo.exe` desenha e faz contas só pela interface normal do Vulkan |
 | 4 | Janela e entrada: o mínimo de `user32`, troca de imagens (`VK_KHR_swapchain`) e mouse | programas de demonstração do Vulkan sem alteração |
 | 5 | `d3d12.dll` do vkd3d-proton e `dxgi.dll` do DXVK, com o que faltar nas nossas DLLs | triângulo em DirectX 12, depois os testes do vkd3d-proton |
 | 6 | Jogos: som, controle, rede e o que cada um pedir | um jogo gratuito simples de cada vez |
@@ -58,7 +58,9 @@ dois funcionem juntos no Fusao ainda precisa ser provado, na etapa 5.
 
 | Projeto | Licença | Uso |
 |---|---|---|
-| Protocolo Venus (Mesa, virglrenderer) | MIT | base de `crates/venus`, escrita do zero |
+| Protocolo Venus (Mesa, virglrenderer) | MIT | base de `crates/venus`; a tabela de comandos é gerada a partir dele, com o aviso em `crates/venus/LICENCA-VENUS.txt` |
+| [Registro do Vulkan](https://github.com/KhronosGroup/Vulkan-Docs) (Khronos) | Apache 2.0 ou MIT | nomes alternativos das funções, na `vulkan-1.dll` |
+| [ash](https://github.com/ash-rs/ash) | MIT ou Apache 2.0 | só no programa de teste `triangulo.exe` |
 | [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL 2.1 | etapa 5, como DLL separada e substituível, com o código-fonte oferecido |
 | [DXVK](https://github.com/doitsujin/dxvk) | zlib | etapa 5, só a `dxgi.dll`; depois pode trazer o DirectX 8 a 11 |
 
@@ -84,8 +86,7 @@ pela memória do kernel antes de aparecer.
 ## Como a etapa 2 funciona
 
 Um programa Windows usa `Call::Video` (`crates/ntabi`), com cinco operações: abrir, fechar,
-enviar comandos, mapear memória da placa e devolvê-la. A `vulkan-1.dll` será construída sobre
-elas.
+enviar comandos, mapear memória da placa e devolvê-la. A `vulkan-1.dll` é construída sobre elas.
 
 - **Permissão:** conferida em um só lugar, ao abrir. Sem ela, nada é criado na placa.
 - **Contexto próprio:** o kernel escolhe o contexto e os números dos recursos, que nunca se
@@ -107,6 +108,49 @@ nem para o tempo de placa que ele usa.
 Se um programa envia um comando inválido, o hospedeiro abandona o contexto sem avisar. O
 envio seguinte só falha depois dos 20 segundos.
 
+## Como a etapa 3 funciona
+
+O Vulkan tem centenas de funções, mas todas têm as mesmas poucas formas. Por isso quase nada
+foi escrito função por função:
+
+- `ferramentas/gerar_vulkan.py` lê o protocolo Venus e gera `crates/venus/src/table.rs`, com a
+  posição de cada campo de 471 estruturas e 293 comandos, e `windows/vulkan/src/commands.rs`,
+  com as funções da DLL. Os dois arquivos ficam no repositório: compilar o Fusao não exige o
+  gerador.
+- `crates/venus/src/codec.rs` percorre a tabela para escrever um pedido e ler a resposta.
+- `windows/vulkan` faz à mão o que o protocolo não transporta: filas, memória mapeada, esperas,
+  gravação de comandos, modelos de descritores e a lista de placas e extensões.
+
+Para gerar de novo, é preciso Python, um compilador C, a pasta `src/venus/venus-protocol` do
+`virglrenderer` e o `vk.xml` do Khronos:
+
+    python3 ferramentas/gerar_vulkan.py PASTA_VENUS_PROTOCOL VK_XML
+
+Comandos sem resposta se acumulam e seguem junto com o próximo que peça uma. Os de desenho ficam
+no programa até o fim da gravação. O que passa de 64 KiB vai por memória compartilhada.
+
+O Vulkan manda ignorar certos campos conforme outros, e um programa pode deixar lixo neles. O
+hospedeiro encerra a conversa diante de um identificador que não conhece, então a tabela diz
+quando esses campos valem, e os outros seguem zerados.
+
+O que falta ou limita:
+
+- **Janelas:** não há `VK_KHR_surface` nem `VK_KHR_swapchain`. Programas que abrem janela não
+  rodam. É a etapa 4.
+- Traçado de raios, cópia direta entre imagens e a memória do programa (`hostImageCopy`) e troca
+  de memória com outros programas não são oferecidos.
+- Não há camadas de validação. Uma chamada errada do programa pode encerrar a conversa com o
+  hospedeiro, e as seguintes devolvem `VK_ERROR_DEVICE_LOST`.
+- Esperar pela placa ocupa o processador, porque o programa pergunta sem parar se ela terminou.
+- A memória que a placa e o programa enxergam ao mesmo tempo é pouca: metade da janela da
+  máquina virtual, ou 128 MiB com as opções do `cargo xtask`. Jogos vão exigir mais.
+
+Além do `triangulo.exe`, a [wgpu](https://github.com/gfx-rs/wgpu) 31.0.1, biblioteca gráfica usada
+pelo Firefox, funcionou sem alteração. Um programa pequeno feito com ela desenhou 100 quadros com
+textura e profundidade, e a última imagem saiu idêntica à do mesmo programa no Linux, com o mesmo
+`lavapipe`. Com a leitura de cada quadro, foram 147 por segundo no Fusao e 794 no Linux, direto no
+hospedeiro. Esse teste foi feito uma vez, à mão, e não faz parte do `cargo xtask testar`.
+
 Os sombreadores em `crates/venus/shaders` são compilados com
 `glslangValidator -V --target-env vulkan1.0 triangulo.vert -o triangulo.vert.spv` (e o mesmo
-para `.frag`).
+para os outros).

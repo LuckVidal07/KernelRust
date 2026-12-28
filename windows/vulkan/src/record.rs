@@ -22,7 +22,7 @@ pub unsafe fn record(c: &Command, args: &[u64]) {
     // SAFETY: garantido por quem chama. A conversão só lê o identificador, fora de `commands`.
     unsafe {
         let buffer = args[0] as *mut CommandBuffer;
-        codec::request(c, args, false, &Ids, &mut *(&raw mut (*buffer).commands));
+        codec::request(c, args, false, &Ids, &mut (*buffer).commands);
     }
 }
 

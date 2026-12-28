@@ -117,14 +117,15 @@ Requer [Rust](https://rustup.rs) e, para `rodar` e `testar`, o QEMU.
     cargo xtask testar vulkan
 
 O comando `vulkan` mostra um triângulo girando, desenhado pelo Vulkan do computador
-hospedeiro. Um programa de teste faz o mesmo desenho de dentro da sandbox:
+hospedeiro. Um programa de teste faz o mesmo desenho de dentro da sandbox, pela interface
+normal do Vulkan:
 
-    permitir video.exe usar video
-    video.exe desenhar
+    permitir triangulo.exe usar video
+    triangulo.exe
 
-Ele não mostra nada se o resultado estiver certo. **Jogos ainda não rodam**: o caminho até a
-placa existe, mas faltam as bibliotecas `vulkan-1.dll` e `d3d12.dll`, que são as próximas
-etapas de [docs/graficos.md](docs/graficos.md).
+Ele mostra o nome da placa e nada mais, se o resultado estiver certo. **Jogos ainda não
+rodam**: programas já usam a `vulkan-1.dll`, mas só para desenhar em memória. Faltam as janelas
+e a `d3d12.dll`, que são as próximas etapas de [docs/graficos.md](docs/graficos.md).
 
 O hospedeiro precisa ser Linux (a documentação do QEMU pede o 6.13 ou mais novo), com
 QEMU 10.2.2 ou mais novo, `virglrenderer` com Venus e um driver com Vulkan 1.3. Serve o
@@ -147,6 +148,7 @@ teste, por um defeito dele já corrigido.
 | `crates/nt` | Camada NT, parte do kernel |
 | `crates/ntabi` | Fronteira entre a nossa `ntdll` e o kernel |
 | `windows` | DLLs do sistema e programas Windows de exemplo |
+| `ferramentas` | Gerador da tabela do Vulkan |
 | `programas` | Programas Linux de exemplo e de teste |
 | `xtask` | Geração do disco e testes |
 

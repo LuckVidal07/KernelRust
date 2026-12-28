@@ -24,6 +24,8 @@ pub struct Connection {
     /// O protocolo aceita uma instância por conversa: as do programa dividem a mesma.
     pub instances: u32,
     pub instance: Box<Object>,
+    /// Cada uma em um lugar fixo, que o programa guarda.
+    #[allow(clippy::vec_box)]
     pub physical: Vec<Box<Object>>,
     pub memories: BTreeMap<u64, Memory>,
     /// Comandos reservados em cada grupo.
@@ -98,11 +100,7 @@ impl Connection {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let sent = if self.pending.len() <= MAX_SUBMIT {
-            kernel::submit(&self.pending)
-        } else {
-            self.stream()
-        };
+        let sent = if self.pending.len() <= MAX_SUBMIT { kernel::submit(&self.pending) } else { self.stream() };
         self.pending.clear();
         self.lost = sent.is_err();
         sent.map_err(|_| Lost)
@@ -136,8 +134,12 @@ impl Connection {
     pub fn expect_reply(&mut self, extra: usize) -> Result<(), Lost> {
         let size = extra.saturating_mul(2).saturating_add(REPLY_SIZE);
         if size > self.reply.len && !self.lost {
+            // O hospedeiro encerraria a conversa se a área em uso sumisse: troca antes de
+            // devolver a antiga.
+            let new = Area::new(0, size.checked_next_power_of_two().ok_or(Lost)?).map_err(|_| Lost)?;
+            self.push(venus::set_reply_stream(new.resource, new.len as u64), false);
             self.flush()?;
-            self.reply = Area::new(0, size.checked_next_power_of_two().ok_or(Lost)?).map_err(|_| Lost)?;
+            self.reply = new;
         }
         // SAFETY: a área é nossa. Um número que não é de comando mostra que nada chegou.
         unsafe { self.reply.ptr().cast::<u32>().write_volatile(u32::MAX) };
